@@ -1,6 +1,70 @@
 use super::*;
 use tauri::{AppHandle, WebviewWindow};
 use url::Url;
+#[cfg(target_os = "windows")]
+mod win_native {
+    use super::*;
+    use std::ffi::c_void;
+    use std::time::{Duration, Instant};
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(v_key: i32) -> i16;
+    }
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut c_void,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    /// Removes the Windows 11 1px rectangular DWM border from the transparent HUD window.
+    pub fn strip_hud_border(window: &WebviewWindow) {
+        if let Ok(hwnd) = window.hwnd() {
+            let none_color: u32 = 0xFFFFFFFE; // DWMWA_COLOR_NONE
+            let dwmwa_border_color: u32 = 34;
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    hwnd.0 as usize as *mut c_void,
+                    dwmwa_border_color,
+                    (&none_color as *const u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
+        }
+    }
+
+    /// Global Windows hotkey watcher: hold H + J continuously for 1 second to toggle HUD over any window.
+    pub fn spawn_hj_watcher(bridge: Arc<Desktop>) {
+        std::thread::spawn(move || {
+            let mut hold_start: Option<Instant> = None;
+            let mut triggered = false;
+            loop {
+                let h_down = unsafe { (GetAsyncKeyState(0x48) as u16 & 0x8000) != 0 };
+                let j_down = unsafe { (GetAsyncKeyState(0x4A) as u16 & 0x8000) != 0 };
+                if h_down && j_down {
+                    let started = *hold_start.get_or_insert_with(Instant::now);
+                    if !triggered && started.elapsed() >= Duration::from_millis(1000) {
+                        triggered = true;
+                        let b = bridge.clone();
+                        let _ = bridge.app.run_on_main_thread(move || {
+                            b.toggle_hud();
+                        });
+                    }
+                } else {
+                    hold_start = None;
+                    triggered = false;
+                }
+                std::thread::sleep(Duration::from_millis(35));
+            }
+        });
+    }
+}
+
 pub struct Desktop {
     app: AppHandle,
     #[cfg(target_os = "linux")]
@@ -30,13 +94,18 @@ impl Desktop {
             settings: Default::default(),
         }
     }
+
+    pub fn start_global_hotkeys(self: &Arc<Self>) {
+        #[cfg(target_os = "windows")]
+        win_native::spawn_hj_watcher(self.clone());
+    }
     fn layout(&self, window: &WebviewWindow) -> tauri::Result<()> {
         let settings = self.settings.lock().unwrap().clone();
         let compact = settings["overlaySize"] == "compact";
         let size = if compact {
-            tauri::LogicalSize::new(370., 64.)
+            tauri::LogicalSize::new(386., 64.)
         } else {
-            tauri::LogicalSize::new(400., 180.)
+            tauri::LogicalSize::new(376., 184.)
         };
         window.set_size(size)?;
         // Wayland compositors own top-level placement.
@@ -84,12 +153,15 @@ impl Desktop {
                         .title("RuzTune HUD")
                         .decorations(false)
                         .transparent(true)
+                        .shadow(false)
                         .always_on_top(true)
                         .skip_taskbar(true)
-                        .inner_size(400., 180.)
+                        .inner_size(376., 184.)
                         .resizable(false)
                         .focused(false)
                         .build()?;
+                #[cfg(target_os = "windows")]
+                win_native::strip_hud_border(&hud);
                 self.layout(&hud)?;
             }
         } else if let Some(w) = existing {
@@ -119,7 +191,14 @@ impl PlatformBridge for Desktop {
     fn toggle_fullscreen(&self) {
         if let Some(w) = self.app.get_webview_window("main") {
             if let Ok(v) = w.is_fullscreen() {
-                let _ = w.set_fullscreen(!v);
+                let next = !v;
+                if next {
+                    let _ = w.set_decorations(false);
+                    let _ = w.set_fullscreen(true);
+                } else {
+                    let _ = w.set_fullscreen(false);
+                    let _ = w.set_decorations(true);
+                }
             }
         }
     }

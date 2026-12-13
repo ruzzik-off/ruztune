@@ -98,8 +98,11 @@ pub fn run() {
                 }
             })?;
             #[cfg(not(mobile))]
-            if let Err(error) = tray::install(app, bridge) {
-                eprintln!("System tray unavailable: {error}");
+            {
+                bridge.start_global_hotkeys();
+                if let Err(error) = tray::install(app, bridge) {
+                    eprintln!("System tray unavailable: {error}");
+                }
             }
             Ok(())
         })

@@ -59,22 +59,29 @@ const EQ_PRESETS = [
   { id: "jazz", label: "Джаз", bands: [3, 1, 2, 3, 2] },
 ];
 const GENRE_CARDS = [
-  { id: "pop", title: "Поп", genreId: 2, query: "поп хиты", gradient: "linear-gradient(135deg,#2563eb,#38bdf8)" },
-  { id: "hiphop", title: "Хип-хоп", genreId: 3, query: "хип-хоп рэп", gradient: "linear-gradient(135deg,#1d4ed8,#0ea5e9)" },
-  { id: "rock", title: "Рок", genreId: 1, query: "рок хиты", gradient: "linear-gradient(135deg,#0284c7,#38bdf8)" },
-  { id: "electronic", title: "Электроника", genreId: 6, query: "electronic dance", gradient: "linear-gradient(135deg,#0369a1,#22d3ee)" },
-  { id: "rap", title: "Рэп", genreId: 3, query: "русский рэп новинки", gradient: "linear-gradient(135deg,#4f46e5,#818cf8)" },
-  { id: "indie", title: "Инди", genreId: 17, query: "indie alternative", gradient: "linear-gradient(135deg,#7c3aed,#a78bfa)" },
-  { id: "lofi", title: "Lo-Fi", genreId: null, query: "lo-fi chill beats", gradient: "linear-gradient(135deg,#0f766e,#2dd4bf)" },
-  { id: "metal", title: "Метал", genreId: 19, query: "heavy metal rock", gradient: "linear-gradient(135deg,#334155,#64748b)" },
+  { id: "pop", title: "Поп", genreId: 2, query: "поп хиты", c1: "#38bdf8", c2: "#818cf8" },
+  { id: "hiphop", title: "Хип-хоп", genreId: 3, query: "хип-хоп рэп", c1: "#6366f1", c2: "#ec4899" },
+  { id: "rock", title: "Рок", genreId: 1, query: "рок хиты", c1: "#f97316", c2: "#ef4444" },
+  { id: "electronic", title: "Электроника", genreId: 6, query: "electronic dance", c1: "#06b6d4", c2: "#3b82f6" },
+  { id: "rap", title: "Рэп", genreId: 3, query: "русский рэп новинки", c1: "#8b5cf6", c2: "#0ea5e9" },
+  { id: "indie", title: "Инди", genreId: 17, query: "indie alternative", c1: "#a855f7", c2: "#14b8a6" },
+  { id: "lofi", title: "Lo-Fi", genreId: null, query: "lo-fi chill beats", c1: "#14b8a6", c2: "#6366f1" },
+  { id: "metal", title: "Метал", genreId: 19, query: "heavy metal rock", c1: "#64748b", c2: "#f43f5e" },
 ];
 const MOOD_ACTIVITY_CARDS = [
-  { id: "workout", title: "Для тренировки", sub: "Максимум энергии", query: "workout phonk энергичная", gradient: "linear-gradient(135deg,#ea580c,#9a3412)" },
-  { id: "road", title: "В дорогу", sub: "Атмосфера трассы", query: "музыка в машину в дорогу", gradient: "linear-gradient(135deg,#0284c7,#1e3a8a)" },
-  { id: "focus", title: "Для работы и учёбы", sub: "Без отвлечений", query: "ambient focus instrumental", gradient: "linear-gradient(135deg,#059669,#064e3b)" },
-  { id: "evening", title: "Вечерний чилл", sub: "Спокойный ритм", query: "chillout relax вечер", gradient: "linear-gradient(135deg,#7c3aed,#3b0764)" },
-  { id: "drive", title: "Драйв и фонк", sub: "Тяжёлый бас", query: "phonk drift bass", gradient: "linear-gradient(135deg,#dc2626,#450a0a)" },
-  { id: "night", title: "Ночной вайб", sub: "Поздний город", query: "night synthwave ночная", gradient: "linear-gradient(135deg,#312e81,#0f172a)" },
+  { id: "workout", title: "Для тренировки", sub: "Максимум энергии", query: "workout phonk энергичная", c1: "#f97316", c2: "#e11d48" },
+  { id: "road", title: "В дорогу", sub: "Атмосфера трассы", query: "музыка в машину в дорогу", c1: "#0ea5e9", c2: "#4f46e5" },
+  { id: "focus", title: "Для работы и учёбы", sub: "Без отвлечений", query: "ambient focus instrumental", c1: "#10b981", c2: "#0284c7" },
+  { id: "evening", title: "Вечерний чилл", sub: "Спокойный ритм", query: "chillout relax вечер", c1: "#8b5cf6", c2: "#ec4899" },
+  { id: "drive", title: "Драйв и фонк", sub: "Тяжёлый бас", query: "phonk drift bass", c1: "#ef4444", c2: "#7c3aed" },
+  { id: "night", title: "Ночной вайб", sub: "Поздний город", query: "night synthwave ночная", c1: "#6366f1", c2: "#06b6d4" },
+];
+const ALGO_CARD_PALETTES = [
+  { c1: "#a855f7", c2: "#38bdf8" }, // Открытия
+  { c1: "#06b6d4", c2: "#34d399" }, // Новинки
+  { c1: "#3b82f6", c2: "#818cf8" }, // Плейлист дня 1
+  { c1: "#ec4899", c2: "#8b5cf6" }, // Плейлист дня 2
+  { c1: "#f59e0b", c2: "#fb7185" }, // Плейлист дня 3
 ];
 const RADIO_TAGS = [
   { id: "all", label: "Популярное" },
@@ -1217,27 +1224,58 @@ async function openDiscoverSection(kind, card) {
   }
 }
 
-function getCombinedSearchTracks() {
+function getPartitionedSearchTracks() {
   const q = state.searchQuery.trim().toLowerCase();
-  const localHits = q
-    ? [...state.vkTracks, ...state.localTracks].filter(
-        (t) => (t.title || "").toLowerCase().includes(q) || (t.artist || "").toLowerCase().includes(q)
-      )
-    : [];
-  const seen = new Set();
-  const combined = [];
-  for (const t of [...state.vkSearchResults, ...localHits]) {
-    if (!seen.has(t.id)) {
-      seen.add(t.id);
-      combined.push(t);
+  if (!q) return { owned: [], fresh: [], combined: [] };
+
+  const owned = [];
+  const ownedIds = new Set();
+  const ownedKeys = new Set();
+  const normKey = (t) => `${(t.artist || "").trim().toLowerCase()}|${(t.title || "").trim().toLowerCase()}`;
+
+  // 1. First: user's already added tracks (VK library + local folder)
+  for (const t of [...state.vkTracks, ...state.localTracks]) {
+    if (
+      (t.title || "").toLowerCase().includes(q) ||
+      (t.artist || "").toLowerCase().includes(q) ||
+      (t.album || "").toLowerCase().includes(q)
+    ) {
+      if (!ownedIds.has(t.id)) {
+        ownedIds.add(t.id);
+        ownedKeys.add(normKey(t));
+        owned.push(t);
+      }
     }
   }
-  return combined;
+
+  // 2. Second: VK global search results split cleanly into already-owned vs brand new
+  const fresh = [];
+  const freshIds = new Set();
+  for (const t of state.vkSearchResults) {
+    const k = normKey(t);
+    const inMine = ownedIds.has(t.id) || ownedKeys.has(k) || Boolean(findMyVkTrack(t));
+    if (inMine) {
+      if (!ownedIds.has(t.id) && !ownedKeys.has(k)) {
+        ownedIds.add(t.id);
+        ownedKeys.add(k);
+        owned.push(t);
+      }
+    } else if (!freshIds.has(t.id)) {
+      freshIds.add(t.id);
+      fresh.push(t);
+    }
+  }
+
+  return { owned, fresh, combined: [...owned, ...fresh] };
+}
+
+function getCombinedSearchTracks() {
+  return getPartitionedSearchTracks().combined;
 }
 
 function renderSearchResultsHtml() {
   const q = state.searchQuery.trim();
-  const combined = getCombinedSearchTracks();
+  const { owned, fresh, combined } = getPartitionedSearchTracks();
   if (!q) {
     return `
       <div class="empty-state">
@@ -1246,7 +1284,7 @@ function renderSearchResultsHtml() {
         <p class="empty-desc">
           ${
             state.vkUser
-              ? "Поиск идёт по всей базе VK Музыки и вашей локальной папке. Нажмите ⬇ на любом треке, чтобы скачать его."
+              ? "Сначала показывается музыка из вашей медиатеки, а ниже — новые треки из VK Музыки. Любой трек можно послушать и скачать."
               : "Войдите в аккаунт ВКонтакте для поиска по всей базе VK Музыки, или ищите среди добавленных файлов."
           }
         </p>
@@ -1257,7 +1295,33 @@ function renderSearchResultsHtml() {
   if (combined.length === 0) {
     return `<div class="empty-state"><div class="empty-title">${state.vkSearching ? "Ищем музыку..." : "Ничего не найдено"}</div><p class="empty-desc">Попробуйте другой запрос.</p></div>`;
   }
-  return renderTrackRowsHtml(combined, { allowDelete: false });
+  let html = "";
+  if (owned.length > 0) {
+    html += `
+      <div class="search-group-hdr">
+        <span class="search-group-title">В вашей медиатеке</span>
+        <span class="search-group-pill owned">Уже добавлено · ${owned.length}</span>
+      </div>
+      ${renderTrackRowsHtml(owned, { allowDelete: false, ownedBadge: true })}
+    `;
+  }
+  if (fresh.length > 0) {
+    html += `
+      <div class="search-group-hdr" style="${owned.length > 0 ? "margin-top:14px" : ""}">
+        <span class="search-group-title">Новые треки в VK</span>
+        <span class="search-group-pill">Новое · ${fresh.length}</span>
+      </div>
+      ${renderTrackRowsHtml(fresh, { allowDelete: false })}
+    `;
+  } else if (state.vkSearching && state.vkToken) {
+    html += `
+      <div class="search-group-hdr" style="margin-top:12px">
+        <span class="search-group-title" style="color:var(--text-secondary)">Ищем новые треки в VK...</span>
+        ${renderEqWaves(true)}
+      </div>
+    `;
+  }
+  return html;
 }
 
 function bindTrackRowHandlers(rootEl, listProvider) {
@@ -1576,7 +1640,7 @@ function renderSidebar() {
   `;
 }
 
-function renderTrackRowsHtml(tracks, { isCustomPl = false, allowDelete = true, fromMix = false } = {}) {
+function renderTrackRowsHtml(tracks, { isCustomPl = false, allowDelete = true, fromMix = false, ownedBadge = false } = {}) {
   return `
     <div class="track-list">
       ${tracks
@@ -1591,7 +1655,7 @@ function renderTrackRowsHtml(tracks, { isCustomPl = false, allowDelete = true, f
               <div class="tr-idx">${isCur ? renderEqWaves(state.isPlaying) : String(idx + 1).padStart(2, "0")}</div>
               <div class="tr-art">${t.cover ? `<img src="${escapeHtml(t.cover)}" alt="" loading="lazy" />` : SVG.music}</div>
               <div class="tr-meta">
-                <span class="tr-title">${escapeHtml(t.title)}</span>
+                <span class="tr-title">${escapeHtml(t.title)}${ownedBadge ? `<span class="tr-owned-badge">У вас</span>` : ""}</span>
                 <span class="tr-artist">${escapeHtml(t.artist)}</span>
               </div>
               <span class="tr-album">${escapeHtml(t.album || (t.source === "vk" ? "VK Музыка" : "Папка RuzTune"))}</span>
@@ -1827,10 +1891,12 @@ function renderCollectionsView(animate = true) {
 
         <div class="algo-cards-row">
           ${sections
-            .map(
-              (sec) => `
-              <div class="algo-card" style="background:${sec.gradient}" data-open-mix="${sec.id}">
+            .map((sec, idx) => {
+              const pal = ALGO_CARD_PALETTES[idx % ALGO_CARD_PALETTES.length];
+              return `
+              <div class="algo-card" style="--c1:${pal.c1};--c2:${pal.c2}" data-open-mix="${sec.id}">
                 <div class="algo-card-top">
+                  <span class="algo-card-badge">${escapeHtml(sec.badge || "RUZTUNE")}</span>
                   <div class="algo-card-title">${escapeHtml(sec.title)}</div>
                   <div class="algo-card-sub">${escapeHtml(sec.subtitle)}</div>
                 </div>
@@ -1839,8 +1905,8 @@ function renderCollectionsView(animate = true) {
                   <button class="algo-card-play" data-play-mix="${sec.id}" title="Включить «${escapeHtml(sec.title)}»">${SVG.play}</button>
                 </div>
               </div>
-            `
-            )
+            `;
+            })
             .join("")}
         </div>
 
@@ -1860,7 +1926,7 @@ function renderCollectionsView(animate = true) {
         <div class="genre-grid">
           ${GENRE_CARDS.map(
             (g) => `
-            <button class="genre-tile" style="background:${g.gradient}" data-discover-genre="${g.id}" type="button">
+            <button class="genre-tile" style="--c1:${g.c1};--c2:${g.c2}" data-discover-genre="${g.id}" type="button">
               ${SVG.play}
               <span>${escapeHtml(g.title)}</span>
             </button>
@@ -1910,7 +1976,7 @@ function renderCollectionsView(animate = true) {
         <div class="mood-cards-row">
           ${MOOD_ACTIVITY_CARDS.map(
             (mc) => `
-            <div class="mood-card" style="background:${mc.gradient}" data-discover-mood="${mc.id}">
+            <div class="mood-card" style="--c1:${mc.c1};--c2:${mc.c2}" data-discover-mood="${mc.id}">
               <div class="mood-card-title">${escapeHtml(mc.title)}</div>
               <div class="mood-card-sub">${escapeHtml(mc.sub)}</div>
             </div>
@@ -2249,7 +2315,7 @@ function renderSettingsView(animate = true) {
                 .join("")}
               <div class="hotkey-row" style="cursor:default;opacity:0.88">
                 <span>Полноэкранный режим</span>
-                <span class="hotkey-kbd">Alt + Enter</span>
+                <span class="hotkey-kbd">Right Alt + Enter</span>
               </div>
             </div>
           </div>
@@ -3218,7 +3284,7 @@ function renderMixPrefsModal() {
   wrap.innerHTML = `
     <div class="ios-modal mix-tune-modal" role="dialog" aria-modal="true" aria-label="Настроить VK Микс">
       <button class="modal-close-btn" id="closeMixPrefsBtn">${SVG.close}</button>
-      <div style="text-align:center">
+      <div class="mix-tune-hdr">
         <h2 style="font-size:21px;font-weight:800;letter-spacing:-0.02em">Настроить VK Микс</h2>
         <p style="font-size:12px;color:var(--text-secondary);margin-top:4px">Если ничего не выбирать, останутся стандартные рекомендации</p>
       </div>
@@ -4038,8 +4104,19 @@ function eventToCombo(e) {
 }
 
 window.addEventListener("keydown", (e) => {
-  // Alt + Enter -> Fullscreen toggle (works anywhere in the open app window!)
-  if (!mobileLayout() && e.altKey && (e.key === "Enter" || e.code === "Enter") && !state.recordingHotkey) {
+  heldCodes.add(e.code);
+  // Right Alt + Enter (or Left Alt + Enter) -> True borderless fullscreen on Desktop!
+  const altHeld =
+    e.altKey ||
+    Boolean(e.getModifierState?.("AltGraph")) ||
+    heldCodes.has("AltRight") ||
+    heldCodes.has("AltLeft");
+  if (
+    !mobileLayout() &&
+    altHeld &&
+    (e.key === "Enter" || e.code === "Enter" || e.code === "NumpadEnter") &&
+    !state.recordingHotkey
+  ) {
     e.preventDefault();
     if (state.isDesktop) {
       api.toggleFullscreen().catch(() => {});
@@ -4077,9 +4154,9 @@ window.addEventListener("keydown", (e) => {
   const tag = (e.target && e.target.tagName) || "";
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
 
-  // 1-second hold H + J for HUD toggle in web mode (in native .exe, Rust handles it globally!)
-  heldCodes.add(e.code);
-  if ((!state.isDesktop || state.commandQueue) && heldCodes.has("KeyH") && heldCodes.has("KeyJ") && !hjHoldTimer && !hjTriggered) {
+  // 1-second hold H + J for HUD toggle (Windows desktop uses Rust global GetAsyncKeyState watcher; Linux & Web use JS)
+  const rustHandlesHj = state.isDesktop && window.__RUZTUNE_PLATFORM__?.os === "windows";
+  if (!mobileLayout() && !rustHandlesHj && heldCodes.has("KeyH") && heldCodes.has("KeyJ") && !hjHoldTimer && !hjTriggered) {
     hjHoldTimer = setTimeout(() => {
       hjHoldTimer = null;
       hjTriggered = true;
