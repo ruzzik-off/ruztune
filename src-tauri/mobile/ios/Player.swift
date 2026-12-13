@@ -51,16 +51,26 @@ private final class Player {
 
         func command(_ name: String, position: Double? = nil) -> MPRemoteCommandHandlerStatus {
             var payload: [String: Any] = ["cmd": name]
-            payload["position"] = position
+            if let position = position { payload["position"] = position }
             guard let data = try? JSONSerialization.data(withJSONObject: payload),
-                  String(decoding: data, as: UTF8.self).withCString(send) == 1 else {
+                  let json = String(data: data, encoding: .utf8) else {
                 return .commandFailed
             }
-            return .success
+            if let webView = self.view {
+                DispatchQueue.main.async {
+                    webView.evaluateJavaScript(
+                        "window.dispatchEvent(new CustomEvent('ruztune-media-cmd',{detail:\(json)}));",
+                        completionHandler: nil
+                    )
+                }
+                return .success
+            }
+            return json.withCString(send) == 1 ? .success : .commandFailed
         }
 
         let center = MPRemoteCommandCenter.shared()
         for (button, name) in [(center.playCommand, "resume"), (center.pauseCommand, "pause"),
+                               (center.stopCommand, "pause"),
                                (center.togglePlayPauseCommand, "play"), (center.nextTrackCommand, "next"),
                                (center.previousTrackCommand, "prev")] {
             button.isEnabled = true

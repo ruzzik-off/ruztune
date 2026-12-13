@@ -153,6 +153,8 @@ const state = {
   // Playback
   currentItem: null,
   activeQueue: [],
+  playHistory: [],
+  playForwardStack: [],
   isPlaying: false,
   currentTime: 0,
   duration: 0,
@@ -477,19 +479,41 @@ function applyPlaybackRate() {
   if (audioEl) audioEl.playbackRate = state.currentItem?.isRadio ? 1 : rate;
 }
 
-function fadeAudioVolume(from, to, ms, onDone) {
+let fadeFallbackTimer = null;
+
+function cancelVolumeFade() {
   cancelAnimationFrame(fadeRaf);
-  if (!state.settings.smoothFade || ms <= 0) {
-    audioEl.volume = to;
+  clearTimeout(fadeFallbackTimer);
+  fadeFallbackTimer = null;
+}
+
+function fadeAudioVolume(from, to, ms, onDone) {
+  cancelVolumeFade();
+  if (!state.settings.smoothFade || ms <= 0 || document.hidden) {
+    audioEl.volume = Math.max(0, Math.min(1, to));
     onDone?.();
     return;
   }
   const start = performance.now();
+  let finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    cancelVolumeFade();
+    audioEl.volume = Math.max(0, Math.min(1, to));
+    onDone?.();
+  };
+  fadeFallbackTimer = setTimeout(finish, ms + 80);
   const step = (now) => {
+    if (finished) return;
+    if (document.hidden) {
+      finish();
+      return;
+    }
     const t = Math.min(1, (now - start) / ms);
     audioEl.volume = Math.max(0, Math.min(1, from + (to - from) * t));
     if (t < 1) fadeRaf = requestAnimationFrame(step);
-    else onDone?.();
+    else finish();
   };
   fadeRaf = requestAnimationFrame(step);
 }
@@ -728,12 +752,31 @@ function syncWebMediaSession(cur) {
   try {
     if (!mediaSessionBound) {
       mediaSessionBound = true;
-      navigator.mediaSession.setActionHandler("play", () => { if (!state.isPlaying) togglePlayPause(); });
-      navigator.mediaSession.setActionHandler("pause", () => { if (state.isPlaying) togglePlayPause(); });
-      navigator.mediaSession.setActionHandler("previoustrack", () => playPrev());
+      navigator.mediaSession.setActionHandler("play", () => resumePlayback(true));
+      navigator.mediaSession.setActionHandler("pause", () => pausePlayback(true));
+      navigator.mediaSession.setActionHandler("stop", () => pausePlayback(true));
+      navigator.mediaSession.setActionHandler("previoustrack", () => playPrev(true));
       navigator.mediaSession.setActionHandler("nexttrack", () => playNext(false));
+      try {
+        navigator.mediaSession.setActionHandler("seekto", (details) => {
+          if (details && Number.isFinite(details.seekTime)) seekToPosition(details.seekTime);
+        });
+      } catch {}
     }
     navigator.mediaSession.playbackState = cur ? (state.isPlaying ? "playing" : "paused") : "none";
+    if (typeof navigator.mediaSession.setPositionState === "function") {
+      try {
+        if (cur && !cur.isRadio && state.duration > 0) {
+          navigator.mediaSession.setPositionState({
+            duration: state.duration,
+            playbackRate: audioEl.playbackRate || 1,
+            position: Math.max(0, Math.min(state.currentTime || 0, state.duration)),
+          });
+        } else {
+          navigator.mediaSession.setPositionState(null);
+        }
+      } catch {}
+    }
     const coverRaw = (cur?.cover || "").trim();
     const key = `${cur?.id || ""}|${cur?.title || ""}|${cur?.artist || ""}|${coverRaw}`;
     if (key === lastMediaSessionKey) return;
@@ -786,16 +829,44 @@ function pushNowPlayingToBackend(force = false) {
   }).catch(() => {});
 }
 
-function playTrack(track, queueList = null, fromMix = false) {
+function playTrack(track, queueList = null, fromMix = false, opts = {}) {
   if (!track || !track.url) {
     showToast("У этого трека нет доступного аудиопотока");
     return;
   }
+  const nav = opts.nav || "normal";
+  const prevItem = state.currentItem;
+  const prevQueue = state.activeQueue;
+  const same = prevItem && !prevItem.isRadio && prevItem.id === track.id;
+
+  if (!same && prevItem && !prevItem.isRadio) {
+    const entry = {
+      track: { ...prevItem },
+      queue: Array.isArray(prevQueue) && prevQueue.length > 0 ? prevQueue : [],
+      fromMix: Boolean(prevItem._fromMix),
+    };
+    if (nav === "prev") {
+      const topFwd = state.playForwardStack[state.playForwardStack.length - 1];
+      if (!topFwd || topFwd.track.id !== entry.track.id) {
+        state.playForwardStack.push(entry);
+        if (state.playForwardStack.length > 100) state.playForwardStack.shift();
+      }
+    } else {
+      const topHist = state.playHistory[state.playHistory.length - 1];
+      if (!topHist || topHist.track.id !== entry.track.id) {
+        state.playHistory.push(entry);
+        if (state.playHistory.length > 200) state.playHistory.shift();
+      }
+      if (nav === "normal") state.playForwardStack = [];
+    }
+  } else if (!same && nav === "normal") {
+    state.playForwardStack = [];
+  }
+
   if (Array.isArray(queueList) && queueList.length > 0) state.activeQueue = queueList;
   else if (state.activeQueue.length === 0) state.activeQueue = getDisplayedTracks();
 
-  const same = state.currentItem && !state.currentItem.isRadio && state.currentItem.id === track.id;
-  state.currentItem = { ...track, isRadio: false };
+  state.currentItem = { ...track, isRadio: false, _fromMix: Boolean(fromMix) };
   if (!same) {
     audioEl.src = track.url;
     state.currentTime = 0;
@@ -806,12 +877,15 @@ function playTrack(track, queueList = null, fromMix = false) {
   }
   applyEqSettings();
   applyPlaybackRate();
+  cancelVolumeFade();
   const targetVol = state.muted ? 0 : state.settings.volume;
-  audioEl.volume = state.settings.smoothFade ? Math.min(targetVol, 0.15) : targetVol;
+  const shouldFade = Boolean(state.settings.smoothFade && !document.hidden);
+  audioEl.volume = shouldFade ? Math.min(targetVol, 0.15) : targetVol;
   audioEl.play()
     .then(() => {
       state.isPlaying = true;
-      fadeAudioVolume(audioEl.volume, targetVol, 220);
+      if (shouldFade) fadeAudioVolume(audioEl.volume, targetVol, 220);
+      else audioEl.volume = targetVol;
       pushNowPlayingToBackend(true);
       syncDynamicAccentForCurrentItem();
       renderApp(false);
@@ -819,6 +893,7 @@ function playTrack(track, queueList = null, fromMix = false) {
     .catch(() => {
       state.isPlaying = false;
       audioEl.volume = targetVol;
+      pushNowPlayingToBackend(true);
       showToast("Не удалось воспроизвести трек");
       renderApp(false);
     });
@@ -828,10 +903,7 @@ function playRadioStation(station) {
   if (!station || !station.url) return;
   const same = state.currentItem?.isRadio && state.currentItem.id === station.id;
   if (same && !audioEl.paused) {
-    audioEl.pause();
-    state.isPlaying = false;
-    pushNowPlayingToBackend(true);
-    renderApp(false);
+    pausePlayback(true);
     return;
   }
   state.currentItem = {
@@ -862,6 +934,7 @@ function playRadioStation(station) {
         if (!fallback) tryPlay(`/api/radio/stream?url=${encodeURIComponent(station.url)}`, true);
         else {
           state.isPlaying = false;
+          pushNowPlayingToBackend(true);
           showToast(`Станция «${station.name}» недоступна`);
           renderApp(false);
         }
@@ -872,33 +945,69 @@ function playRadioStation(station) {
   else tryPlay(station.url, false);
 }
 
-function togglePlayPause() {
+function pausePlayback(immediate = false) {
+  cancelVolumeFade();
+  const targetVol = state.muted ? 0 : state.settings.volume;
+  state.isPlaying = false;
+  if (immediate || !state.settings.smoothFade || document.hidden || audioEl.paused) {
+    audioEl.pause();
+    audioEl.volume = targetVol;
+    pushNowPlayingToBackend(true);
+    renderApp(false);
+    return;
+  }
+  fadeAudioVolume(audioEl.volume, 0, 170, () => {
+    audioEl.pause();
+    audioEl.volume = targetVol;
+    pushNowPlayingToBackend(true);
+    renderApp(false);
+  });
+}
+
+function resumePlayback(immediate = false) {
   if (!state.currentItem) {
     const list = getDisplayedTracks();
     if (list.length > 0) playTrack(list[0], list);
     else showToast("Выберите трек, микс или радиостанцию");
     return;
   }
+  cancelVolumeFade();
   const targetVol = state.muted ? 0 : state.settings.volume;
-  if (audioEl.paused) {
-    applyEqSettings();
-    applyPlaybackRate();
-    if (state.settings.smoothFade) audioEl.volume = Math.min(targetVol, 0.12);
-    audioEl.play().then(() => {
-      state.isPlaying = true;
-      fadeAudioVolume(audioEl.volume, targetVol, 220);
-      pushNowPlayingToBackend(true);
-      renderApp(false);
-    }).catch(() => {});
-  } else {
+  applyEqSettings();
+  applyPlaybackRate();
+  const shouldFade = Boolean(!immediate && state.settings.smoothFade && !document.hidden);
+  audioEl.volume = shouldFade ? Math.min(targetVol, 0.12) : targetVol;
+  audioEl.play().then(() => {
+    state.isPlaying = true;
+    if (shouldFade) fadeAudioVolume(audioEl.volume, targetVol, 220);
+    else audioEl.volume = targetVol;
+    pushNowPlayingToBackend(true);
+    renderApp(false);
+  }).catch(() => {
     state.isPlaying = false;
-    fadeAudioVolume(audioEl.volume, 0, state.settings.smoothFade ? 170 : 0, () => {
-      audioEl.pause();
-      audioEl.volume = targetVol;
-      pushNowPlayingToBackend(true);
-      renderApp(false);
-    });
+    audioEl.volume = targetVol;
+    pushNowPlayingToBackend(true);
+    renderApp(false);
+  });
+}
+
+function seekToPosition(position) {
+  if (!Number.isFinite(position) || state.currentItem?.isRadio) return;
+  const dur = Number.isFinite(audioEl.duration) && audioEl.duration > 0 ? audioEl.duration : state.duration;
+  if (!(dur > 0)) return;
+  const clamped = Math.max(0, Math.min(position, dur));
+  audioEl.currentTime = clamped;
+  state.currentTime = clamped;
+  pushNowPlayingToBackend(true);
+}
+
+function togglePlayPause(immediate = false) {
+  if (!state.currentItem) {
+    resumePlayback(immediate);
+    return;
   }
+  if (audioEl.paused) resumePlayback(immediate);
+  else pausePlayback(immediate);
 }
 
 function playNext(auto = false) {
@@ -907,17 +1016,34 @@ function playNext(auto = false) {
     if (state.radioStations.length > 0) playRadioStation(state.radioStations[(idx + 1) % state.radioStations.length]);
     return;
   }
-  const list = state.activeQueue.length > 0 ? state.activeQueue : getDisplayedTracks();
-  if (list.length === 0) return;
   if (auto && state.settings.repeat === "one") {
     audioEl.currentTime = 0;
     audioEl.play().catch(() => {});
     return;
   }
+  if (state.playForwardStack.length > 0) {
+    const nextEntry = state.playForwardStack.pop();
+    if (nextEntry?.track) {
+      playTrack(nextEntry.track, nextEntry.queue?.length ? nextEntry.queue : null, nextEntry.fromMix, { nav: "forward" });
+      return;
+    }
+  }
+  const list = state.activeQueue.length > 0 ? state.activeQueue : getDisplayedTracks();
+  if (list.length === 0) return;
   const curIdx = list.findIndex((t) => t.id === state.currentItem?.id);
   let nextIdx;
   if (state.settings.shuffle && list.length > 1) {
-    do { nextIdx = Math.floor(Math.random() * list.length); } while (nextIdx === curIdx);
+    const recentIds = new Set(state.playHistory.slice(-Math.min(10, list.length - 1)).map((h) => h.track.id));
+    if (state.currentItem?.id) recentIds.add(state.currentItem.id);
+    const candidates = [];
+    for (let i = 0; i < list.length; i++) {
+      if (i !== curIdx && !recentIds.has(list[i].id)) candidates.push(i);
+    }
+    if (candidates.length > 0) {
+      nextIdx = candidates[Math.floor(Math.random() * candidates.length)];
+    } else {
+      do { nextIdx = Math.floor(Math.random() * list.length); } while (nextIdx === curIdx);
+    }
   } else {
     nextIdx = curIdx + 1;
     if (nextIdx >= list.length) {
@@ -939,13 +1065,40 @@ function playPrev(forcePrev = false) {
     if (state.radioStations.length > 0) playRadioStation(state.radioStations[(idx - 1 + state.radioStations.length) % state.radioStations.length]);
     return;
   }
+  // Always return to the actual previously listened track when history exists (crucial for shuffle & cross-list listening!)
+  if (state.playHistory.length > 0) {
+    const prevEntry = state.playHistory.pop();
+    if (prevEntry?.track) {
+      playTrack(prevEntry.track, prevEntry.queue?.length ? prevEntry.queue : null, prevEntry.fromMix, { nav: "prev" });
+      return;
+    }
+  }
   const list = state.activeQueue.length > 0 ? state.activeQueue : getDisplayedTracks();
   if (list.length === 0) return;
-  if (!forcePrev && audioEl.currentTime > 3) { audioEl.currentTime = 0; return; }
+  if (!forcePrev && audioEl.currentTime > 3) {
+    seekToPosition(0);
+    return;
+  }
   const curIdx = list.findIndex((t) => t.id === state.currentItem?.id);
   const prevIdx = curIdx <= 0 ? list.length - 1 : curIdx - 1;
-  playTrack(list[prevIdx], list, Boolean(state.activeMixView));
+  playTrack(list[prevIdx], list, Boolean(state.activeMixView), { nav: "prev" });
 }
+
+audioEl.addEventListener("play", () => {
+  if (state.currentItem && !state.isPlaying) {
+    state.isPlaying = true;
+    pushNowPlayingToBackend(true);
+    renderApp(false);
+  }
+});
+
+audioEl.addEventListener("pause", () => {
+  if (!audioEl.ended && state.isPlaying) {
+    state.isPlaying = false;
+    pushNowPlayingToBackend(true);
+    renderApp(false);
+  }
+});
 
 audioEl.addEventListener("timeupdate", () => {
   if (state.currentItem?.isRadio) return;
@@ -4084,15 +4237,15 @@ window.addEventListener("ruztune-vk-token", (e) => {
 
 function handlePlayerCommand(e) {
   const { cmd, position } = e.detail || {};
-  // The legacy HUD calls its toggle "play". Native play should be idempotent.
-  if (cmd === "play" && e.type === "ruztune-player-cmd") togglePlayPause();
-  else if ((cmd === "resume" || cmd === "play") && !state.isPlaying) togglePlayPause();
-  else if (cmd === "pause" && state.isPlaying) togglePlayPause();
-  else if (cmd === "seek" && Number.isFinite(position) && state.duration > 0) {
-    audioEl.currentTime = Math.max(0, Math.min(position, state.duration));
+  // Native media controls & background commands must act immediately (no rAF fade stall in background).
+  if (cmd === "play") togglePlayPause(true);
+  else if (cmd === "resume") resumePlayback(true);
+  else if (cmd === "pause") pausePlayback(true);
+  else if (cmd === "seek" && Number.isFinite(position)) {
+    seekToPosition(position);
   }
   else if (cmd === "next") playNext(false);
-  else if (cmd === "prev") playPrev();
+  else if (cmd === "prev") playPrev(true);
   else if (cmd === "shuffle") {
     state.settings.shuffle = !state.settings.shuffle;
     persistSettings(true);

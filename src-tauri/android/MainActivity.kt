@@ -10,12 +10,34 @@ import android.webkit.WebViewClient
 import org.json.JSONObject
 
 class MainActivity : TauriActivity() {
+    companion object {
+        @Volatile
+        private var activeWebView: WebView? = null
+
+        fun dispatchCommand(json: String): Boolean {
+            val wv = activeWebView ?: return false
+            wv.post {
+                try {
+                    wv.onResume()
+                    wv.resumeTimers()
+                    wv.evaluateJavascript(
+                        "window.dispatchEvent(new CustomEvent('ruztune-media-cmd',{detail:$json}));",
+                        null
+                    )
+                } catch (_: Throwable) {
+                }
+            }
+            return true
+        }
+    }
+
     private var player: WebView? = null
     private var login: Dialog? = null
 
     override fun onWebViewCreate(webView: WebView) {
         super.onWebViewCreate(webView)
         player = webView
+        activeWebView = webView
         webView.settings.apply {
             mediaPlaybackRequiresUserGesture = false
             domStorageEnabled = true
@@ -27,10 +49,18 @@ class MainActivity : TauriActivity() {
         // Wry pauses the WebView. Keep the player and command listener running
         // even between tracks and while waiting for lock-screen resume.
         player?.onResume()
+        player?.resumeTimers()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        player?.onResume()
+        player?.resumeTimers()
     }
 
     override fun onDestroy() {
         login?.dismiss()
+        if (activeWebView === player) activeWebView = null
         player = null
         stopService(android.content.Intent(this, MediaPlaybackService::class.java))
         super.onDestroy()

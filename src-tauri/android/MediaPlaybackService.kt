@@ -5,10 +5,14 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
@@ -60,12 +64,25 @@ class MediaPlaybackService : Service() {
     private var currentCoverUrl: String = ""
     private var loadedCoverUrl: String = ""
     private var loadedArtwork: Bitmap? = null
+    private var noisyRegistered = false
+    private val becomingNoisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                send("pause")
+            }
+        }
+    }
     private external fun playerCommand(message: String)
 
     private fun send(cmd: String, position: Long? = null) {
         val message = JSONObject().put("cmd", cmd)
         if (position != null) message.put("position", position / 1000.0)
-        playerCommand(message.toString())
+        val payload = message.toString()
+        // Deliver directly to the WebView on the main thread so background pause/play/skip
+        // never stalls waiting for a throttled HTTP long-poll; fall back to JNI queue otherwise.
+        if (!MainActivity.dispatchCommand(payload)) {
+            playerCommand(payload)
+        }
     }
 
     override fun onCreate() {
@@ -81,11 +98,24 @@ class MediaPlaybackService : Service() {
         session.setCallback(object : MediaSession.Callback() {
             override fun onPlay() = send("resume")
             override fun onPause() = send("pause")
+            override fun onStop() = send("pause")
             override fun onSkipToNext() = send("next")
             override fun onSkipToPrevious() = send("prev")
             override fun onSeekTo(pos: Long) = send("seek", pos)
         })
         session.isActive = true
+        try {
+            val filter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(becomingNoisyReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("DEPRECATION")
+                registerReceiver(becomingNoisyReceiver, filter)
+            }
+            noisyRegistered = true
+        } catch (error: Exception) {
+            Log.w("RuzTune", "Becoming-noisy receiver failed", error)
+        }
         current = this
     }
 
@@ -109,8 +139,8 @@ class MediaPlaybackService : Service() {
         val duration = (state.optDouble("duration", 0.0) * 1000).toLong()
         val seekable = !state.optBoolean("radio", false) && duration > 0
         val actions = PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
-            PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_SKIP_TO_PREVIOUS or
-            PlaybackState.ACTION_SKIP_TO_NEXT
+            PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_STOP or
+            PlaybackState.ACTION_SKIP_TO_PREVIOUS or PlaybackState.ACTION_SKIP_TO_NEXT
         session.setPlaybackState(PlaybackState.Builder()
             .setActions(if (seekable) actions or PlaybackState.ACTION_SEEK_TO else actions)
             .setState(
@@ -181,7 +211,11 @@ class MediaPlaybackService : Service() {
         if (artwork != null) {
             builder.setLargeIcon(artwork)
         }
-        startForeground(ID, builder.build())
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(ID, builder.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        } else {
+            startForeground(ID, builder.build())
+        }
     }
 
     private fun fetchArtworkAsync(urlStr: String) {
@@ -241,15 +275,37 @@ class MediaPlaybackService : Service() {
 
     @Suppress("DEPRECATION")
     private fun control(action: String, icon: Int): Notification.Action {
+        val code = when (action) {
+            "prev" -> 1
+            "pause" -> 2
+            "resume" -> 3
+            "next" -> 4
+            else -> 5
+        }
         val intent = Intent(this, MediaPlaybackService::class.java).setAction(action)
-        return Notification.Action.Builder(icon, action,
-            PendingIntent.getService(this, 0, intent, PendingIntent.FLAG_IMMUTABLE)).build()
+        return Notification.Action.Builder(
+            icon,
+            action,
+            PendingIntent.getService(
+                this,
+                code,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        ).build()
     }
 
     override fun onDestroy() {
         current = null
         latest = null
         loadedArtwork = null
+        if (noisyRegistered) {
+            try {
+                unregisterReceiver(becomingNoisyReceiver)
+            } catch (_: Exception) {
+            }
+            noisyRegistered = false
+        }
         artworkExecutor.shutdownNow()
         session.release()
         if (wake.isHeld) wake.release()

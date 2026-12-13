@@ -415,6 +415,122 @@ fn discover_genre_spec(id: &str, requested_gid: Option<u32>) -> (Vec<u64>, Vec<u
     }
 }
 
+fn mood_seed_artists(mood: &str) -> &'static [&'static str] {
+    match mood {
+        "happy" => &["Dua Lipa", "The Weeknd", "Zivert", "Calvin Harris", "Harry Styles", "JONY"],
+        "sad" => &["Billie Eilish", "Cigarettes After Sex", "Lana Del Rey", "Joji", "Три дня дождя", "Сироткин"],
+        "active" => &["The Prodigy", "Pendulum", "Kordhell", "NEFFEX", "Skrillex", "Linkin Park"],
+        "calm" => &["Ludovico Einaudi", "Nils Frahm", "Jinsang", "Tycho", "Bonobo", "Ólafur Arnalds"],
+        _ => &[],
+    }
+}
+
+/// Curated representative artists used ONLY to seed VK's ML `audio.getRecommendations(target_audio=...)`.
+/// Raw search results are NEVER returned directly to users.
+fn discover_seed_artists(id: &str) -> &'static [&'static str] {
+    match id {
+        "pop" => &[
+            "The Weeknd", "Dua Lipa", "Billie Eilish", "Zivert", "ANNA ASTI",
+            "MONA", "Harry Styles", "Sabrina Carpenter", "JONY", "МОТ",
+        ],
+        "hiphop" => &[
+            "Travis Scott", "Kendrick Lamar", "Metro Boomin", "Future", "Drake",
+            "21 Savage", "A$AP Rocky", "Playboi Carti", "Don Toliver", "Kanye West",
+        ],
+        "rap" => &[
+            "Скриптонит", "Miyagi & Эндшпиль", "FRIENDLY THUG 52 NGG", "OBLADAET", "ALBLAK 52",
+            "Big Baby Tape", "OG Buda", "MACAN", "kizaru", "Баста",
+        ],
+        "rock" => &[
+            "Arctic Monkeys", "Linkin Park", "Кино", "Король и Шут", "Muse",
+            "Bring Me The Horizon", "Сплин", "Три дня дождя", "Nirvana", "Земфира",
+        ],
+        "electronic" => &[
+            "Fred again..", "Disclosure", "RÜFÜS DU SOL", "Skrillex", "Calvin Harris",
+            "Peggy Gou", "deadmau5", "Flume", "Anyma", "Bicep",
+        ],
+        "indie" => &[
+            "Tame Impala", "Mac DeMarco", "Сироткин", "Дайте танк (!)", "The Neighbourhood",
+            "Phoebe Bridgers", "Wallows", "Clairo", "Перемотка", "Børns",
+        ],
+        "lofi" => &[
+            "Jinsang", "Idealism", "Kupla", "eevee", "SwuM",
+            "Nujabes", "L'Indécis", "Purrple Cat", "Mondo Loops", "j'san",
+        ],
+        "metal" => &[
+            "Slipknot", "Rammstein", "Metallica", "System Of A Down", "Slaughter to Prevail",
+            "Ария", "Architects", "Deftones", "Korn", "Lorna Shore",
+        ],
+        "workout" => &[
+            "NEFFEX", "The Prodigy", "Pendulum", "Skillet", "Eminem",
+            "NF", "Sub Focus", "Chase & Status", "Zardonic", "Linkin Park",
+        ],
+        "road" => &[
+            "The Weeknd", "Tame Impala", "Daft Punk", "M83", "Imagine Dragons",
+            "Twenty One Pilots", "Скриптонит", "Coldplay", "Foster The People", "Баста",
+        ],
+        "focus" => &[
+            "Ludovico Einaudi", "Ólafur Arnalds", "Nils Frahm", "Max Richter", "Tycho",
+            "Brian Eno", "Hans Zimmer", "Bonobo", "Hammock", "Kiasmos",
+        ],
+        "evening" => &[
+            "Cigarettes After Sex", "Lana Del Rey", "Frank Ocean", "Men I Trust", "Rhye",
+            "Sade", "The xx", "Chet Faker", "Joji", "FKA twigs",
+        ],
+        "drive" => &[
+            "Kordhell", "DVRST", "INTERWORLD", "PlayaPhonk", "Pharmacist",
+            "KSLV Noh", "LXST CXNTURY", "SXMPRA", "SHADXWBXRN", "Ghostface Playa",
+        ],
+        "night" => &[
+            "Kavinsky", "The Midnight", "Timecop1983", "Molchat Doma", "Mr.Kitty",
+            "Home", "Lorn", "M83", "Crystal Castles", "Boy Harsher",
+        ],
+        _ => &[
+            "The Weeknd", "Tame Impala", "Dua Lipa", "Arctic Monkeys", "Daft Punk", "Billie Eilish",
+        ],
+    }
+}
+
+fn discover_forbidden_genres(id: &str) -> &'static [u64] {
+    match id {
+        "focus" | "lofi" | "evening" => &[7, 8, 10, 12],
+        "metal" => &[2, 4, 12, 15, 16],
+        "rock" => &[12, 16],
+        "classical" => &[3, 7, 8, 12],
+        "pop" => &[7, 12, 16],
+        "hiphop" | "rap" => &[7, 12, 16],
+        "electronic" => &[12, 16],
+        "drive" | "workout" => &[4, 12, 16],
+        _ => &[],
+    }
+}
+
+static DISCOVER_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+async fn fetch_artist_seed(a: &App, key: &str, artist: &str, pick_idx: usize) -> Option<Value> {
+    let v = call(
+        a,
+        key,
+        "audio.search",
+        json!({"q": artist, "performer_only": 1, "count": 10, "sort": 2}),
+    )
+    .await
+    .ok()?;
+    let list: Vec<Value> = tracks(&v)
+        .into_iter()
+        .filter(|t| {
+            t["vkOwnerId"].as_i64().is_some()
+                && t["vkAudioId"].as_i64().is_some()
+                && t["url"].as_str().is_some_and(|u| !u.is_empty())
+        })
+        .collect();
+    if list.is_empty() {
+        None
+    } else {
+        Some(list[pick_idx % list.len()].clone())
+    }
+}
+
 async fn cached_library(a: &App, key: &str) -> Vec<Value> {
     if key.is_empty() {
         return vec![];
@@ -447,20 +563,36 @@ async fn cached_recs(a: &App, key: &str, force: bool) -> Vec<Value> {
             }
         }
     }
-    if let Ok(v) = call(
-        a,
-        key,
-        "audio.getRecommendations",
-        json!({"count": 200, "shuffle": 1}),
-    )
-    .await
-    {
-        let list = tracks(&v);
-        *a.vk_recs_cache.lock().await = Some((key.to_string(), Instant::now(), list.clone()));
-        list
-    } else {
-        vec![]
+    // Pull 2 pages of VK personalized ML recommendations in parallel (up to ~350-400 fresh tracks!)
+    let (p1, p2) = tokio::join!(
+        call(
+            a,
+            key,
+            "audio.getRecommendations",
+            json!({"count": 200, "offset": 0, "shuffle": 1}),
+        ),
+        call(
+            a,
+            key,
+            "audio.getRecommendations",
+            json!({"count": 200, "offset": 200, "shuffle": 1}),
+        ),
+    );
+    let mut list = Vec::new();
+    let mut seen = HashSet::new();
+    for res in [p1, p2] {
+        if let Ok(v) = res {
+            for t in tracks(&v) {
+                if seen.insert(t["id"].clone()) {
+                    list.push(t);
+                }
+            }
+        }
     }
+    if !list.is_empty() {
+        *a.vk_recs_cache.lock().await = Some((key.to_string(), Instant::now(), list.clone()));
+    }
+    list
 }
 
 async fn fetch_popular(a: &App, key: &str, genre_id: Option<u64>, only_eng: u8, count: u32) -> Vec<Value> {
@@ -492,12 +624,17 @@ async fn fetch_target_recs(a: &App, key: &str, seed: &Value, count: u32) -> Vec<
 
 pub async fn discover(State(a): State<Shared>, Json(r): Json<DiscoverReq>) -> Api {
     use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::sync::atomic::Ordering;
 
     let key = token(&r.token);
     let (primary_gids, allowed_gids) = discover_genre_spec(&r.id, r.genre_id);
-    let mut strict_fresh: Vec<Value> = vec![];
-    let mut strict_known: Vec<Value> = vec![];
-    let mut fallback_pool: Vec<Value> = vec![];
+    let forbidden_gids = discover_forbidden_genres(&r.id);
+    let click_seq = DISCOVER_COUNTER.fetch_add(1, Ordering::Relaxed);
+
+    let mut tier1_fresh: Vec<Value> = vec![];
+    let mut tier2_fresh: Vec<Value> = vec![];
+    let mut tier3_played_fresh: Vec<Value> = vec![];
+    let mut tier4_recs_any: Vec<Value> = vec![];
 
     let (played_ids, date_str, nonce) = {
         let s = a.state.lock().await;
@@ -516,22 +653,27 @@ pub async fn discover(State(a): State<Shared>, Json(r): Json<DiscoverReq>) -> Ap
 
     if !key.is_empty() {
         let g1 = primary_gids.first().copied();
-        let g2 = primary_gids.get(1).copied().or(g1);
         let first_eng = if r.id == "hiphop" { 1 } else { 0 };
-        let second_eng = if r.id == "hiphop" {
-            0
-        } else if primary_gids.len() == 1 {
-            1
-        } else {
-            0
+        let artists = discover_seed_artists(&r.id);
+        let rot = {
+            let mut h = DefaultHasher::new();
+            (&r.id, &date_str, nonce, click_seq).hash(&mut h);
+            h.finish() as usize
         };
+        let art_a = artists[rot % artists.len()];
+        let art_b = artists[(rot + 3) % artists.len()];
+        let art_c = artists[(rot + 6) % artists.len()];
+        let track_pick = (rot / 7) % 5;
 
-        // Run real VK genre charts + personalized ML recommendations + cached library IN PARALLEL (zero keyword search!)
-        let (pop1, pop2, recs, user_lib) = tokio::join!(
-            fetch_popular(&a, key, g1, first_eng, 120),
-            fetch_popular(&a, key, g2, second_eng, 100),
+        // Batch 1 (parallel): personalized recs, cached user library (for exclusion!),
+        // 3 curated artist track IDs (strictly for ML seeding!), and bonus popular chart
+        let (recs, user_lib, seed_a, seed_b, seed_c, pop1) = tokio::join!(
             cached_recs(&a, key, false),
             cached_library(&a, key),
+            fetch_artist_seed(&a, key, art_a, track_pick),
+            fetch_artist_seed(&a, key, art_b, track_pick + 1),
+            fetch_artist_seed(&a, key, art_c, track_pick + 2),
+            fetch_popular(&a, key, g1, first_eng, 80),
         );
 
         let lib_ids: HashSet<Value> = user_lib.iter().map(|t| t["id"].clone()).collect();
@@ -552,106 +694,123 @@ pub async fn discover(State(a): State<Shared>, Json(r): Json<DiscoverReq>) -> Ap
             let gid = track_genre_id(t);
             gid > 0 && primary_gids.contains(&gid)
         };
+        let is_forbidden = |t: &Value| {
+            let gid = track_genre_id(t);
+            gid > 0 && forbidden_gids.contains(&gid)
+        };
 
-        // Pick 2 real tracks of this genre to seed VK's ML recommendation graph (just like "Открытия"!)
-        let seed_skip = if r.id == "hiphop" { 1 } else { 0 };
-        let user_seed = user_lib
+        // Pick 3 seeds for VK's neural `audio.getRecommendations(target_audio=...)` graph:
+        // 2 curated genre/mood seeds + 1 personalized seed matching this genre (or 3rd curated seed)
+        let pers_seed = recs
             .iter()
-            .filter(|t| is_allowed(t))
-            .nth(seed_skip)
-            .or_else(|| user_lib.iter().find(|t| is_allowed(t)))
-            .cloned()
-            .or_else(|| pop2.first().cloned());
-        let pop_seed = pop1
-            .iter()
-            .find(|t| is_allowed(t) && !is_in_lib(t))
-            .or_else(|| pop1.first())
-            .or_else(|| pop2.get(1))
+            .filter(|t| is_primary(t) && !is_in_lib(t))
+            .nth(rot % 3)
+            .or_else(|| user_lib.iter().filter(|t| is_primary(t)).nth(rot % 4))
             .cloned();
+        let s1 = seed_a;
+        let s2 = seed_b;
+        let s3 = pers_seed.or(seed_c);
 
-        let (seed_recs_1, seed_recs_2) = tokio::join!(
+        // Batch 2 (parallel): expand all 3 seeds through VK's genuine ML recommendation engine!
+        let (ml1, ml2, ml3) = tokio::join!(
             async {
-                if let Some(ref s) = user_seed {
-                    fetch_target_recs(&a, key, s, 60).await
+                if let Some(ref s) = s1 {
+                    fetch_target_recs(&a, key, s, 80).await
                 } else {
                     vec![]
                 }
             },
             async {
-                if let Some(ref s) = pop_seed {
-                    fetch_target_recs(&a, key, s, 60).await
+                if let Some(ref s) = s2 {
+                    fetch_target_recs(&a, key, s, 80).await
                 } else {
                     vec![]
                 }
-            }
+            },
+            async {
+                if let Some(ref s) = s3 {
+                    fetch_target_recs(&a, key, s, 80).await
+                } else {
+                    vec![]
+                }
+            },
         );
 
-        let mut push_bucket = |t: Value, strict: bool| {
-            if !strict {
-                fallback_pool.push(t);
-            } else if !is_in_lib(&t) && !played_ids.contains(&t["id"]) {
-                strict_fresh.push(t);
-            } else {
-                strict_known.push(t);
-            }
-        };
-
-        // 1. User's personalized ML recommendations matching this genre (highest quality, like "Открытия")
+        // STRICT FRESHNESS RULE: NEVER include tracks already in user's "Моя музыка"!
+        // 1. Personalized VK ML recommendations matching this exact genre
         for t in recs {
-            if is_allowed(&t) {
-                push_bucket(t, true);
+            if is_in_lib(&t) || is_forbidden(&t) {
+                continue;
             }
-        }
-        // 2. Target-seeded ML recommendations matching this genre
-        for t in seed_recs_1.into_iter().chain(seed_recs_2.into_iter()) {
             if is_allowed(&t) {
-                push_bucket(t, true);
-            } else if is_primary(&t) {
-                push_bucket(t, false);
-            }
-        }
-        // 3. Official VK popular tracks of this exact genre_id
-        for t in pop1.into_iter().chain(pop2.into_iter()) {
-            let gid = track_genre_id(&t);
-            if is_allowed(&t) || gid == 0 || gid == 18 {
-                push_bucket(t, true);
-            } else if is_primary(&t) {
-                push_bucket(t, false);
-            }
-        }
-        // 4. User's own library tracks of this genre as extra fallback
-        for t in user_lib {
-            if is_allowed(&t) {
-                strict_known.push(t);
+                if played_ids.contains(&t["id"]) {
+                    tier3_played_fresh.push(t);
+                } else {
+                    tier1_fresh.push(t);
+                }
+            } else {
+                tier4_recs_any.push(t);
             }
         }
 
-        // Daily + section-specific deterministic shuffle so tracks feel fresh and never static
+        // 2. Multi-seed VK ML recommendation waves (exact genre/mood sound!)
+        for t in ml1.into_iter().chain(ml2.into_iter()).chain(ml3.into_iter()) {
+            if is_in_lib(&t) || is_forbidden(&t) {
+                continue;
+            }
+            let gid = track_genre_id(&t);
+            if played_ids.contains(&t["id"]) {
+                tier3_played_fresh.push(t);
+            } else if is_allowed(&t) || gid == 0 || gid == 18 {
+                tier1_fresh.push(t);
+            } else {
+                tier2_fresh.push(t);
+            }
+        }
+
+        // 3. Bonus VK popular chart for this genre (when token supports it)
+        for t in pop1 {
+            if is_in_lib(&t) || is_forbidden(&t) {
+                continue;
+            }
+            let gid = track_genre_id(&t);
+            if played_ids.contains(&t["id"]) {
+                tier3_played_fresh.push(t);
+            } else if is_allowed(&t) || gid == 0 || gid == 18 {
+                tier1_fresh.push(t);
+            } else {
+                tier2_fresh.push(t);
+            }
+        }
+
         let shuffle_list = |list: &mut Vec<Value>, salt: &str| {
             list.sort_by_cached_key(|t| {
                 let mut hash = DefaultHasher::new();
-                (salt, &r.id, &date_str, nonce, &t["id"]).hash(&mut hash);
+                (salt, &r.id, &date_str, nonce, click_seq, &t["id"]).hash(&mut hash);
                 hash.finish()
             });
         };
-        shuffle_list(&mut strict_fresh, "disc_fresh");
-        shuffle_list(&mut strict_known, "disc_known");
-        shuffle_list(&mut fallback_pool, "disc_fb");
+        shuffle_list(&mut tier1_fresh, "disc_t1");
+        shuffle_list(&mut tier2_fresh, "disc_t2");
+        shuffle_list(&mut tier3_played_fresh, "disc_t3");
+        shuffle_list(&mut tier4_recs_any, "disc_t4");
     } else {
         let s = a.state.lock().await;
-        strict_fresh.extend(s["localTracks"].as_array().unwrap().iter().cloned());
+        tier1_fresh.extend(s["localTracks"].as_array().unwrap().iter().cloned());
     }
 
-    let strict_fresh = diversify_artists(strict_fresh, 2);
-    let strict_known = diversify_artists(strict_known, 2);
+    let tier1_fresh = diversify_artists(tier1_fresh, 2);
+    let tier2_fresh = diversify_artists(tier2_fresh, 2);
+    let tier3_played_fresh = diversify_artists(tier3_played_fresh, 2);
 
     let mut seen = HashSet::new();
     let mut seen_keys = HashSet::new();
     let mut final_tracks = vec![];
-    for t in strict_fresh
+    for t in tier1_fresh
         .into_iter()
-        .chain(strict_known.into_iter())
-        .chain(fallback_pool.into_iter())
+        .chain(tier2_fresh.into_iter())
+        .chain(tier3_played_fresh.into_iter())
+        .chain(tier4_recs_any.into_iter())
     {
         if final_tracks.len() >= 45 {
             break;
@@ -671,15 +830,11 @@ pub async fn discover(State(a): State<Shared>, Json(r): Json<DiscoverReq>) -> Ap
         .take(4)
         .collect();
     let badge = if r.kind == "genre" {
-        "ЖАНР • VK"
+        "ЖАНР • РЕКОМЕНДАЦИИ VK"
     } else {
-        "НАСТРОЕНИЕ • VK"
+        "НАСТРОЕНИЕ • РЕКОМЕНДАЦИИ VK"
     };
-    let subtitle = if r.kind == "genre" {
-        format!("{} треков по жанру", final_tracks.len())
-    } else {
-        format!("{} треков под настроение", final_tracks.len())
-    };
+    let subtitle = format!("{} новых треков из рекомендаций VK", final_tracks.len());
     Ok(Json(json!({
         "section": {
             "id": format!("discover_{}", r.id),
@@ -701,14 +856,31 @@ pub async fn mixes(State(a): State<Shared>, Json(r): Json<Mix>) -> Api {
     let mut similar = vec![];
     let mut mood_pool = vec![];
 
+    let mut hist = Value::Null;
+    let _ = a
+        .update(|s| {
+            let h = history(s);
+            if r.force_refresh {
+                h["seedNonce"] = json!(h["seedNonce"].as_u64().unwrap_or(0) + 1)
+            }
+            hist = h.clone();
+        })
+        .await?;
+    let nonce = hist["seedNonce"].as_u64().unwrap_or(0) as usize;
+
     if !key.is_empty() {
         let (mood_prim, _) = mood_genre_ids(&r.prefs.mood);
         let mood_g1 = mood_prim.first().copied();
-        let mood_g2 = mood_prim.get(1).copied();
+        let mood_artists = mood_seed_artists(&r.prefs.mood);
+        let mood_art = if mood_artists.is_empty() {
+            None
+        } else {
+            Some(mood_artists[nonce % mood_artists.len()])
+        };
         let want_inst = r.prefs.language == "instrumental";
 
-        // Fetch personalized recs, cached user library, RU+ENG charts, and optional genre-based mood/instrumental IN PARALLEL!
-        let (r_recs, r_lib, r_pop_ru, r_pop_en, r_mood1, r_mood2, r_inst) = tokio::join!(
+        // Batch 1 (parallel): 2-page personalized recs, cached user library, charts, and mood seed
+        let (r_recs, r_lib, r_pop_ru, r_pop_en, r_mood_pop, r_mood_seed, r_inst_seed) = tokio::join!(
             cached_recs(&a, key, r.force_refresh),
             cached_library(&a, key),
             fetch_popular(&a, key, None, 0, 150),
@@ -721,17 +893,17 @@ pub async fn mixes(State(a): State<Shared>, Json(r): Json<Mix>) -> Api {
                 }
             },
             async {
-                if let Some(g) = mood_g2 {
-                    fetch_popular(&a, key, Some(g), 0, 70).await
+                if let Some(art) = mood_art {
+                    fetch_artist_seed(&a, key, art, nonce % 4).await
                 } else {
-                    vec![]
+                    None
                 }
             },
             async {
                 if want_inst {
-                    fetch_popular(&a, key, Some(6), 0, 80).await
+                    fetch_artist_seed(&a, key, "Ludovico Einaudi", nonce % 4).await
                 } else {
-                    vec![]
+                    None
                 }
             },
         );
@@ -745,43 +917,65 @@ pub async fn mixes(State(a): State<Shared>, Json(r): Json<Mix>) -> Api {
             popular.extend(r_pop_ru);
             popular.extend(r_pop_en);
         }
-        mood_pool.extend(r_mood1);
-        mood_pool.extend(r_mood2);
-        mood_pool.extend(r_inst);
+        mood_pool.extend(r_mood_pop);
 
-        // Fetch "Похоже на прослушанное" seeded from user's top tracks in parallel (2 seeds for variety!)
-        let seed1 = user_lib.first().cloned();
-        let seed2 = user_lib.get(3).cloned();
-        let (sim1, sim2) = tokio::join!(
+        // Batch 2 (parallel): expand 3 rotated user seeds for fresh ML recs + mood/instrumental ML waves!
+        let lib_len = user_lib.len();
+        let pick_lib = |offset: usize| -> Option<Value> {
+            if lib_len == 0 {
+                None
+            } else {
+                Some(user_lib[(nonce * 3 + offset) % lib_len].clone())
+            }
+        };
+        let seed1 = pick_lib(0);
+        let seed2 = if lib_len > 3 { pick_lib(3) } else { None };
+        let seed3 = if lib_len > 7 { pick_lib(7) } else { None };
+
+        let (sim1, sim2, sim3, mood_ml, inst_ml) = tokio::join!(
             async {
                 if let Some(ref s) = seed1 {
-                    fetch_target_recs(&a, key, s, 30).await
+                    fetch_target_recs(&a, key, s, 45).await
                 } else {
                     vec![]
                 }
             },
             async {
                 if let Some(ref s) = seed2 {
-                    fetch_target_recs(&a, key, s, 30).await
+                    fetch_target_recs(&a, key, s, 45).await
                 } else {
                     vec![]
                 }
-            }
+            },
+            async {
+                if let Some(ref s) = seed3 {
+                    fetch_target_recs(&a, key, s, 45).await
+                } else {
+                    vec![]
+                }
+            },
+            async {
+                if let Some(ref s) = r_mood_seed {
+                    fetch_target_recs(&a, key, s, 60).await
+                } else {
+                    vec![]
+                }
+            },
+            async {
+                if let Some(ref s) = r_inst_seed {
+                    fetch_target_recs(&a, key, s, 60).await
+                } else {
+                    vec![]
+                }
+            },
         );
         similar.extend(sim1);
         similar.extend(sim2);
+        similar.extend(sim3);
+        mood_pool.extend(mood_ml);
+        mood_pool.extend(inst_ml);
     }
 
-    let mut hist = Value::Null;
-    let _ = a
-        .update(|s| {
-            let h = history(s);
-            if r.force_refresh {
-                h["seedNonce"] = json!(h["seedNonce"].as_u64().unwrap_or(0) + 1)
-            }
-            hist = h.clone();
-        })
-        .await?;
     let s = a.state.lock().await;
     user_lib.extend(s["localTracks"].as_array().unwrap().iter().cloned());
     user_lib.extend(s["likedTracksCache"].as_object().unwrap().values().cloned());
@@ -857,18 +1051,18 @@ fn build_rich(
     sort_seeded(&mut sim_clean, "sim");
     sort_seeded(&mut mood_clean, "mood");
 
-    // 1. Fresh personalized recs NOT already in user's library (diversified by artist)
-    let recs_fresh: Vec<Value> = diversify_artists(
-        recs_clean
-            .iter()
-            .filter(|t| !is_in_lib(t))
-            .cloned()
-            .collect(),
-        2,
-    );
+    // 1. Fresh personalized recs + target-seeded ML waves NOT already in user's library
+    let mut fresh_pool: Vec<Value> = Vec::new();
+    let mut fresh_seen_ids = HashSet::new();
+    for t in recs_clean.iter().chain(sim_clean.iter()) {
+        if !is_in_lib(t) && fresh_seen_ids.insert(t["id"].clone()) {
+            fresh_pool.push(t.clone());
+        }
+    }
+    let recs_fresh: Vec<Value> = diversify_artists(fresh_pool, 2);
 
     // 2. Truly independent NEW & CURRENTLY POPULAR releases:
-    //    Taken from VK's official popular charts, sorted by newest release/upload date first (14-day buckets)!
+    //    Prefers VK popular charts + recent fresh VK recs outside user's library & existing artists!
     let sort_newest = |list: &mut Vec<Value>, salt: &str| {
         list.sort_by_cached_key(|t| {
             let bucket = track_date(t) / (14 * 86_400);
@@ -880,23 +1074,27 @@ fn build_rich(
 
     let mut new_unrelated: Vec<Value> = pop_clean
         .iter()
+        .chain(recs_fresh.iter())
         .filter(|t| !is_in_lib(t) && !lib_artists.contains(&norm_artist(t)))
         .cloned()
         .collect();
+    {
+        let mut seen_new = HashSet::new();
+        new_unrelated.retain(|t| seen_new.insert(t["id"].clone()));
+    }
     sort_newest(&mut new_unrelated, "new_rel_indep");
 
     if new_unrelated.len() < 30 {
         let mut extra: Vec<Value> = pop_clean
             .iter()
+            .chain(recs_fresh.iter())
             .filter(|t| !is_in_lib(t) && !new_unrelated.iter().any(|x| x["id"] == t["id"]))
             .cloned()
             .collect();
+        let mut seen_extra = HashSet::new();
+        extra.retain(|t| seen_extra.insert(t["id"].clone()));
         sort_newest(&mut extra, "new_rel_pop");
         new_unrelated.extend(extra);
-    }
-    if new_unrelated.is_empty() {
-        new_unrelated = recs_fresh.clone();
-        sort_newest(&mut new_unrelated, "new_rel_fb");
     }
     let new_unrelated = diversify_artists(new_unrelated, 2);
 
@@ -955,7 +1153,10 @@ fn build_rich(
         }
     }
 
-    let f_mood = filter_lang(&mood_clean);
+    let f_mood: Vec<Value> = filter_lang(&mood_clean)
+        .into_iter()
+        .filter(|t| !is_in_lib(t))
+        .collect();
     let f_recs = filter_lang(&filter_mood(&recs_fresh));
     let f_new = filter_lang(&filter_mood(&new_unrelated));
     let f_lib = filter_lang(&filter_mood(&lib_clean));
@@ -970,10 +1171,10 @@ fn build_rich(
         }
         "unfamiliar" => {
             if !f_mood.is_empty() {
-                push_unique(&mut hero_tracks, &mut hero_seen, &f_mood, 18);
+                push_unique(&mut hero_tracks, &mut hero_seen, &f_mood, 20);
             }
-            push_unique(&mut hero_tracks, &mut hero_seen, &f_recs, 27);
-            push_unique(&mut hero_tracks, &mut hero_seen, &f_new, 18);
+            push_unique(&mut hero_tracks, &mut hero_seen, &f_recs, 30);
+            push_unique(&mut hero_tracks, &mut hero_seen, &f_new, 15);
         }
         "new" => {
             if !f_mood.is_empty() {
@@ -983,12 +1184,12 @@ fn build_rich(
             push_unique(&mut hero_tracks, &mut hero_seen, &f_recs, 12);
         }
         _ => {
-            // Standard smart balance: mostly fresh tailored tracks + some of user's own music
+            // Standard smart balance: ~85% brand-new tailored VK recommendations + ~15% user's own favorites
             if !f_mood.is_empty() {
-                push_unique(&mut hero_tracks, &mut hero_seen, &f_mood, 16);
+                push_unique(&mut hero_tracks, &mut hero_seen, &f_mood, 18);
             }
-            push_unique(&mut hero_tracks, &mut hero_seen, &f_recs, 32);
-            push_unique(&mut hero_tracks, &mut hero_seen, &f_lib, 12);
+            push_unique(&mut hero_tracks, &mut hero_seen, &f_recs, 38);
+            push_unique(&mut hero_tracks, &mut hero_seen, &f_lib, 7);
             if hero_tracks.len() < 45 {
                 let rem = 45 - hero_tracks.len();
                 push_unique(&mut hero_tracks, &mut hero_seen, &f_new, rem);
@@ -1041,29 +1242,64 @@ fn build_rich(
             }
         }
         if names.is_empty() {
-            "По вашему вкусу".to_string()
+            "Новые рекомендации по вашему вкусу".to_string()
         } else {
-            format!("Вы слушали: {}", names.join(", "))
+            format!("Новые треки · {}", names.join(", "))
         }
     };
 
-    // Build personalized "Плейлист дня 1 / 2 / 3" slices from distinct mixes of recs + lib
-    let mut combined_taste = vec![];
-    let mut taste_seen = HashSet::new();
-    for t in recs_fresh.iter().chain(lib_clean.iter()) {
-        if taste_seen.insert(t["id"].clone()) {
-            combined_taste.push(t.clone());
-        }
-    }
-    sort_seeded(&mut combined_taste, "day_clusters");
+    // Build personalized "Плейлист дня 1 / 2 / 3" slices: ~85% brand-new VK recs + ~15% favorites
+    let mut fresh_day_pool = recs_fresh.clone();
+    sort_seeded(&mut fresh_day_pool, "day_fresh_clusters");
     let day_slice = |offset: usize| -> Vec<Value> {
-        if combined_taste.is_empty() {
-            return vec![];
+        let mut out: Vec<Value> = Vec::new();
+        let mut d_seen: HashSet<Value> = HashSet::new();
+        // Up to 25 fresh VK recommendations per daily playlist (non-overlapping stride-3 slices)
+        if !fresh_day_pool.is_empty() {
+            let flen = fresh_day_pool.len();
+            let take_fresh = (flen / 3).max(1).min(25);
+            for i in 0..take_fresh {
+                let idx = (offset + i * 3) % flen;
+                let t = &fresh_day_pool[idx];
+                if d_seen.insert(t["id"].clone()) {
+                    out.push(t.clone());
+                }
+            }
+            // If fresh pool is smaller than 75, fill up to 25 from remaining fresh tracks
+            if out.len() < 25 {
+                for i in 0..flen {
+                    if out.len() >= 25 {
+                        break;
+                    }
+                    let idx = (offset * 7 + i) % flen;
+                    let t = &fresh_day_pool[idx];
+                    if d_seen.insert(t["id"].clone()) {
+                        out.push(t.clone());
+                    }
+                }
+            }
         }
-        let len = combined_taste.len();
-        (0..len.min(30))
-            .map(|i| combined_taste[(offset + i * 3) % len].clone())
-            .collect()
+        // Add up to 5 familiar favorites (or fill remaining if offline/no recs)
+        if !lib_clean.is_empty() {
+            let llen = lib_clean.len();
+            let target_total = 30;
+            for i in 0..llen {
+                if out.len() >= target_total {
+                    break;
+                }
+                let idx = (offset + i * 3) % llen;
+                let t = &lib_clean[idx];
+                if d_seen.insert(t["id"].clone()) {
+                    out.push(t.clone());
+                }
+            }
+        }
+        sort_seeded(&mut out, match offset {
+            0 => "day_ord_1",
+            1 => "day_ord_2",
+            _ => "day_ord_3",
+        });
+        out
     };
     let day1 = day_slice(0);
     let day2 = day_slice(1);
@@ -1228,6 +1464,23 @@ mod tests {
         assert_eq!(new_sec["id"], "mix_new");
         assert_eq!(new_sec["tracks"][0]["id"], "new");
     }
+    #[test]
+    fn day_playlists_are_mostly_new() {
+        let h = json!({"date":"2026-12-12","playedIds":[],"seedNonce":0});
+        let lib: Vec<Value> = (0..100)
+            .map(|i| json!({"id":format!("lib_{i}"),"artist":format!("OldArt{i}"),"title":format!("Old{i}"),"url":"u"}))
+            .collect();
+        let recs: Vec<Value> = (0..90)
+            .map(|i| json!({"id":format!("rec_{i}"),"artist":format!("NewArt{i}"),"title":format!("New{i}"),"url":"u"}))
+            .collect();
+        let m = build_rich(recs, lib, vec![], vec![], vec![], &h, &MixPrefs::default());
+        let day1_tracks = m["sections"][2]["tracks"].as_array().unwrap();
+        let fresh_count = day1_tracks
+            .iter()
+            .filter(|t| t["id"].as_str().unwrap_or("").starts_with("rec_"))
+            .count();
+        assert!(fresh_count >= 24, "Expected mostly new tracks in day1, got {fresh_count}");
+    }
 }
 
 #[cfg(test)]
@@ -1355,6 +1608,10 @@ mod provider {
             post("mixes", json!({})).await["mixes"]["hero"]["trackCount"],
             45
         );
+        let disc = post("discover", json!({"kind":"genre","id":"rock","title":"Рок"})).await;
+        let disc_tracks = disc["section"]["tracks"].as_array().unwrap();
+        assert!(!disc_tracks.is_empty());
+        assert!(disc_tracks.iter().all(|t| t["id"] != "vk_5_22"));
         let state = || {
             serde_json::from_slice::<Value>(&std::fs::read(dir.path().join("state.json")).unwrap())
                 .unwrap()
