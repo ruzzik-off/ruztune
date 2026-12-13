@@ -77,7 +77,39 @@ const platforms = [
     "iPhone с iOS 15 или новее. IPA не подписан. Сохраните его в «Файлы» без распаковки.<br><strong>AltStore Classic / SideStore</strong> — в настроенном приложении откройте My Apps → + и выберите IPA. Для AltStore нужен AltServer, для SideStore — локальный VPN.<br><strong>Sideloadly</strong> — подключите iPhone к ПК или Mac, перетащите IPA, введите Apple ID и нажмите Start.<br><strong>TrollStore</strong> — только на совместимых версиях iOS. Поделитесь IPA с TrollStore и нажмите Install.<br>С бесплатным Apple ID обновляйте подпись каждые 7 дней. Для подписи разработчика подтвердите доверие профилю, на iOS 16+ включите режим разработчика.",
   ],
 ];
-const { assets } = await fetch("release.json").then((r) => r.json());
+const REPO = "vadimtatarinov671-pixel/ruztune";
+const RELEASES_PAGE = `https://github.com/${REPO}/releases/latest`;
+
+async function loadReleaseData() {
+  try {
+    const res = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`, {
+      headers: { Accept: "application/vnd.github+json" },
+    });
+    if (res.ok) {
+      const rel = await res.json();
+      if (Array.isArray(rel.assets) && rel.assets.length > 0) {
+        return {
+          tagName: rel.tag_name || "v0.1.1",
+          url: rel.html_url || RELEASES_PAGE,
+          assets: rel.assets.map((a) => ({
+            name: a.name,
+            size: a.size,
+            url: a.browser_download_url,
+          })),
+        };
+      }
+    }
+  } catch {}
+  return fetch("release.json").then((r) => r.json());
+}
+
+const releaseData = await loadReleaseData();
+const assets = releaseData.assets || [];
+const footerLink = $("#releaseFooterLink");
+if (footerLink && releaseData.tagName) {
+  footerLink.href = releaseData.url || RELEASES_PAGE;
+  footerLink.textContent = `Релиз ${releaseData.tagName} ↗`;
+}
 const asset = (ext) => assets.find((a) => a.name.endsWith(ext));
 const types = [
   "Установщик EXE",
@@ -96,13 +128,18 @@ function select(id) {
     .querySelectorAll(".tabs button")
     .forEach((el, i) => el.setAttribute("aria-pressed", i === id));
   $("#unsigned").hidden = id !== 3;
-  $("#quick").href = asset(exts[0]).url;
+  const first = asset(exts[0]);
+  $("#quick").href = first ? first.url : RELEASES_PAGE;
   $("#quick").innerHTML = icon("download") + "Скачать для " + name;
   $("#builds").innerHTML =
     exts
       .map((ext) => {
         const a = asset(ext);
-        return `<div class="file"><div>${types[extensions.indexOf(ext)]} · ${(a.size / 1e6).toFixed(1).replace(".", ",")} МБ<small>${a.name}</small></div><a class="primary" aria-label="Скачать ${a.name}" href="${a.url}">${icon("download")}Скачать</a></div>`;
+        if (!a) {
+          return `<div class="file"><div>${types[extensions.indexOf(ext)]}<small>Собирается в релизе ${releaseData.tagName || "v0.1.1"}...</small></div><a class="primary" href="${RELEASES_PAGE}">${icon("download")}Релизы</a></div>`;
+        }
+        const sizeLabel = a.size ? ` · ${(a.size / 1e6).toFixed(1).replace(".", ",")} МБ` : "";
+        return `<div class="file"><div>${types[extensions.indexOf(ext)]}${sizeLabel}<small>${a.name}</small></div><a class="primary" aria-label="Скачать ${a.name}" href="${a.url}">${icon("download")}Скачать</a></div>`;
       })
       .join("") +
     "<p>" +

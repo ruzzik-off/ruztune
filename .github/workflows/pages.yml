@@ -6,6 +6,8 @@ on:
     paths:
       - 'website/**'
       - '.github/workflows/pages.yml'
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
@@ -26,6 +28,28 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+      - name: Sync release.json from latest GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh api "repos/${{ github.repository }}/releases/latest" > /tmp/latest.json 2>/dev/null; then
+            python3 - <<'PY'
+          import json
+          rel = json.load(open('/tmp/latest.json'))
+          out = {
+              'name': rel.get('name') or rel.get('tag_name') or 'RuzTune',
+              'tagName': rel.get('tag_name') or '',
+              'url': rel.get('html_url') or '',
+              'assets': [
+                  {'name': a['name'], 'size': a['size'], 'url': a['browser_download_url']}
+                  for a in rel.get('assets', [])
+              ],
+          }
+          if out['assets']:
+              with open('website/release.json', 'w', encoding='utf-8') as f:
+                  json.dump(out, f, ensure_ascii=False)
+          PY
+          fi
       - name: Setup Pages
         uses: actions/configure-pages@v5
       - name: Upload website artifact
