@@ -77,7 +77,7 @@ const platforms = [
     "iPhone с iOS 15 или новее. IPA не подписан. Сохраните его в «Файлы» без распаковки.<br><strong>AltStore Classic / SideStore</strong> — в настроенном приложении откройте My Apps → + и выберите IPA. Для AltStore нужен AltServer, для SideStore — локальный VPN.<br><strong>Sideloadly</strong> — подключите iPhone к ПК или Mac, перетащите IPA, введите Apple ID и нажмите Start.<br><strong>TrollStore</strong> — только на совместимых версиях iOS. Поделитесь IPA с TrollStore и нажмите Install.<br>С бесплатным Apple ID обновляйте подпись каждые 7 дней. Для подписи разработчика подтвердите доверие профилю, на iOS 16+ включите режим разработчика.",
   ],
 ];
-const REPO = "vadimtatarinov671-pixel/ruztune";
+const REPO = "ruzzik-off/ruztune";
 const RELEASES_PAGE = `https://github.com/${REPO}/releases/latest`;
 
 async function loadReleaseData() {
