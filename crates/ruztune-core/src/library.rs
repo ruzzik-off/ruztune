@@ -6,7 +6,7 @@ use uuid::Uuid;
 pub const MAX: usize = 150 * 1024 * 1024;
 pub async fn save(dir: &FilePath, state: &Value) -> std::io::Result<()> {
     let dir = dir.to_owned();
-    let bytes = serde_json::to_vec_pretty(state)?;
+    let bytes = serde_json::to_vec(state)?;
     tokio::task::spawn_blocking(move || {
         let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
         tmp.write_all(&bytes)?;

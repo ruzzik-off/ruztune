@@ -59,14 +59,14 @@ const EQ_PRESETS = [
   { id: "jazz", label: "Джаз", bands: [3, 1, 2, 3, 2] },
 ];
 const GENRE_CARDS = [
-  { id: "pop", title: "Поп", genreId: 2, query: "поп хиты", c1: "#38bdf8", c2: "#818cf8" },
-  { id: "hiphop", title: "Хип-хоп", genreId: 3, query: "хип-хоп рэп", c1: "#6366f1", c2: "#ec4899" },
-  { id: "rock", title: "Рок", genreId: 1, query: "рок хиты", c1: "#f97316", c2: "#ef4444" },
-  { id: "electronic", title: "Электроника", genreId: 6, query: "electronic dance", c1: "#06b6d4", c2: "#3b82f6" },
-  { id: "rap", title: "Рэп", genreId: 3, query: "русский рэп новинки", c1: "#8b5cf6", c2: "#0ea5e9" },
-  { id: "indie", title: "Инди", genreId: 17, query: "indie alternative", c1: "#a855f7", c2: "#14b8a6" },
-  { id: "lofi", title: "Lo-Fi", genreId: null, query: "lo-fi chill beats", c1: "#14b8a6", c2: "#6366f1" },
-  { id: "metal", title: "Метал", genreId: 19, query: "heavy metal rock", c1: "#64748b", c2: "#f43f5e" },
+  { id: "pop", title: "Поп", genreId: 2, c1: "#38bdf8", c2: "#818cf8" },
+  { id: "hiphop", title: "Хип-хоп", genreId: 3, c1: "#6366f1", c2: "#ec4899" },
+  { id: "rock", title: "Рок", genreId: 1, c1: "#f97316", c2: "#ef4444" },
+  { id: "electronic", title: "Электроника", genreId: 5, c1: "#06b6d4", c2: "#3b82f6" },
+  { id: "rap", title: "Рэп", genreId: 3, c1: "#8b5cf6", c2: "#0ea5e9" },
+  { id: "indie", title: "Инди", genreId: 17, c1: "#a855f7", c2: "#14b8a6" },
+  { id: "lofi", title: "Lo-Fi", genreId: 6, c1: "#14b8a6", c2: "#6366f1" },
+  { id: "metal", title: "Метал", genreId: 7, c1: "#64748b", c2: "#f43f5e" },
 ];
 const MOOD_ACTIVITY_CARDS = [
   { id: "workout", title: "Для тренировки", sub: "Максимум энергии", query: "workout phonk энергичная", c1: "#f97316", c2: "#e11d48" },
@@ -550,25 +550,48 @@ function getVkDisplayName(user) {
   return sn || "Аккаунт ВКонтакте";
 }
 
-function findMyVkTrack(track) {
-  if (!track || track.isRadio) return null;
-  // Direct ID match in user's VK library
-  let hit = state.vkTracks.find((t) => t.id === track.id);
-  if (hit) return hit;
-  // Match by vkAudioId if owned by current user
-  if (track.vkAudioId && state.vkUser?.id && track.vkOwnerId === state.vkUser.id) {
-    hit = state.vkTracks.find((t) => t.vkAudioId === track.vkAudioId);
-    if (hit) return hit;
+let _vkTrackIdx = { ref: null, len: -1, firstId: null, lastId: null, byId: new Map(), byAudioId: new Map(), byNorm: new Map() };
+
+function getVkTrackIndex() {
+  const arr = state.vkTracks;
+  const len = arr.length;
+  const firstId = len > 0 ? arr[0]?.id : null;
+  const lastId = len > 0 ? arr[len - 1]?.id : null;
+  if (_vkTrackIdx.ref === arr && _vkTrackIdx.len === len && _vkTrackIdx.firstId === firstId && _vkTrackIdx.lastId === lastId) {
+    return _vkTrackIdx;
   }
-  // Match by normalized title + artist (for tracks added from search/mixes that get a new audio_id on user's account)
+  const byId = new Map();
+  const byAudioId = new Map();
+  const byNorm = new Map();
+  for (let i = 0; i < len; i++) {
+    const t = arr[i];
+    if (!t) continue;
+    byId.set(t.id, t);
+    if (t.vkAudioId && !byAudioId.has(t.vkAudioId)) byAudioId.set(t.vkAudioId, t);
+    const nt = (t.title || "").trim().toLowerCase();
+    const na = (t.artist || "").trim().toLowerCase();
+    if (nt && na) {
+      const k = `${na}|${nt}`;
+      if (!byNorm.has(k)) byNorm.set(k, t);
+    }
+  }
+  _vkTrackIdx = { ref: arr, len, firstId, lastId, byId, byAudioId, byNorm };
+  return _vkTrackIdx;
+}
+
+function findMyVkTrack(track) {
+  if (!track || track.isRadio || state.vkTracks.length === 0) return null;
+  const idx = getVkTrackIndex();
+  const direct = idx.byId.get(track.id);
+  if (direct) return direct;
+  if (track.vkAudioId && state.vkUser?.id && track.vkOwnerId === state.vkUser.id) {
+    const byAid = idx.byAudioId.get(track.vkAudioId);
+    if (byAid) return byAid;
+  }
   const normT = (track.title || "").trim().toLowerCase();
   const normA = (track.artist || "").trim().toLowerCase();
   if (normT && normA) {
-    return state.vkTracks.find(
-      (t) =>
-        (t.title || "").trim().toLowerCase() === normT &&
-        (t.artist || "").trim().toLowerCase() === normA
-    ) || null;
+    return idx.byNorm.get(`${normA}|${normT}`) || null;
   }
   return null;
 }
@@ -1593,7 +1616,7 @@ function renderSidebar() {
       </div>
 
       <!-- Collapsible Playlists Section (Point 7) -->
-      <div style="width:100%">
+      <div class="sb-pl-section ${plCollapsed ? "collapsed" : ""}">
         <div class="sb-collapse-hdr sb-hide-collapsed" id="togglePlaylistsCollapseBtn" title="${plCollapsed ? "Развернуть плейлисты" : "Свернуть плейлисты"}">
           <span style="display:inline-flex;align-items:center;gap:6px;font-size:11px;font-weight:700;letter-spacing:0.06em;color:var(--text-muted)">
             <span class="sb-chevron ${plCollapsed ? "collapsed" : ""}">${SVG.chevron}</span>
@@ -3379,6 +3402,9 @@ function renderMixPrefsModal() {
 function renderApp(animateView = false) {
   applyThemeTokens();
   const shell = document.getElementById("appShell");
+  const prevPlScroll = shell.querySelector(".sb-pl-collapsible")?.scrollTop || 0;
+  const prevSbScroll = shell.querySelector(".ios-sidebar")?.scrollTop || 0;
+  const prevPanelScroll = !animateView ? (shell.querySelector(".glass-panel")?.scrollTop || 0) : 0;
 
   let viewHtml = "";
   if (state.tab === "library") viewHtml = renderLibraryView(animateView);
@@ -3395,6 +3421,19 @@ function renderApp(animateView = false) {
     </div>
     ${renderPlayerDock()}
   `;
+
+  if (prevPlScroll) {
+    const plEl = shell.querySelector(".sb-pl-collapsible");
+    if (plEl) plEl.scrollTop = prevPlScroll;
+  }
+  if (prevSbScroll) {
+    const sbEl = shell.querySelector(".ios-sidebar");
+    if (sbEl) sbEl.scrollTop = prevSbScroll;
+  }
+  if (prevPanelScroll) {
+    const panelEl = shell.querySelector(".glass-panel");
+    if (panelEl) panelEl.scrollTop = prevPanelScroll;
+  }
 
   renderWebFloatingHud();
   if (state.fullPlayerOpen) renderMobileFullPlayer();
@@ -3707,43 +3746,45 @@ function bindEvents() {
     });
   });
 
-  // Track rows: play / like / download / add-to-pl / delete
-  document.querySelectorAll("[data-play-track]").forEach((el) => {
-    el.addEventListener("click", (e) => {
+  // Track rows: single delegated click handler per list (fast for 1,000+ track libraries)
+  document.querySelectorAll(".track-list").forEach((listEl) => {
+    listEl.addEventListener("click", (e) => {
+      const likeBtn = e.target.closest("[data-like-track]");
+      if (likeBtn) {
+        e.stopPropagation();
+        const tr = getAllTracksMap().get(likeBtn.getAttribute("data-like-track"));
+        if (tr) toggleFavorite(tr);
+        return;
+      }
+      const dlBtn = e.target.closest("[data-dl-track]");
+      if (dlBtn) {
+        e.stopPropagation();
+        const tr = getAllTracksMap().get(dlBtn.getAttribute("data-dl-track"));
+        if (tr) downloadTrackToPC(tr);
+        return;
+      }
+      const addPlBtn = e.target.closest("[data-add-pl-track]");
+      if (addPlBtn) {
+        e.stopPropagation();
+        state.addToPlTrackId = addPlBtn.getAttribute("data-add-pl-track");
+        renderAddToPlaylistModal();
+        return;
+      }
+      const delBtn = e.target.closest("[data-del-track]");
+      if (delBtn) {
+        e.stopPropagation();
+        const tr = getAllTracksMap().get(delBtn.getAttribute("data-del-track"));
+        if (tr) handleDeleteTrack(tr);
+        return;
+      }
       if (e.target.closest("button")) return;
-      const id = el.getAttribute("data-play-track");
-      const fromMix = el.getAttribute("data-from-mix") === "1";
+      const row = e.target.closest("[data-play-track]");
+      if (!row) return;
+      const id = row.getAttribute("data-play-track");
+      const fromMix = row.getAttribute("data-from-mix") === "1";
       const list = state.tab === "search" ? state.vkSearchResults : getDisplayedTracks();
       const tr = list.find((t) => t.id === id) || getAllTracksMap().get(id);
       if (tr) playTrack(tr, list, fromMix);
-    });
-  });
-  document.querySelectorAll("[data-like-track]").forEach((btn) => {
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const tr = getAllTracksMap().get(btn.getAttribute("data-like-track"));
-      if (tr) toggleFavorite(tr);
-    });
-  });
-  document.querySelectorAll("[data-dl-track]").forEach((btn) => {
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const tr = getAllTracksMap().get(btn.getAttribute("data-dl-track"));
-      if (tr) downloadTrackToPC(tr);
-    });
-  });
-  document.querySelectorAll("[data-add-pl-track]").forEach((btn) => {
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      state.addToPlTrackId = btn.getAttribute("data-add-pl-track");
-      renderAddToPlaylistModal();
-    });
-  });
-  document.querySelectorAll("[data-del-track]").forEach((btn) => {
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const tr = getAllTracksMap().get(btn.getAttribute("data-del-track"));
-      if (tr) handleDeleteTrack(tr);
     });
   });
 

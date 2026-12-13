@@ -92,15 +92,16 @@ function draw() {
     ];
   }
   ctx.clearRect(0, 0, 800, 800);
+  const isLight = document.documentElement.classList.contains("light");
   const gradient = ctx.createRadialGradient(290, 250, 0, 400, 400, 380);
-  gradient.addColorStop(0, "#243e32");
-  gradient.addColorStop(0.92, "#0c1617");
-  gradient.addColorStop(1, "#344c27");
+  gradient.addColorStop(0, isLight ? "#363a42" : "#2c2f36");
+  gradient.addColorStop(0.92, isLight ? "#14161a" : "#0c0d10");
+  gradient.addColorStop(1, isLight ? "#5e6470" : "#4a4f59");
   ctx.fillStyle = gradient;
   ctx.beginPath();
   ctx.arc(400, 400, 380, 0, Math.PI * 2);
   ctx.fill();
-  ctx.fillStyle = "#8abb65";
+  ctx.fillStyle = isLight ? "#d4d8df" : "#cfd4dc";
   for (const point of points) {
     const [x, y, z] = project(...point);
     if (z > 0) ctx.fillRect(x - 3, y - 3, 6, 6);
@@ -115,12 +116,14 @@ function draw() {
       ctx.arc(u, v, r, 0, Math.PI * 2);
       ctx.fillStyle =
         r === 19
-          ? "#08120dbb"
-          : r > 12
-            ? "#b5ff4040"
-            : i === current
-              ? "#caff42"
-              : "white";
+          ? "rgba(10, 11, 13, 0.75)"
+          : r === 37
+            ? "rgba(255, 255, 255, 0.16)"
+            : r > 12
+              ? "rgba(255, 255, 255, 0.34)"
+              : i === current
+                ? "#ffffff"
+                : "#b8bec9";
       ctx.fill();
     }
   });
@@ -275,3 +278,6 @@ reduced.addEventListener?.("change", () => {
 document.querySelector("#west").onclick = () => pick(current - 1);
 document.querySelector("#east").onclick = () => pick(current + 1);
 document.querySelector("output").textContent = cities[current][0];
+new MutationObserver(() => {
+  if (points.length) draw();
+}).observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });

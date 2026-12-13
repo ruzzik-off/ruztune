@@ -77,6 +77,8 @@ fn track(t: &Value) -> Value {
         "album": t["album"]["title"].as_str().unwrap_or("VK Музыка"),
         "cover": if img.is_null(){cover(&t["thumb"])}else{img},
         "duration": t["duration"],
+        "genreId": t["genre_id"].as_u64().unwrap_or(0),
+        "date": t["date"].as_u64().unwrap_or(0),
         "rawUrl": raw,
         "url": url
     })
@@ -146,18 +148,23 @@ pub async fn connect(State(a): State<Shared>, Json(req): Json<Token>) -> Api {
         "screenName": u["screen_name"]
     });
     let _ = a.update(|s| s["vkToken"] = json!(key)).await?;
-    let (tracks, count, warning) = match library(&a, key, json!({})).await {
-        Ok((t, n)) => (t, n, None),
+    let (lib_res, lists_res) = tokio::join!(
+        library(&a, key, json!({})),
+        call(
+            &a,
+            key,
+            "audio.getPlaylists",
+            json!({"owner_id":u["id"],"count":100,"offset":0}),
+        )
+    );
+    let (tracks, count, warning) = match lib_res {
+        Ok((t, n)) => {
+            *a.vk_lib_cache.lock().await = Some((key.to_string(), Instant::now(), t.clone()));
+            (t, n, None)
+        }
         Err(e) => (vec![], 0, Some(e.1)),
     };
-    let lists = call(
-        &a,
-        key,
-        "audio.getPlaylists",
-        json!({"owner_id":u["id"],"count":100,"offset":0}),
-    )
-    .await
-    .unwrap_or_default();
+    let lists = lists_res.unwrap_or_default();
     Ok(Json(json!({
         "user": user,
         "tracks": tracks,
@@ -168,6 +175,8 @@ pub async fn connect(State(a): State<Shared>, Json(req): Json<Token>) -> Api {
 }
 
 pub async fn disconnect(State(a): State<Shared>) -> Api {
+    *a.vk_lib_cache.lock().await = None;
+    *a.vk_recs_cache.lock().await = None;
     a.update(|s| {
         s["vkToken"] = json!("");
         s["mixHistory"] = json!({})
@@ -234,6 +243,7 @@ pub async fn modify(
         json!({"owner_id":r.owner_id,"audio_id":r.audio_id}),
     )
     .await?;
+    *a.vk_lib_cache.lock().await = None;
     Ok(if action == "add" {
         Json(json!({"ok":true,"newAudioId":v}))
     } else {
@@ -289,7 +299,6 @@ pub struct DiscoverReq {
     id: String,
     title: String,
     genre_id: Option<u32>,
-    query: String,
 }
 
 fn has_cyrillic(s: &str) -> bool {
@@ -317,104 +326,346 @@ fn norm_artist(t: &Value) -> String {
         .to_lowercase()
 }
 
+fn track_genre_id(t: &Value) -> u64 {
+    t["genreId"]
+        .as_u64()
+        .or_else(|| t["genre_id"].as_u64())
+        .unwrap_or(0)
+}
+
+fn track_date(t: &Value) -> u64 {
+    t["date"].as_u64().unwrap_or(0)
+}
+
 fn matches_language(t: &Value, lang: &str) -> bool {
     if lang.is_empty() {
         return true;
     }
     let artist = t["artist"].as_str().unwrap_or("");
     let title = t["title"].as_str().unwrap_or("");
-    let combined = format!("{artist} {title}").to_lowercase();
     match lang {
         "ru" => has_cyrillic(artist) || has_cyrillic(title),
         "foreign" => !has_cyrillic(artist) && !has_cyrillic(title),
-        "instrumental" => {
-            [
-                "instrumental",
-                "beat",
-                "lofi",
-                "lo-fi",
-                "ambient",
-                "piano",
-                "ost",
-                "soundtrack",
-                "synthwave",
-                "phonk",
-                "chill",
-                "минус",
-                "инструментал",
-            ]
-            .iter()
-            .any(|kw| combined.contains(kw))
-        }
+        "instrumental" => matches!(track_genre_id(t), 6 | 4 | 16),
         _ => true,
     }
 }
 
-fn mood_query(mood: &str) -> Option<&'static str> {
+/// Official VK Audio genre taxonomy (never keyword search!):
+/// 1=Rock, 2=Pop, 3=Rap&Hip-Hop, 4=EasyListening, 5=Dance&House, 6=Instrumental,
+/// 7=Metal, 8=Dubstep, 10=DnB, 11=Trance, 14=Acoustic&Vocal, 15=Reggae,
+/// 16=Classical, 17=IndiePop, 21=Alternative, 22=Electropop&Disco, 1001=Jazz&Blues
+fn mood_genre_ids(mood: &str) -> (&'static [u64], &'static [u64]) {
     match mood {
-        "happy" => Some("позитивная музыка хиты драйв"),
-        "sad" => Some("грустная лирика меланхолия"),
-        "active" => Some("энергичная тренировка фонк драйв"),
-        "calm" => Some("спокойная чилл lo-fi ambient"),
-        _ => None,
+        "happy" => (&[2, 22], &[2, 5, 15, 22]),
+        "sad" => (&[17, 14], &[14, 17, 21, 16, 1001]),
+        "active" => (&[5, 3], &[1, 3, 5, 7, 8, 10, 11, 21]),
+        "calm" => (&[6, 4], &[4, 6, 14, 16, 17, 1001]),
+        _ => (&[], &[]),
+    }
+}
+
+/// Reorder tracks so no single artist floods the top of a mix (soft cap: 2 tracks per artist first).
+fn diversify_artists(tracks: Vec<Value>, max_per_artist: usize) -> Vec<Value> {
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut primary = Vec::with_capacity(tracks.len());
+    let mut overflow = Vec::new();
+    for t in tracks {
+        let a = norm_artist(&t);
+        if a.is_empty() {
+            primary.push(t);
+            continue;
+        }
+        let c = counts.entry(a).or_insert(0);
+        if *c < max_per_artist {
+            *c += 1;
+            primary.push(t);
+        } else {
+            overflow.push(t);
+        }
+    }
+    primary.extend(overflow);
+    primary
+}
+
+fn discover_genre_spec(id: &str, requested_gid: Option<u32>) -> (Vec<u64>, Vec<u64>) {
+    match id {
+        "pop" => (vec![2, 22], vec![2, 22]),
+        "hiphop" => (vec![3], vec![3]),
+        "rap" => (vec![3], vec![3]),
+        "rock" => (vec![1, 21], vec![1, 21]),
+        "electronic" => (vec![5, 22, 11], vec![5, 8, 10, 11, 22]),
+        "indie" => (vec![17, 21], vec![17, 21, 14]),
+        "lofi" => (vec![6, 4, 1001], vec![4, 6, 14, 1001]),
+        "metal" => (vec![7, 21], vec![7]),
+        "workout" => (vec![5, 10, 3], vec![3, 5, 7, 8, 10, 11, 21]),
+        "road" => (vec![1, 22, 2], vec![1, 2, 5, 17, 21, 22]),
+        "focus" => (vec![6, 16, 4], vec![4, 6, 16, 1001]),
+        "evening" => (vec![4, 14, 1001], vec![4, 6, 14, 17, 1001]),
+        "drive" => (vec![8, 10, 3], vec![3, 5, 7, 8, 10, 21]),
+        "night" => (vec![11, 22, 17], vec![4, 5, 11, 17, 22]),
+        _ => {
+            if let Some(g) = requested_gid {
+                let g64 = u64::from(g);
+                (vec![g64], vec![g64])
+            } else {
+                (vec![2], vec![1, 2, 3, 5, 17, 22])
+            }
+        }
+    }
+}
+
+async fn cached_library(a: &App, key: &str) -> Vec<Value> {
+    if key.is_empty() {
+        return vec![];
+    }
+    {
+        let guard = a.vk_lib_cache.lock().await;
+        if let Some((cached_key, ts, tracks)) = guard.as_ref() {
+            if cached_key == key && ts.elapsed() < Duration::from_secs(600) {
+                return tracks.clone();
+            }
+        }
+    }
+    if let Ok((t, _)) = library(a, key, json!({})).await {
+        *a.vk_lib_cache.lock().await = Some((key.to_string(), Instant::now(), t.clone()));
+        t
+    } else {
+        vec![]
+    }
+}
+
+async fn cached_recs(a: &App, key: &str, force: bool) -> Vec<Value> {
+    if key.is_empty() {
+        return vec![];
+    }
+    if !force {
+        let guard = a.vk_recs_cache.lock().await;
+        if let Some((cached_key, ts, tracks)) = guard.as_ref() {
+            if cached_key == key && ts.elapsed() < Duration::from_secs(180) {
+                return tracks.clone();
+            }
+        }
+    }
+    if let Ok(v) = call(
+        a,
+        key,
+        "audio.getRecommendations",
+        json!({"count": 200, "shuffle": 1}),
+    )
+    .await
+    {
+        let list = tracks(&v);
+        *a.vk_recs_cache.lock().await = Some((key.to_string(), Instant::now(), list.clone()));
+        list
+    } else {
+        vec![]
+    }
+}
+
+async fn fetch_popular(a: &App, key: &str, genre_id: Option<u64>, only_eng: u8, count: u32) -> Vec<Value> {
+    let mut args = json!({"count": count, "only_eng": only_eng});
+    if let Some(g) = genre_id {
+        args["genre_id"] = json!(g);
+    }
+    call(a, key, "audio.getPopular", args)
+        .await
+        .map(|v| tracks(&v))
+        .unwrap_or_default()
+}
+
+async fn fetch_target_recs(a: &App, key: &str, seed: &Value, count: u32) -> Vec<Value> {
+    if let (Some(oid), Some(aid)) = (seed["vkOwnerId"].as_i64(), seed["vkAudioId"].as_i64()) {
+        call(
+            a,
+            key,
+            "audio.getRecommendations",
+            json!({"target_audio": format!("{oid}_{aid}"), "count": count, "shuffle": 1}),
+        )
+        .await
+        .map(|v| tracks(&v))
+        .unwrap_or_default()
+    } else {
+        vec![]
     }
 }
 
 pub async fn discover(State(a): State<Shared>, Json(r): Json<DiscoverReq>) -> Api {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
     let key = token(&r.token);
-    let mut pool = vec![];
+    let (primary_gids, allowed_gids) = discover_genre_spec(&r.id, r.genre_id);
+    let mut strict_fresh: Vec<Value> = vec![];
+    let mut strict_known: Vec<Value> = vec![];
+    let mut fallback_pool: Vec<Value> = vec![];
+
+    let (played_ids, date_str, nonce) = {
+        let s = a.state.lock().await;
+        let h = &s["mixHistory"];
+        let played: HashSet<Value> = h["playedIds"]
+            .as_array()
+            .map(|arr| arr.iter().cloned().collect())
+            .unwrap_or_default();
+        let d = h["date"]
+            .as_str()
+            .map(String::from)
+            .unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
+        let n = h["seedNonce"].as_u64().unwrap_or(0);
+        (played, d, n)
+    };
+
     if !key.is_empty() {
-        if let Some(gid) = r.genre_id {
-            if let Ok(v) = call(
-                &a,
-                key,
-                "audio.getPopular",
-                json!({"genre_id": gid, "count": 60, "only_eng": 0}),
-            )
-            .await
-            {
-                pool.extend(tracks(&v));
+        let g1 = primary_gids.first().copied();
+        let g2 = primary_gids.get(1).copied().or(g1);
+        let first_eng = if r.id == "hiphop" { 1 } else { 0 };
+        let second_eng = if r.id == "hiphop" {
+            0
+        } else if primary_gids.len() == 1 {
+            1
+        } else {
+            0
+        };
+
+        // Run real VK genre charts + personalized ML recommendations + cached library IN PARALLEL (zero keyword search!)
+        let (pop1, pop2, recs, user_lib) = tokio::join!(
+            fetch_popular(&a, key, g1, first_eng, 120),
+            fetch_popular(&a, key, g2, second_eng, 100),
+            cached_recs(&a, key, false),
+            cached_library(&a, key),
+        );
+
+        let lib_ids: HashSet<Value> = user_lib.iter().map(|t| t["id"].clone()).collect();
+        let lib_keys: HashSet<String> = user_lib
+            .iter()
+            .map(norm_key)
+            .filter(|k| !k.is_empty())
+            .collect();
+        let is_in_lib = |t: &Value| {
+            let k = norm_key(t);
+            lib_ids.contains(&t["id"]) || (!k.is_empty() && lib_keys.contains(&k))
+        };
+        let is_allowed = |t: &Value| {
+            let gid = track_genre_id(t);
+            gid > 0 && allowed_gids.contains(&gid)
+        };
+        let is_primary = |t: &Value| {
+            let gid = track_genre_id(t);
+            gid > 0 && primary_gids.contains(&gid)
+        };
+
+        // Pick 2 real tracks of this genre to seed VK's ML recommendation graph (just like "Открытия"!)
+        let seed_skip = if r.id == "hiphop" { 1 } else { 0 };
+        let user_seed = user_lib
+            .iter()
+            .filter(|t| is_allowed(t))
+            .nth(seed_skip)
+            .or_else(|| user_lib.iter().find(|t| is_allowed(t)))
+            .cloned()
+            .or_else(|| pop2.first().cloned());
+        let pop_seed = pop1
+            .iter()
+            .find(|t| is_allowed(t) && !is_in_lib(t))
+            .or_else(|| pop1.first())
+            .or_else(|| pop2.get(1))
+            .cloned();
+
+        let (seed_recs_1, seed_recs_2) = tokio::join!(
+            async {
+                if let Some(ref s) = user_seed {
+                    fetch_target_recs(&a, key, s, 60).await
+                } else {
+                    vec![]
+                }
+            },
+            async {
+                if let Some(ref s) = pop_seed {
+                    fetch_target_recs(&a, key, s, 60).await
+                } else {
+                    vec![]
+                }
+            }
+        );
+
+        let mut push_bucket = |t: Value, strict: bool| {
+            if !strict {
+                fallback_pool.push(t);
+            } else if !is_in_lib(&t) && !played_ids.contains(&t["id"]) {
+                strict_fresh.push(t);
+            } else {
+                strict_known.push(t);
+            }
+        };
+
+        // 1. User's personalized ML recommendations matching this genre (highest quality, like "Открытия")
+        for t in recs {
+            if is_allowed(&t) {
+                push_bucket(t, true);
             }
         }
-        if !r.query.trim().is_empty() {
-            if let Ok(v) = call(
-                &a,
-                key,
-                "audio.search",
-                json!({"q": r.query.trim(), "count": 50, "auto_complete": 1, "sort": 2}),
-            )
-            .await
-            {
-                pool.extend(tracks(&v));
+        // 2. Target-seeded ML recommendations matching this genre
+        for t in seed_recs_1.into_iter().chain(seed_recs_2.into_iter()) {
+            if is_allowed(&t) {
+                push_bucket(t, true);
+            } else if is_primary(&t) {
+                push_bucket(t, false);
             }
         }
-        if pool.len() < 15 {
-            if let Ok(v) = call(
-                &a,
-                key,
-                "audio.getRecommendations",
-                json!({"count": 50, "shuffle": 1}),
-            )
-            .await
-            {
-                pool.extend(tracks(&v));
+        // 3. Official VK popular tracks of this exact genre_id
+        for t in pop1.into_iter().chain(pop2.into_iter()) {
+            let gid = track_genre_id(&t);
+            if is_allowed(&t) || gid == 0 || gid == 18 {
+                push_bucket(t, true);
+            } else if is_primary(&t) {
+                push_bucket(t, false);
             }
         }
+        // 4. User's own library tracks of this genre as extra fallback
+        for t in user_lib {
+            if is_allowed(&t) {
+                strict_known.push(t);
+            }
+        }
+
+        // Daily + section-specific deterministic shuffle so tracks feel fresh and never static
+        let shuffle_list = |list: &mut Vec<Value>, salt: &str| {
+            list.sort_by_cached_key(|t| {
+                let mut hash = DefaultHasher::new();
+                (salt, &r.id, &date_str, nonce, &t["id"]).hash(&mut hash);
+                hash.finish()
+            });
+        };
+        shuffle_list(&mut strict_fresh, "disc_fresh");
+        shuffle_list(&mut strict_known, "disc_known");
+        shuffle_list(&mut fallback_pool, "disc_fb");
     } else {
         let s = a.state.lock().await;
-        pool.extend(s["localTracks"].as_array().unwrap().iter().cloned());
+        strict_fresh.extend(s["localTracks"].as_array().unwrap().iter().cloned());
     }
+
+    let strict_fresh = diversify_artists(strict_fresh, 2);
+    let strict_known = diversify_artists(strict_known, 2);
 
     let mut seen = HashSet::new();
     let mut seen_keys = HashSet::new();
-    pool.retain(|t| {
-        let k = norm_key(t);
-        t["url"].as_str().is_some_and(|u| !u.is_empty())
+    let mut final_tracks = vec![];
+    for t in strict_fresh
+        .into_iter()
+        .chain(strict_known.into_iter())
+        .chain(fallback_pool.into_iter())
+    {
+        if final_tracks.len() >= 45 {
+            break;
+        }
+        let k = norm_key(&t);
+        if t["url"].as_str().is_some_and(|u| !u.is_empty())
             && seen.insert(t["id"].clone())
             && (k.is_empty() || seen_keys.insert(k))
-    });
-    pool.truncate(40);
-    let covers: Vec<_> = pool
+        {
+            final_tracks.push(t);
+        }
+    }
+
+    let covers: Vec<_> = final_tracks
         .iter()
         .filter_map(|t| t["cover"].as_str())
         .take(4)
@@ -424,15 +675,20 @@ pub async fn discover(State(a): State<Shared>, Json(r): Json<DiscoverReq>) -> Ap
     } else {
         "НАСТРОЕНИЕ • VK"
     };
+    let subtitle = if r.kind == "genre" {
+        format!("{} треков по жанру", final_tracks.len())
+    } else {
+        format!("{} треков под настроение", final_tracks.len())
+    };
     Ok(Json(json!({
         "section": {
             "id": format!("discover_{}", r.id),
             "title": if r.title.is_empty() { "Подборка".to_string() } else { r.title },
-            "subtitle": format!("{} треков", pool.len()),
+            "subtitle": subtitle,
             "badge": badge,
             "covers": covers,
-            "trackCount": pool.len(),
-            "tracks": pool
+            "trackCount": final_tracks.len(),
+            "tracks": final_tracks
         }
     })))
 }
@@ -446,89 +702,74 @@ pub async fn mixes(State(a): State<Shared>, Json(r): Json<Mix>) -> Api {
     let mut mood_pool = vec![];
 
     if !key.is_empty() {
-        if let Ok(v) = call(
-            &a,
-            key,
-            "audio.getRecommendations",
-            json!({"count": 150, "shuffle": 1}),
-        )
-        .await
-        {
-            recs.extend(tracks(&v));
+        let (mood_prim, _) = mood_genre_ids(&r.prefs.mood);
+        let mood_g1 = mood_prim.first().copied();
+        let mood_g2 = mood_prim.get(1).copied();
+        let want_inst = r.prefs.language == "instrumental";
+
+        // Fetch personalized recs, cached user library, RU+ENG charts, and optional genre-based mood/instrumental IN PARALLEL!
+        let (r_recs, r_lib, r_pop_ru, r_pop_en, r_mood1, r_mood2, r_inst) = tokio::join!(
+            cached_recs(&a, key, r.force_refresh),
+            cached_library(&a, key),
+            fetch_popular(&a, key, None, 0, 150),
+            fetch_popular(&a, key, None, 1, 80),
+            async {
+                if let Some(g) = mood_g1 {
+                    fetch_popular(&a, key, Some(g), 0, 70).await
+                } else {
+                    vec![]
+                }
+            },
+            async {
+                if let Some(g) = mood_g2 {
+                    fetch_popular(&a, key, Some(g), 0, 70).await
+                } else {
+                    vec![]
+                }
+            },
+            async {
+                if want_inst {
+                    fetch_popular(&a, key, Some(6), 0, 80).await
+                } else {
+                    vec![]
+                }
+            },
+        );
+
+        recs = r_recs;
+        user_lib = r_lib;
+        if r.prefs.language == "foreign" {
+            popular.extend(r_pop_en);
+            popular.extend(r_pop_ru);
+        } else {
+            popular.extend(r_pop_ru);
+            popular.extend(r_pop_en);
         }
-        if let Ok((t, _)) = library(&a, key, json!({})).await {
-            user_lib.extend(t);
-        }
-        // Truly independent new/popular releases unrelated to user's library
-        let only_eng = if r.prefs.language == "foreign" { 1 } else { 0 };
-        if let Ok(v) = call(
-            &a,
-            key,
-            "audio.getPopular",
-            json!({"count": 100, "only_eng": only_eng}),
-        )
-        .await
-        {
-            popular.extend(tracks(&v));
-        }
-        if popular.len() < 20 {
-            let fallback_q = if r.prefs.language == "foreign" {
-                "new hits 2026"
-            } else {
-                "новинки 2026"
-            };
-            if let Ok(v) = call(
-                &a,
-                key,
-                "audio.search",
-                json!({"q": fallback_q, "count": 60, "auto_complete": 1, "sort": 2}),
-            )
-            .await
-            {
-                popular.extend(tracks(&v));
-            }
-        }
-        // Similar to user's recent tracks
-        if let Some(seed) = user_lib.first() {
-            if let (Some(oid), Some(aid)) = (seed["vkOwnerId"].as_i64(), seed["vkAudioId"].as_i64())
-            {
-                if let Ok(v) = call(
-                    &a,
-                    key,
-                    "audio.getRecommendations",
-                    json!({"target_audio": format!("{oid}_{aid}"), "count": 40, "shuffle": 1}),
-                )
-                .await
-                {
-                    similar.extend(tracks(&v));
+        mood_pool.extend(r_mood1);
+        mood_pool.extend(r_mood2);
+        mood_pool.extend(r_inst);
+
+        // Fetch "Похоже на прослушанное" seeded from user's top tracks in parallel (2 seeds for variety!)
+        let seed1 = user_lib.first().cloned();
+        let seed2 = user_lib.get(3).cloned();
+        let (sim1, sim2) = tokio::join!(
+            async {
+                if let Some(ref s) = seed1 {
+                    fetch_target_recs(&a, key, s, 30).await
+                } else {
+                    vec![]
+                }
+            },
+            async {
+                if let Some(ref s) = seed2 {
+                    fetch_target_recs(&a, key, s, 30).await
+                } else {
+                    vec![]
                 }
             }
-        }
-        // Optional mood / instrumental boost when user tuned the mix
-        if let Some(mq) = mood_query(&r.prefs.mood) {
-            if let Ok(v) = call(
-                &a,
-                key,
-                "audio.search",
-                json!({"q": mq, "count": 50, "auto_complete": 1, "sort": 2}),
-            )
-            .await
-            {
-                mood_pool.extend(tracks(&v));
-            }
-        }
-        if r.prefs.language == "instrumental" {
-            if let Ok(v) = call(
-                &a,
-                key,
-                "audio.search",
-                json!({"q": "instrumental lo-fi ambient beat", "count": 50, "auto_complete": 1, "sort": 2}),
-            )
-            .await
-            {
-                mood_pool.extend(tracks(&v));
-            }
-        }
+        );
+        similar.extend(sim1);
+        similar.extend(sim2);
     }
 
     let mut hist = Value::Null;
@@ -616,32 +857,71 @@ fn build_rich(
     sort_seeded(&mut sim_clean, "sim");
     sort_seeded(&mut mood_clean, "mood");
 
-    // 1. Fresh personalized recs NOT already in user's library
-    let recs_fresh: Vec<Value> = recs_clean
-        .iter()
-        .filter(|t| !is_in_lib(t))
-        .cloned()
-        .collect();
+    // 1. Fresh personalized recs NOT already in user's library (diversified by artist)
+    let recs_fresh: Vec<Value> = diversify_artists(
+        recs_clean
+            .iter()
+            .filter(|t| !is_in_lib(t))
+            .cloned()
+            .collect(),
+        2,
+    );
 
-    // 2. Truly independent NEW releases (exclude user's library AND user's existing artists first!)
+    // 2. Truly independent NEW & CURRENTLY POPULAR releases:
+    //    Taken from VK's official popular charts, sorted by newest release/upload date first (14-day buckets)!
+    let sort_newest = |list: &mut Vec<Value>, salt: &str| {
+        list.sort_by_cached_key(|t| {
+            let bucket = track_date(t) / (14 * 86_400);
+            let mut hash = DefaultHasher::new();
+            (salt, &h["date"], &h["seedNonce"], &t["id"]).hash(&mut hash);
+            (std::cmp::Reverse(bucket), hash.finish())
+        });
+    };
+
     let mut new_unrelated: Vec<Value> = pop_clean
         .iter()
         .filter(|t| !is_in_lib(t) && !lib_artists.contains(&norm_artist(t)))
         .cloned()
         .collect();
-    if new_unrelated.len() < 15 {
-        for t in &pop_clean {
-            if !is_in_lib(t) && !new_unrelated.iter().any(|x| x["id"] == t["id"]) {
-                new_unrelated.push(t.clone());
-            }
-        }
+    sort_newest(&mut new_unrelated, "new_rel_indep");
+
+    if new_unrelated.len() < 30 {
+        let mut extra: Vec<Value> = pop_clean
+            .iter()
+            .filter(|t| !is_in_lib(t) && !new_unrelated.iter().any(|x| x["id"] == t["id"]))
+            .cloned()
+            .collect();
+        sort_newest(&mut extra, "new_rel_pop");
+        new_unrelated.extend(extra);
     }
     if new_unrelated.is_empty() {
         new_unrelated = recs_fresh.clone();
+        sort_newest(&mut new_unrelated, "new_rel_fb");
     }
+    let new_unrelated = diversify_artists(new_unrelated, 2);
 
     // 3. Build Hero Mix ("Специально для вас") respecting MixPrefs!
     // Default: ~75% new personalized music + ~25% tracks from user's own music!
+    let (_, mood_allowed) = mood_genre_ids(&prefs.mood);
+    let filter_mood = |src: &[Value]| -> Vec<Value> {
+        if mood_allowed.is_empty() {
+            return src.to_vec();
+        }
+        let filtered: Vec<Value> = src
+            .iter()
+            .filter(|t| {
+                let gid = track_genre_id(t);
+                gid > 0 && mood_allowed.contains(&gid)
+            })
+            .cloned()
+            .collect();
+        if filtered.len() >= 6 {
+            filtered
+        } else {
+            src.to_vec()
+        }
+    };
+
     let filter_lang = |src: &[Value]| -> Vec<Value> {
         let filtered: Vec<Value> = src
             .iter()
@@ -676,9 +956,9 @@ fn build_rich(
     }
 
     let f_mood = filter_lang(&mood_clean);
-    let f_recs = filter_lang(&recs_fresh);
-    let f_new = filter_lang(&new_unrelated);
-    let f_lib = filter_lang(&lib_clean);
+    let f_recs = filter_lang(&filter_mood(&recs_fresh));
+    let f_new = filter_lang(&filter_mood(&new_unrelated));
+    let f_lib = filter_lang(&filter_mood(&lib_clean));
 
     match prefs.familiarity.as_str() {
         "familiar" => {
@@ -851,7 +1131,7 @@ fn build_rich(
         make_section(
             "mix_new",
             "Новинки",
-            "Свежие треки вне вашей медиатеки",
+            "Свежие популярные релизы",
             "НОВИНКИ",
             "linear-gradient(160deg, #0891b2 0%, #06b6d4 52%, #164e63 100%)",
             new_unrelated,
@@ -937,6 +1217,16 @@ mod tests {
         let m = build(vec![a.clone(), a, json!({"id":"b","url":"y"})], &h);
         assert_eq!(m["hero"]["trackCount"], 1);
         assert_eq!(m["sections"].as_array().unwrap().len(), 5)
+    }
+    #[test]
+    fn new_releases_sorted_by_recency() {
+        let h = json!({"date":"2026-12-12","playedIds":[],"seedNonce":0});
+        let old = json!({"id":"old","artist":"A","title":"Old","url":"u1","date":1500000000u64});
+        let recent = json!({"id":"new","artist":"B","title":"New","url":"u2","date":1770000000u64});
+        let m = build_rich(vec![], vec![], vec![old, recent], vec![], vec![], &h, &MixPrefs::default());
+        let new_sec = &m["sections"][1];
+        assert_eq!(new_sec["id"], "mix_new");
+        assert_eq!(new_sec["tracks"][0]["id"], "new");
     }
 }
 

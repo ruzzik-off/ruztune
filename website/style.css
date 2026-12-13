@@ -9,25 +9,38 @@
 }
 :root {
   --base: #0a0b0d;
-  --fg: white;
-  --muted: #b4b9c1;
-  --accent: #a3e635;
-  --lime: #a3e635;
-  --line: #ffffff20;
-  --panel: #14171b;
+  --fg: #ffffff;
+  --muted: #a1a7b3;
+  --accent: #ffffff;
+  --lime: #ffffff;
+  --line: rgba(255, 255, 255, 0.14);
+  --panel: #121417;
+  --accent-tint: rgba(255, 255, 255, 0.10);
+  --accent-soft: rgba(255, 255, 255, 0.05);
+  --btn-bg: #ffffff;
+  --btn-fg: #0a0b0d;
+  --btn-hover: #e4e7ec;
+  --btn-glow: rgba(255, 255, 255, 0.14);
 
   --ease-ios: cubic-bezier(0.22, 1, 0.36, 1);
   color-scheme: dark;
   scroll-behavior: smooth;
 }
 .light {
-  --base: #edf0f5;
+  --base: #f2f3f5;
   --fg: #0a0b0d;
-  --muted: #414956;
-  --panel: white;
+  --muted: #525866;
+  --panel: #ffffff;
 
-  --line: #10141825;
-  --accent: #3e6700;
+  --line: rgba(10, 11, 13, 0.14);
+  --accent: #0a0b0d;
+  --lime: #0a0b0d;
+  --accent-tint: rgba(10, 11, 13, 0.08);
+  --accent-soft: rgba(10, 11, 13, 0.04);
+  --btn-bg: #0a0b0d;
+  --btn-fg: #ffffff;
+  --btn-hover: #272a30;
+  --btn-glow: rgba(10, 11, 13, 0.16);
   color-scheme: light;
 }
 body {
@@ -43,10 +56,11 @@ body {
   inset: 0 0 auto;
   height: 760px;
   background: url(night.webp) center/100% 100% no-repeat;
+  filter: grayscale(1);
   z-index: -1;
 }
 .light .sky {
-  filter: invert(1) hue-rotate(180deg);
+  filter: grayscale(1) invert(1);
   opacity: 0.44;
   mask-image: linear-gradient(black 70%, transparent);
 }
@@ -187,15 +201,16 @@ p {
   margin: 35px 0 26px;
 }
 .primary {
-  background: var(--lime);
-  color: #0a0b0d;
+  background: var(--btn-bg);
+  color: var(--btn-fg);
   font-weight: 700;
   border-radius: 17px;
   padding: 19px 26px;
-  box-shadow: 0 6px 37px #a3e63521;
+  box-shadow: 0 6px 32px var(--btn-glow);
 }
 .primary:hover {
-  background: #bef264;
+  background: var(--btn-hover);
+  color: var(--btn-fg);
   transform: translateY(-2px);
 }
 .more svg {
@@ -250,7 +265,7 @@ section:not(.hero) {
   color: var(--muted);
 }
 .tabs button[aria-pressed="true"] {
-  background: #a3e63516;
+  background: var(--accent-tint);
   color: var(--accent);
 }
 #builds {
@@ -529,9 +544,9 @@ output {
 .mock {
   padding: clamp(16px, 3vw, 36px);
   border-radius: 28px;
-  background: linear-gradient(135deg, #a3e6350d, transparent 60%), var(--panel);
+  background: linear-gradient(135deg, var(--accent-soft), transparent 60%), var(--panel);
   border: 1px solid var(--line);
-  box-shadow: 0 20px 100px #85d8170b;
+  box-shadow: 0 20px 90px rgba(0, 0, 0, 0.25);
 }
 .query,
 .service {
@@ -562,7 +577,7 @@ output {
 }
 .service button:first-child[aria-pressed="true"] {
   border-color: var(--accent);
-  background: #a3e6350d;
+  background: var(--accent-soft);
 }
 .service button:first-child svg {
   margin-left: auto;
@@ -576,20 +591,23 @@ output {
   width: 19px;
   height: 19px;
   border-radius: 50%;
-  background: #1ed760;
+  background: var(--fg);
+  opacity: 0.85;
 }
 .service:first-child button:first-child:before {
   background: repeating-conic-gradient(
-    #ffcb00 0 13deg,
+    var(--fg) 0 13deg,
     transparent 13deg 24deg
   );
+  opacity: 0.72;
 }
 .service:last-child button:first-child:before {
   background: repeating-linear-gradient(
     90deg,
-    #ff792a 0 3px,
+    var(--fg) 0 3px,
     transparent 3px 4px
   );
+  opacity: 0.65;
 }
 .service button:last-child[aria-pressed="true"] svg {
   fill: currentColor;

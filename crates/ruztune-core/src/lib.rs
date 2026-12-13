@@ -9,7 +9,12 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::{
     fs,
     sync::{mpsc, oneshot, Mutex},
@@ -102,6 +107,8 @@ struct App {
     queue: Mutex<mpsc::Receiver<PlayerCommand>>,
     client: reqwest::Client,
     vk_base: String,
+    vk_lib_cache: Mutex<Option<(String, Instant, Vec<Value>)>>,
+    vk_recs_cache: Mutex<Option<(String, Instant, Vec<Value>)>>,
 }
 
 type Shared = Arc<App>;
@@ -173,8 +180,12 @@ async fn serve(
         queue: Mutex::new(rx),
         client: reqwest::Client::builder()
             .timeout(Duration::from_secs(20))
+            .pool_max_idle_per_host(16)
+            .tcp_nodelay(true)
             .redirect(reqwest::redirect::Policy::none())
             .build()?,
+        vk_lib_cache: Mutex::new(None),
+        vk_recs_cache: Mutex::new(None),
     });
     let router = Router::new()
         .route(
@@ -232,6 +243,11 @@ async fn serve(
                             .into_response();
                     }
                 }
+                let path = req.uri().path();
+                let is_static = matches!(
+                    path.rsplit('.').next(),
+                    Some("css" | "js" | "png" | "svg" | "webp" | "ico" | "woff2")
+                );
                 let mut res = next.run(req).await;
                 if res.status().is_client_error()
                     && !res.headers().contains_key(header::CONTENT_RANGE)
@@ -243,9 +259,14 @@ async fn serve(
                     let code = res.status();
                     res = Error(code, code.to_string()).into_response();
                 }
+                let cache_val = if is_static {
+                    "public, max-age=3600"
+                } else {
+                    "no-store"
+                };
                 res.headers_mut()
                     .entry(header::CACHE_CONTROL)
-                    .or_insert(axum::http::HeaderValue::from_static("no-store"));
+                    .or_insert(axum::http::HeaderValue::from_static(cache_val));
                 res
             },
         ));

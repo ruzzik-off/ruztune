@@ -27,6 +27,37 @@ fn public(ip: IpAddr) -> bool {
         IpAddr::V6(v) => v.segments()[0] & 0xe000 == 0x2000,
     }
 }
+static STREAM_CLIENTS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<(String, SocketAddr), reqwest::Client>>,
+> = std::sync::OnceLock::new();
+
+fn pinned_client(host: &str, addr: SocketAddr) -> Api<reqwest::Client> {
+    let lock = STREAM_CLIENTS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let key = (host.to_owned(), addr);
+    if let Ok(map) = lock.lock() {
+        if let Some(c) = map.get(&key) {
+            return Ok(c.clone());
+        }
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .resolve(host, addr)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(8)
+        .tcp_nodelay(true)
+        .build()?;
+    if let Ok(mut map) = lock.lock() {
+        if map.len() >= 32 {
+            map.clear();
+        }
+        map.insert(key, client.clone());
+    }
+    Ok(client)
+}
+
 // Pin the checked address on each hop, including redirects from station URLs.
 async fn remote(mut url: Url, h: &HeaderMap) -> Api<reqwest::Response> {
     for _ in 0..6 {
@@ -44,13 +75,7 @@ async fn remote(mut url: Url, h: &HeaderMap) -> Api<reqwest::Response> {
         .await?
         .find(|v| public(v.ip()))
         .ok_or_else(|| bad("Invalid stream URL"))?;
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .resolve(host, addr)
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .read_timeout(Duration::from_secs(30))
-            .build()?;
+        let client = pinned_client(host, addr)?;
         let mut req = client.get(url.clone()).header(header::USER_AGENT, vk::UA);
         if let Some(range) = h.get(header::RANGE) {
             req = req.header(header::RANGE, range)

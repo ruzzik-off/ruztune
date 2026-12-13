@@ -41,10 +41,14 @@ fn station(row: Value) -> Option<Value> {
     }))
 }
 
+static BASE_STATIONS: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
+
 pub async fn stations(State(a): State<Shared>, Query(f): Query<Filter>) -> Json<Value> {
     let q = f.q.trim().to_lowercase();
     let tag = f.tag.trim().to_lowercase();
-    let mut rows: Vec<Value> = serde_json::from_str(include_str!("stations.json")).unwrap();
+    let mut rows: Vec<Value> = BASE_STATIONS
+        .get_or_init(|| serde_json::from_str(include_str!("stations.json")).unwrap())
+        .clone();
     rows.retain(|s| {
         format!("{} {}", s["name"], s["tags"])
             .to_lowercase()
