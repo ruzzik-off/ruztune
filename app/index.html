@@ -12,12 +12,13 @@
 </head>
 <body>
   <div class="app-shell" id="appShell"></div>
-  <audio id="audioEngine" preload="metadata"></audio>
+  <audio id="audioEngine" preload="metadata" crossorigin="anonymous"></audio>
   <input type="file" id="audioFileInput" accept="audio/*" multiple hidden />
 
   <div class="modal-backdrop" id="vkModalBackdrop" aria-hidden="true"></div>
   <div class="modal-backdrop" id="playlistModalBackdrop" aria-hidden="true"></div>
   <div class="modal-backdrop" id="addToPlModalBackdrop" aria-hidden="true"></div>
+  <div class="modal-backdrop" id="mixPrefsModalBackdrop" aria-hidden="true"></div>
 
   <!-- Web-fallback Floating HUD (always stays open on outside click; closes ONLY on X or H+J) -->
   <div class="floating-hud" id="floatingHud" aria-hidden="true"></div>

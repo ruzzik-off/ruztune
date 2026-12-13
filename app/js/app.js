@@ -6,7 +6,7 @@ window.__RUZTUNE_PLATFORM__ ??= { os: "web", mobile: false };
 const mobileLayout = () => window.__RUZTUNE_PLATFORM__.mobile || matchMedia("(max-width: 768px)").matches;
 
 const DEFAULT_SETTINGS = {
-  theme: "dark",
+  theme: "dark", // "dark" | "amoled" | "light"
   accent: "#A3E635",
   dynamicAccent: false,
   blur: 28,
@@ -18,8 +18,20 @@ const DEFAULT_SETTINGS = {
   clickThrough: false,
   playlistsCollapsed: false,
   volume: 0.8,
+  playbackRate: 1,
+  smoothFade: true,
   shuffle: false,
   repeat: "off",
+  eq: {
+    enabled: false,
+    preset: "flat",
+    bands: [0, 0, 0, 0, 0],
+  },
+  mixPrefs: {
+    mood: "",
+    familiarity: "",
+    language: "",
+  },
   hotkeys: {
     playPause: "Space",
     nextTrack: "Shift+ArrowRight",
@@ -29,6 +41,41 @@ const DEFAULT_SETTINGS = {
 };
 
 const PRESET_SWATCHES = ["#A3E635", "#38BDF8", "#A78BFA", "#FB7185", "#FBBF24", "#34D399"];
+const EQ_BANDS = [
+  { freq: 60, label: "60 Гц", sub: "Бас", type: "lowshelf" },
+  { freq: 230, label: "230 Гц", sub: "Низ", type: "peaking" },
+  { freq: 910, label: "910 Гц", sub: "Вокал", type: "peaking" },
+  { freq: 3600, label: "3.6 кГц", sub: "Чётк.", type: "peaking" },
+  { freq: 14000, label: "14 кГц", sub: "Верх", type: "highshelf" },
+];
+const EQ_PRESETS = [
+  { id: "flat", label: "Ровный", bands: [0, 0, 0, 0, 0] },
+  { id: "bass", label: "Бас+", bands: [6, 4, 0, 1, 2] },
+  { id: "pop", label: "Поп", bands: [-1, 2, 4, 2, 1] },
+  { id: "rock", label: "Рок", bands: [4, 2, -1, 3, 5] },
+  { id: "electronic", label: "Электро", bands: [5, 2, 0, 3, 5] },
+  { id: "vocal", label: "Вокал", bands: [-2, 1, 5, 3, 1] },
+  { id: "club", label: "Клуб", bands: [5, 3, 1, 2, 4] },
+  { id: "jazz", label: "Джаз", bands: [3, 1, 2, 3, 2] },
+];
+const GENRE_CARDS = [
+  { id: "pop", title: "Поп", genreId: 2, query: "поп хиты", gradient: "linear-gradient(135deg,#2563eb,#38bdf8)" },
+  { id: "hiphop", title: "Хип-хоп", genreId: 3, query: "хип-хоп рэп", gradient: "linear-gradient(135deg,#1d4ed8,#0ea5e9)" },
+  { id: "rock", title: "Рок", genreId: 1, query: "рок хиты", gradient: "linear-gradient(135deg,#0284c7,#38bdf8)" },
+  { id: "electronic", title: "Электроника", genreId: 6, query: "electronic dance", gradient: "linear-gradient(135deg,#0369a1,#22d3ee)" },
+  { id: "rap", title: "Рэп", genreId: 3, query: "русский рэп новинки", gradient: "linear-gradient(135deg,#4f46e5,#818cf8)" },
+  { id: "indie", title: "Инди", genreId: 17, query: "indie alternative", gradient: "linear-gradient(135deg,#7c3aed,#a78bfa)" },
+  { id: "lofi", title: "Lo-Fi", genreId: null, query: "lo-fi chill beats", gradient: "linear-gradient(135deg,#0f766e,#2dd4bf)" },
+  { id: "metal", title: "Метал", genreId: 19, query: "heavy metal rock", gradient: "linear-gradient(135deg,#334155,#64748b)" },
+];
+const MOOD_ACTIVITY_CARDS = [
+  { id: "workout", title: "Для тренировки", sub: "Максимум энергии", query: "workout phonk энергичная", gradient: "linear-gradient(135deg,#ea580c,#9a3412)" },
+  { id: "road", title: "В дорогу", sub: "Атмосфера трассы", query: "музыка в машину в дорогу", gradient: "linear-gradient(135deg,#0284c7,#1e3a8a)" },
+  { id: "focus", title: "Для работы и учёбы", sub: "Без отвлечений", query: "ambient focus instrumental", gradient: "linear-gradient(135deg,#059669,#064e3b)" },
+  { id: "evening", title: "Вечерний чилл", sub: "Спокойный ритм", query: "chillout relax вечер", gradient: "linear-gradient(135deg,#7c3aed,#3b0764)" },
+  { id: "drive", title: "Драйв и фонк", sub: "Тяжёлый бас", query: "phonk drift bass", gradient: "linear-gradient(135deg,#dc2626,#450a0a)" },
+  { id: "night", title: "Ночной вайб", sub: "Поздний город", query: "night synthwave ночная", gradient: "linear-gradient(135deg,#312e81,#0f172a)" },
+];
 const RADIO_TAGS = [
   { id: "all", label: "Популярное" },
   { id: "поп", label: "Поп" },
@@ -64,6 +111,11 @@ const state = {
   vkError: "",
   playlistModalOpen: false,
   addToPlTrackId: null,
+  mixPrefsModalOpen: false,
+  mixPrefsDraft: null,
+  discoverLoadingId: null,
+  sleepTimerEndAt: 0,
+  sleepTimerMinutes: 0,
 
   // Library & Persistent Data
   vkUser: null,
@@ -144,6 +196,8 @@ const SVG = {
   back: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>`,
   chevron: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`,
   chevronDownLg: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`,
+  chevronRight: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`,
+  sliders: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>`,
   queue: `<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>`,
   user: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>`,
   sparkles: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3L12 3Z"/></svg>`,
@@ -328,20 +382,148 @@ function applyThemeTokens() {
   const root = document.documentElement;
   const { theme, blur, density } = state.settings;
   const accent = getEffectiveAccent();
-  const effTheme =
-    theme === "system"
-      ? window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark"
-      : theme;
+  const effTheme = theme === "light" || theme === "amoled" ? theme : "dark";
+  const safeBlur = Math.max(0, Math.min(44, Number(blur ?? 28)));
   const { r, g, b } = hexToRgb(accent);
   root.setAttribute("data-theme", effTheme);
-  root.setAttribute("data-density", density);
+  root.setAttribute("data-density", density === "compact" ? "compact" : "normal");
   root.style.setProperty("--accent", accent);
   root.style.setProperty("--accent-rgb", `${r}, ${g}, ${b}`);
   root.style.setProperty("--accent-hover", accent);
   root.style.setProperty("--accent-subtle", `rgba(${r}, ${g}, ${b}, 0.14)`);
   root.style.setProperty("--accent-glow", `rgba(${r}, ${g}, ${b}, 0.3)`);
   root.style.setProperty("--text-on-accent", getContrastOnAccent(accent));
-  root.style.setProperty("--blur-amt", `${blur}px`);
+  root.style.setProperty("--blur-amt", `${safeBlur}px`);
+  // Scale glass translucency with blur so slider changes are immediately visible on all platforms
+  const frost = safeBlur / 44;
+  if (effTheme === "light") {
+    const a1 = (0.94 - frost * 0.28).toFixed(2);
+    const a2 = (0.97 - frost * 0.16).toFixed(2);
+    root.style.setProperty("--bg-glass", `rgba(255, 255, 255, ${a1})`);
+    root.style.setProperty("--bg-glass-strong", `rgba(255, 255, 255, ${a2})`);
+  } else if (effTheme === "amoled") {
+    const a1 = (0.96 - frost * 0.24).toFixed(2);
+    const a2 = (0.98 - frost * 0.12).toFixed(2);
+    root.style.setProperty("--bg-glass", `rgba(0, 0, 0, ${a1})`);
+    root.style.setProperty("--bg-glass-strong", `rgba(4, 4, 6, ${a2})`);
+  } else {
+    const a1 = (0.94 - frost * 0.34).toFixed(2);
+    const a2 = (0.97 - frost * 0.2).toFixed(2);
+    root.style.setProperty("--bg-glass", `rgba(18, 21, 26, ${a1})`);
+    root.style.setProperty("--bg-glass-strong", `rgba(15, 18, 23, ${a2})`);
+  }
+}
+
+// ===== Web Audio 5-Band Equalizer, Playback Speed & Sleep Timer =====
+let eqAudioCtx = null;
+let eqSourceNode = null;
+let eqFilterNodes = [];
+let sleepInterval = null;
+let fadeRaf = 0;
+
+function ensureEqGraph() {
+  if (eqAudioCtx) {
+    if (eqAudioCtx.state === "suspended") eqAudioCtx.resume().catch(() => {});
+    return true;
+  }
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx || !audioEl) return false;
+  try {
+    eqAudioCtx = new Ctx();
+    eqSourceNode = eqAudioCtx.createMediaElementSource(audioEl);
+    eqFilterNodes = EQ_BANDS.map((b) => {
+      const f = eqAudioCtx.createBiquadFilter();
+      f.type = b.type;
+      f.frequency.value = b.freq;
+      if (b.type === "peaking") f.Q.value = 1.1;
+      f.gain.value = 0;
+      return f;
+    });
+    let prev = eqSourceNode;
+    for (const node of eqFilterNodes) {
+      prev.connect(node);
+      prev = node;
+    }
+    prev.connect(eqAudioCtx.destination);
+    return true;
+  } catch {
+    eqAudioCtx = null;
+    eqFilterNodes = [];
+    return false;
+  }
+}
+
+function applyEqSettings() {
+  const eq = state.settings.eq || DEFAULT_SETTINGS.eq;
+  if (eq.enabled) ensureEqGraph();
+  if (!eqAudioCtx || eqFilterNodes.length === 0) return;
+  const now = eqAudioCtx.currentTime;
+  const bands = Array.isArray(eq.bands) ? eq.bands : [0, 0, 0, 0, 0];
+  eqFilterNodes.forEach((node, i) => {
+    const target = eq.enabled ? Math.max(-12, Math.min(12, Number(bands[i]) || 0)) : 0;
+    node.gain.setTargetAtTime(target, now, 0.025);
+  });
+}
+
+function applyPlaybackRate() {
+  const rate = Number(state.settings.playbackRate) || 1;
+  if (audioEl) audioEl.playbackRate = state.currentItem?.isRadio ? 1 : rate;
+}
+
+function fadeAudioVolume(from, to, ms, onDone) {
+  cancelAnimationFrame(fadeRaf);
+  if (!state.settings.smoothFade || ms <= 0) {
+    audioEl.volume = to;
+    onDone?.();
+    return;
+  }
+  const start = performance.now();
+  const step = (now) => {
+    const t = Math.min(1, (now - start) / ms);
+    audioEl.volume = Math.max(0, Math.min(1, from + (to - from) * t));
+    if (t < 1) fadeRaf = requestAnimationFrame(step);
+    else onDone?.();
+  };
+  fadeRaf = requestAnimationFrame(step);
+}
+
+function setSleepTimer(minutes) {
+  clearInterval(sleepInterval);
+  sleepInterval = null;
+  if (!minutes || minutes <= 0) {
+    state.sleepTimerEndAt = 0;
+    state.sleepTimerMinutes = 0;
+    showToast("Таймер сна выключен");
+    if (state.tab === "settings") renderApp(false);
+    return;
+  }
+  state.sleepTimerMinutes = minutes;
+  state.sleepTimerEndAt = Date.now() + minutes * 60 * 1000;
+  showToast(`Таймер сна установлен на ${minutes} мин`);
+  sleepInterval = setInterval(() => {
+    const leftMs = state.sleepTimerEndAt - Date.now();
+    if (leftMs <= 0) {
+      clearInterval(sleepInterval);
+      sleepInterval = null;
+      state.sleepTimerEndAt = 0;
+      state.sleepTimerMinutes = 0;
+      if (!audioEl.paused) {
+        const curVol = state.muted ? 0 : state.settings.volume;
+        fadeAudioVolume(curVol, 0, 600, () => {
+          audioEl.pause();
+          audioEl.volume = curVol;
+          state.isPlaying = false;
+          pushNowPlayingToBackend(true);
+          renderApp(false);
+        });
+      }
+      showToast("Таймер сна сработал — воспроизведение остановлено");
+    } else {
+      const lbl = document.getElementById("sleepTimerRemainLabel");
+      if (lbl) lbl.textContent = `Осталось ${Math.ceil(leftMs / 60000)} мин`;
+    }
+  }, 5000);
+  if (state.tab === "settings") renderApp(false);
 }
 
 function getVkFirstName(user) {
@@ -451,10 +633,11 @@ function getAllTracksMap() {
     for (const t of list) if (!map.has(t.id)) map.set(t.id, t);
   }
   if (state.mixes) {
-    for (const t of state.mixes.hero.tracks || []) if (!map.has(t.id)) map.set(t.id, t);
+    for (const t of state.mixes.hero?.tracks || []) if (!map.has(t.id)) map.set(t.id, t);
     for (const sec of state.mixes.sections || []) {
       for (const t of sec.tracks || []) if (!map.has(t.id)) map.set(t.id, t);
     }
+    for (const t of state.mixes.similar || []) if (!map.has(t.id)) map.set(t.id, t);
   }
   for (const [id, meta] of Object.entries(state.likedTracksCache)) {
     if (!map.has(id)) map.set(id, meta);
@@ -591,15 +774,21 @@ function playTrack(track, queueList = null, fromMix = false) {
   if (fromMix) {
     api.markMixPlayed(track.id).catch(() => {});
   }
+  applyEqSettings();
+  applyPlaybackRate();
+  const targetVol = state.muted ? 0 : state.settings.volume;
+  audioEl.volume = state.settings.smoothFade ? Math.min(targetVol, 0.15) : targetVol;
   audioEl.play()
     .then(() => {
       state.isPlaying = true;
+      fadeAudioVolume(audioEl.volume, targetVol, 220);
       pushNowPlayingToBackend(true);
       syncDynamicAccentForCurrentItem();
       renderApp(false);
     })
     .catch(() => {
       state.isPlaying = false;
+      audioEl.volume = targetVol;
       showToast("Не удалось воспроизвести трек");
       renderApp(false);
     });
@@ -629,6 +818,8 @@ function playRadioStation(station) {
 
   const tryPlay = (src, fallback = false) => {
     audioEl.src = src;
+    applyEqSettings();
+    audioEl.playbackRate = 1;
     audioEl.play()
       .then(() => {
         state.isPlaying = true;
@@ -646,7 +837,9 @@ function playRadioStation(station) {
         }
       });
   };
-  tryPlay(station.url, false);
+  const proxied = `/api/radio/stream?url=${encodeURIComponent(station.url)}`;
+  if (state.settings.eq?.enabled || eqAudioCtx) tryPlay(proxied, true);
+  else tryPlay(station.url, false);
 }
 
 function togglePlayPause() {
@@ -656,17 +849,25 @@ function togglePlayPause() {
     else showToast("Выберите трек, микс или радиостанцию");
     return;
   }
+  const targetVol = state.muted ? 0 : state.settings.volume;
   if (audioEl.paused) {
+    applyEqSettings();
+    applyPlaybackRate();
+    if (state.settings.smoothFade) audioEl.volume = Math.min(targetVol, 0.12);
     audioEl.play().then(() => {
       state.isPlaying = true;
+      fadeAudioVolume(audioEl.volume, targetVol, 220);
       pushNowPlayingToBackend(true);
       renderApp(false);
     }).catch(() => {});
   } else {
-    audioEl.pause();
     state.isPlaying = false;
-    pushNowPlayingToBackend(true);
-    renderApp(false);
+    fadeAudioVolume(audioEl.volume, 0, state.settings.smoothFade ? 170 : 0, () => {
+      audioEl.pause();
+      audioEl.volume = targetVol;
+      pushNowPlayingToBackend(true);
+      renderApp(false);
+    });
   }
 }
 
@@ -955,13 +1156,25 @@ async function disconnectVk() {
   renderApp(false);
 }
 
+let searchReqSeq = 0;
+let radioReqSeq = 0;
+
+function hasCustomMixPrefs(p = state.settings.mixPrefs) {
+  return Boolean(p && (p.mood || p.familiarity || p.language));
+}
+
 async function loadDailyMixes(forceRefresh = false) {
   state.mixesLoading = true;
-  if (state.tab === "collections") renderApp(false);
+  if (state.tab === "collections") {
+    for (const id of ["refreshMixBtn", "refreshMixSmallBtn"]) {
+      document.getElementById(id)?.classList.add("is-spinning");
+    }
+  }
   try {
-    const res = await api.getDailyMixes(state.vkToken, forceRefresh);
+    const prefs = state.settings.mixPrefs || DEFAULT_SETTINGS.mixPrefs;
+    const res = await api.getDailyMixes(state.vkToken, forceRefresh, prefs);
     state.mixes = res.mixes;
-    if (forceRefresh) showToast("Волна дня обновлена — свежие треки без повторов!");
+    if (forceRefresh) showToast("Подборки и Волна дня обновлены!");
   } catch {}
   finally {
     state.mixesLoading = false;
@@ -969,29 +1182,213 @@ async function loadDailyMixes(forceRefresh = false) {
   }
 }
 
+async function openDiscoverSection(kind, card) {
+  if (!card) return;
+  if (!state.vkToken && state.localTracks.length === 0) {
+    showToast("Войдите в аккаунт ВКонтакте, чтобы слушать подборки");
+    state.vkModalOpen = true;
+    renderVkModal();
+    return;
+  }
+  state.discoverLoadingId = card.id;
+  showToast(`Собираем «${card.title}»...`, 2200);
+  try {
+    const res = await api.discoverVkSection(state.vkToken, {
+      kind,
+      id: card.id,
+      title: card.title,
+      genreId: card.genreId ?? null,
+      query: card.query || card.title,
+    });
+    const sec = res.section;
+    if (sec && sec.tracks?.length > 0) {
+      state.activeMixView = sec;
+      state.activePlaylistId = null;
+      state.tab = "library";
+      renderApp(true);
+      playTrack(sec.tracks[0], sec.tracks, true);
+    } else {
+      showToast(`Пока не удалось найти треки для «${card.title}»`);
+    }
+  } catch (err) {
+    showToast(`Ошибка подборки: ${err.message}`);
+  } finally {
+    state.discoverLoadingId = null;
+  }
+}
+
+function getCombinedSearchTracks() {
+  const q = state.searchQuery.trim().toLowerCase();
+  const localHits = q
+    ? [...state.vkTracks, ...state.localTracks].filter(
+        (t) => (t.title || "").toLowerCase().includes(q) || (t.artist || "").toLowerCase().includes(q)
+      )
+    : [];
+  const seen = new Set();
+  const combined = [];
+  for (const t of [...state.vkSearchResults, ...localHits]) {
+    if (!seen.has(t.id)) {
+      seen.add(t.id);
+      combined.push(t);
+    }
+  }
+  return combined;
+}
+
+function renderSearchResultsHtml() {
+  const q = state.searchQuery.trim();
+  const combined = getCombinedSearchTracks();
+  if (!q) {
+    return `
+      <div class="empty-state">
+        <div class="empty-icon-wrap">${SVG.search}</div>
+        <div class="empty-title">Начните вводить название трека или артиста</div>
+        <p class="empty-desc">
+          ${
+            state.vkUser
+              ? "Поиск идёт по всей базе VK Музыки и вашей локальной папке. Нажмите ⬇ на любом треке, чтобы скачать его."
+              : "Войдите в аккаунт ВКонтакте для поиска по всей базе VK Музыки, или ищите среди добавленных файлов."
+          }
+        </p>
+        ${!state.vkUser ? `<button class="btn-lime" id="searchVkBtn">${SVG.link}<span>Войти в ВКонтакте</span></button>` : ""}
+      </div>
+    `;
+  }
+  if (combined.length === 0) {
+    return `<div class="empty-state"><div class="empty-title">${state.vkSearching ? "Ищем музыку..." : "Ничего не найдено"}</div><p class="empty-desc">Попробуйте другой запрос.</p></div>`;
+  }
+  return renderTrackRowsHtml(combined, { allowDelete: false });
+}
+
+function bindTrackRowHandlers(rootEl, listProvider) {
+  if (!rootEl) return;
+  rootEl.querySelectorAll("[data-play-track]").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      if (e.target.closest("button")) return;
+      const id = el.getAttribute("data-play-track");
+      const fromMix = el.getAttribute("data-from-mix") === "1";
+      const list = listProvider();
+      const tr = list.find((t) => t.id === id) || getAllTracksMap().get(id);
+      if (tr) playTrack(tr, list, fromMix);
+    });
+  });
+  rootEl.querySelectorAll("[data-like-track]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const tr = getAllTracksMap().get(btn.getAttribute("data-like-track"));
+      if (tr) toggleFavorite(tr);
+    });
+  });
+  rootEl.querySelectorAll("[data-dl-track]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const tr = getAllTracksMap().get(btn.getAttribute("data-dl-track"));
+      if (tr) downloadTrackToPC(tr);
+    });
+  });
+  rootEl.querySelectorAll("[data-add-pl-track]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      state.addToPlTrackId = btn.getAttribute("data-add-pl-track");
+      renderAddToPlaylistModal();
+    });
+  });
+  rootEl.querySelectorAll("[data-del-track]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const tr = getAllTracksMap().get(btn.getAttribute("data-del-track"));
+      if (tr) handleDeleteTrack(tr);
+    });
+  });
+}
+
+function updateSearchResultsInPlace() {
+  const container = document.getElementById("searchResultsContainer");
+  const spinner = document.getElementById("searchLoadingIndicator");
+  const clearBtn = document.getElementById("clearMusicSearchBtn");
+  const topClear = document.getElementById("clearGlobalSearchBtn");
+  const hasQ = Boolean(state.searchQuery.length > 0);
+  if (clearBtn) clearBtn.classList.toggle("hidden", !hasQ);
+  if (topClear) topClear.classList.toggle("hidden", !hasQ);
+  if (spinner) spinner.innerHTML = state.vkSearching ? renderEqWaves(true) : "";
+  if (container) {
+    container.innerHTML = renderSearchResultsHtml();
+    bindTrackRowHandlers(container, getCombinedSearchTracks);
+    container.querySelector("#searchVkBtn")?.addEventListener("click", () => {
+      state.vkModalOpen = true;
+      state.vkError = "";
+      renderVkModal();
+    });
+  }
+}
+
 async function performMusicSearch(q) {
   state.searchQuery = q;
+  const reqId = ++searchReqSeq;
   if (!q.trim()) {
     state.vkSearchResults = [];
     state.vkSearching = false;
-    if (state.tab === "search") renderApp(false);
+    updateSearchResultsInPlace();
     return;
   }
   if (!state.vkToken) {
     state.vkSearchResults = [];
-    if (state.tab === "search") renderApp(false);
+    state.vkSearching = false;
+    updateSearchResultsInPlace();
     return;
   }
   state.vkSearching = true;
-  if (state.tab === "search") renderApp(false);
+  updateSearchResultsInPlace();
   try {
     const res = await api.searchVkAudio(state.vkToken, q);
+    if (reqId !== searchReqSeq) return;
     state.vkSearchResults = res.tracks || [];
   } catch (err) {
-    showToast(`Поиск VK: ${err.message}`);
+    if (reqId === searchReqSeq) showToast(`Поиск VK: ${err.message}`);
   } finally {
-    state.vkSearching = false;
-    if (state.tab === "search") renderApp(false);
+    if (reqId === searchReqSeq) {
+      state.vkSearching = false;
+      updateSearchResultsInPlace();
+    }
+  }
+}
+
+function renderRadioGridHtml() {
+  return state.radioStations
+    .map((st) => {
+      const isCur = state.currentItem?.isRadio && state.currentItem?.id === st.id;
+      const initials = st.name.slice(0, 2).toUpperCase();
+      return `
+        <div class="radio-card ${isCur ? "is-playing" : ""}" data-play-radio="${st.id}">
+          <div class="radio-icon" style="background:${st.accent || "linear-gradient(135deg,#2563eb,#0f172a)"}">
+            ${st.favicon ? `<img src="${escapeHtml(st.favicon)}" alt="${escapeHtml(initials)}" onerror="this.replaceWith(document.createTextNode(this.alt))" />` : escapeHtml(initials)}
+          </div>
+          <div class="tr-meta" style="flex:1">
+            <div class="radio-badge">${isCur ? `<span class="live-dot"></span><span>В ЭФИРЕ</span>` : `<span>LIVE${st.bitrate ? ` • ${st.bitrate}k` : ""}</span>`}</div>
+            <span class="tr-title">${escapeHtml(st.name)}</span>
+            <span class="tr-artist">${escapeHtml(st.tags)}</span>
+          </div>
+          <div>${isCur ? renderEqWaves(state.isPlaying) : `<span style="color:var(--accent)">${SVG.play}</span>`}</div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function updateRadioResultsInPlace() {
+  const grid = document.getElementById("radioResultsContainer");
+  const spinner = document.getElementById("radioLoadingIndicator");
+  const clearBtn = document.getElementById("clearRadioSearchBtn");
+  if (clearBtn) clearBtn.classList.toggle("hidden", !state.radioQuery.length);
+  if (spinner) spinner.innerHTML = state.radioLoading ? renderEqWaves(true) : "";
+  if (grid) {
+    grid.innerHTML = renderRadioGridHtml();
+    grid.querySelectorAll("[data-play-radio]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const st = state.radioStations.find((s) => s.id === el.getAttribute("data-play-radio"));
+        if (st) playRadioStation(st);
+      });
+    });
   }
 }
 
@@ -1022,15 +1419,19 @@ async function openPlaylist(playlistId) {
 }
 
 async function loadRadioStations(q = state.radioQuery, tag = state.radioTag) {
+  const reqId = ++radioReqSeq;
   state.radioLoading = true;
-  if (state.tab === "collections") renderApp(false);
+  if (state.tab === "collections") updateRadioResultsInPlace();
   try {
     const data = await api.getRadioStations(q, tag === "all" ? "" : tag);
+    if (reqId !== radioReqSeq) return;
     state.radioStations = data.stations || [];
   } catch {}
   finally {
-    state.radioLoading = false;
-    if (state.tab === "collections") renderApp(false);
+    if (reqId === radioReqSeq) {
+      state.radioLoading = false;
+      if (state.tab === "collections") updateRadioResultsInPlace();
+    }
   }
 }
 
@@ -1085,6 +1486,7 @@ function renderTopBar() {
         <div class="ios-search-box">
           ${SVG.search}
           <input class="ios-search-input" id="globalSearchInput" type="search" placeholder="Найти трек или артиста..." value="${escapeHtml(state.searchQuery)}" />
+          <button class="search-clear-btn ${state.searchQuery ? "" : "hidden"}" id="clearGlobalSearchBtn" type="button" aria-label="Очистить поиск">${SVG.close}</button>
         </div>
         <button class="icon-glass-btn ${state.tab === "settings" ? "active" : ""}" data-tab="settings" title="Настройки">${SVG.settings}</button>
         ${userBtn}
@@ -1350,26 +1752,36 @@ function renderLibraryView(animate = true) {
   `;
 }
 
-// ===== Collections Tab: Daily VK Mixes (Point 4) + Live Radio =====
+// ===== Collections Tab: VK Mix + Algorithms + Genres + Similar + Moods + Live Radio =====
 function renderCollectionsView(animate = true) {
   const m = state.mixes;
   const heroCovers = m?.hero?.covers || [];
   const hasMixTracks = (m?.hero?.tracks?.length || 0) > 0;
+  const spinCls = state.mixesLoading ? "is-spinning" : "";
+  const tuned = hasCustomMixPrefs();
+  const sections = m?.sections || [
+    { id: "mix_discover", title: "Открытия", subtitle: "В вашем вкусе", badge: "ОТКРЫТИЯ", gradient: "linear-gradient(160deg,#9333ea 0%,#c026d3 52%,#581c87 100%)", covers: [], tracks: [] },
+    { id: "mix_new", title: "Новинки", subtitle: "Свежие треки вне вашей медиатеки", badge: "НОВИНКИ", gradient: "linear-gradient(160deg,#0891b2 0%,#06b6d4 52%,#164e63 100%)", covers: [], tracks: [] },
+    { id: "mix_day_1", title: "Плейлист дня 1", subtitle: "По вашему вкусу", badge: "МИКС ДНЯ", gradient: "linear-gradient(160deg,#2563eb 0%,#3b82f6 52%,#1e3a8a 100%)", covers: [], tracks: [] },
+    { id: "mix_day_2", title: "Плейлист дня 2", subtitle: "Персональная волна", badge: "МИКС ДНЯ", gradient: "linear-gradient(160deg,#db2777 0%,#ec4899 52%,#831843 100%)", covers: [], tracks: [] },
+    { id: "mix_day_3", title: "Плейлист дня 3", subtitle: "Обновляется каждый день", badge: "МИКС ДНЯ", gradient: "linear-gradient(160deg,#ea580c 0%,#f97316 52%,#7c2d12 100%)", covers: [], tracks: [] },
+  ];
+  const similarTracks = (m?.similar || []).slice(0, 6);
 
   return `
     <section class="glass-panel ${animate ? "view-animate" : ""}" style="gap:24px">
-      <!-- 1. Hero Daily Mix Banner (rich visual + mosaic covers!) -->
+      <!-- 1. Hero Daily Mix Banner -->
       <div class="mix-hero">
         <div class="mix-hero-content">
-          <span class="mix-badge">${escapeHtml(m?.hero?.badge || "МИКС ДНЯ • ПЕРСОНАЛЬНАЯ ВОЛНА")}</span>
+          <span class="mix-badge">${escapeHtml(m?.hero?.badge || "VK МИКС • ПЕРСОНАЛЬНАЯ ВОЛНА")}</span>
           <h1 class="mix-hero-title">Специально для вас</h1>
           <p class="mix-hero-desc">
             ${
               hasMixTracks
                 ? escapeHtml(m.hero.subtitle)
                 : state.vkUser
-                ? "Нажмите «Обновить волну», чтобы собрать свежий Микс дня из ваших рекомендаций VK без повторов."
-                : "Войдите в аккаунт ВКонтакте, чтобы RuzTune собирал для вас персональный Микс дня и тематические подборки без повторов."
+                ? "Нажмите «Новая волна», чтобы собрать свежий Микс дня из новых рекомендаций и вашей музыки."
+                : "Войдите в аккаунт ВКонтакте, чтобы RuzTune собирал для вас персональный VK Микс, Новинки и подборки по жанрам."
             }
           </p>
           <div class="cta-group" style="margin-top:6px">
@@ -1377,12 +1789,14 @@ function renderCollectionsView(animate = true) {
               hasMixTracks
                 ? `
                   <button class="btn-lime" id="playHeroMixBtn">${SVG.play}<span>Слушать микс</span></button>
-                  <button class="btn-glass" id="saveHeroMixBtn">${SVG.plus}<span>Добавить в медиатеку</span></button>
-                  <button class="btn-glass" id="refreshMixBtn" title="Сгенерировать новую волну без повторов">${SVG.refresh}<span>Новая волна</span></button>
+                  <button class="btn-glass" id="openMixTuneBtn">${SVG.sliders}<span>Настроить${tuned ? " •" : ""}</span></button>
+                  <button class="btn-glass ${spinCls}" id="refreshMixBtn" title="Сгенерировать новую волну без повторов">${SVG.refresh}<span>Новая волна</span></button>
+                  <button class="btn-glass" id="saveHeroMixBtn">${SVG.plus}<span>В медиатеку</span></button>
                 `
                 : `
                   <button class="btn-lime" id="mixVkLoginBtn">${SVG.link}<span>Войти в ВКонтакте для микса</span></button>
-                  ${state.localTracks.length > 0 ? `<button class="btn-glass" id="refreshMixBtn">${SVG.sparkles}<span>Собрать из моих треков</span></button>` : ""}
+                  <button class="btn-glass" id="openMixTuneBtn">${SVG.sliders}<span>Настроить</span></button>
+                  ${state.localTracks.length > 0 ? `<button class="btn-glass ${spinCls}" id="refreshMixBtn">${SVG.refresh}<span>Собрать из моих треков</span></button>` : ""}
                 `
             }
           </div>
@@ -1401,48 +1815,111 @@ function renderCollectionsView(animate = true) {
         </div>
       </div>
 
-      <!-- 2. Mix Sections Grid (5 vibrant cards matching reference!) -->
-      <div>
-        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px">
+      <!-- 2. "Собрано алгоритмами" (Открытия, Новинки, Плейлист дня 1/2/3) -->
+      <div style="display:flex;flex-direction:column;gap:12px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
           <div>
-            <h2 style="font-size:20px;font-weight:800;letter-spacing:-0.02em">Подборки дня</h2>
-            <p style="font-size:12px;color:var(--text-secondary)">Актуальны на сегодня — без повторения уже прослушанных треков</p>
+            <h2 style="font-size:20px;font-weight:800;letter-spacing:-0.02em">Собрано алгоритмами</h2>
+            <p style="font-size:12px;color:var(--text-secondary)">Открытия под ваш вкус, независимые новинки и плейлисты дня</p>
           </div>
-          ${state.mixesLoading ? renderEqWaves(true) : `<button class="btn-glass" id="refreshMixSmallBtn" style="padding:7px 14px;font-size:12px">${SVG.refresh}<span>Обновить миксы</span></button>`}
+          <button class="btn-glass ${spinCls}" id="refreshMixSmallBtn" style="padding:7px 14px;font-size:12px">${SVG.refresh}<span>Обновить миксы</span></button>
         </div>
 
-        <div class="mix-sections-grid">
-          ${(m?.sections || [
-            { id: "mix_night", title: "Ночной вайб", subtitle: "Войдите в VK для микса", badge: "ВЕЧЕР И НОЧЬ", gradient: "linear-gradient(145deg,#365314 0%,#1a2e05 50%,#090d0a 100%)", covers: [], tracks: [] },
-            { id: "mix_energy", title: "Энергия и драйв", subtitle: "Ритм дня", badge: "ЗАРЯД", gradient: "linear-gradient(145deg,#9a3412 0%,#431407 52%,#140b08 100%)", covers: [], tracks: [] },
-            { id: "mix_focus", title: "Фокус и поток", subtitle: "Для работы", badge: "КОНЦЕНТРАЦИЯ", gradient: "linear-gradient(145deg,#075985 0%,#0c4a6e 50%,#08121c 100%)", covers: [], tracks: [] },
-            { id: "mix_discover", title: "Открытия дня", subtitle: "Новое из VK", badge: "НОВИНКИ", gradient: "linear-gradient(145deg,#6b21a8 0%,#3b0764 52%,#13091c 100%)", covers: [], tracks: [] },
-            { id: "mix_artists", title: "Любимые артисты", subtitle: "По вашему вкусу", badge: "ХИТЫ", gradient: "linear-gradient(145deg,#854d0e 0%,#422006 52%,#141008 100%)", covers: [], tracks: [] },
-          ])
+        <div class="algo-cards-row">
+          ${sections
             .map(
-              (sec, idx) => `
-              <div class="mix-card ${idx === 0 ? "featured" : ""}" data-open-mix="${sec.id}">
-                <div class="mix-card-art" style="background:${sec.gradient}">
-                  <span class="mix-card-tag">${escapeHtml(sec.badge)}</span>
-                  ${
-                    sec.covers && sec.covers.length >= 4
-                      ? `<div class="mix-card-collage">${sec.covers.slice(0, 4).map((c) => `<img src="${escapeHtml(c)}" alt="" loading="lazy" />`).join("")}</div>`
-                      : sec.covers && sec.covers.length > 0
-                      ? `<img src="${escapeHtml(sec.covers[0])}" alt="" style="width:100%;height:100%;object-fit:cover" loading="lazy" />`
-                      : `<span style="opacity:0.45">${SVG.musicLg}</span>`
-                  }
-                  <button class="mix-play-fab" data-play-mix="${sec.id}" title="Включить «${escapeHtml(sec.title)}»">${SVG.play}</button>
+              (sec) => `
+              <div class="algo-card" style="background:${sec.gradient}" data-open-mix="${sec.id}">
+                <div class="algo-card-top">
+                  <div class="algo-card-title">${escapeHtml(sec.title)}</div>
+                  <div class="algo-card-sub">${escapeHtml(sec.subtitle)}</div>
                 </div>
-                <div style="font-size:14px;font-weight:700">${escapeHtml(sec.title)}</div>
-                <div style="font-size:12px;color:var(--text-secondary)">${escapeHtml(sec.subtitle)}</div>
+                <div class="algo-card-bottom">
+                  <span class="algo-card-count">${sec.trackCount || (sec.tracks || []).length || 0} треков</span>
+                  <button class="algo-card-play" data-play-mix="${sec.id}" title="Включить «${escapeHtml(sec.title)}»">${SVG.play}</button>
+                </div>
               </div>
             `
             )
             .join("")}
         </div>
+
+        <button class="tune-recs-bar" id="openMixTuneBarBtn" type="button">
+          ${tuned ? `<span class="tune-active-dot"></span>` : ""}
+          <span>Настроить рекомендации</span>
+          ${SVG.chevronRight}
+        </button>
       </div>
 
-      <!-- 3. Live Online Radio Section -->
+      <!-- 3. "Жанры" -->
+      <div style="display:flex;flex-direction:column;gap:12px">
+        <div>
+          <h2 style="font-size:20px;font-weight:800;letter-spacing:-0.02em">Жанры</h2>
+          <p style="font-size:12px;color:var(--text-secondary)">Нажмите на жанр, чтобы сразу включить подборку из VK</p>
+        </div>
+        <div class="genre-grid">
+          ${GENRE_CARDS.map(
+            (g) => `
+            <button class="genre-tile" style="background:${g.gradient}" data-discover-genre="${g.id}" type="button">
+              ${SVG.play}
+              <span>${escapeHtml(g.title)}</span>
+            </button>
+          `
+          ).join("")}
+        </div>
+      </div>
+
+      <!-- 4. "Похоже на прослушанное" -->
+      ${
+        similarTracks.length > 0
+          ? `
+            <div style="display:flex;flex-direction:column;gap:12px">
+              <div>
+                <h2 style="font-size:20px;font-weight:800;letter-spacing:-0.02em">Похоже на прослушанное</h2>
+                <p style="font-size:12px;color:var(--text-secondary)">Новые треки, близкие по звучанию к вашей медиатеке</p>
+              </div>
+              <div class="similar-grid">
+                ${similarTracks
+                  .map((t) => {
+                    const isCur = !state.currentItem?.isRadio && state.currentItem?.id === t.id;
+                    const inVk = Boolean(findMyVkTrack(t));
+                    return `
+                      <div class="similar-row ${isCur ? "is-playing" : ""}" data-play-similar="${t.id}">
+                        <div class="tr-art" style="width:46px;height:46px;border-radius:11px">${t.cover ? `<img src="${escapeHtml(t.cover)}" alt="" loading="lazy" />` : SVG.music}</div>
+                        <div class="tr-meta" style="flex:1">
+                          <span class="tr-title" style="${isCur ? "color:var(--accent)" : ""}">${escapeHtml(t.title)}</span>
+                          <span class="tr-artist">${escapeHtml(t.artist)}</span>
+                        </div>
+                        <button class="row-act-btn ${inVk ? "liked" : ""}" data-add-pl-track="${t.id}" title="Добавить в VK или плейлист">${inVk ? SVG.checkCurrent : SVG.plus}</button>
+                      </div>
+                    `;
+                  })
+                  .join("")}
+              </div>
+            </div>
+          `
+          : ""
+      }
+
+      <!-- 5. "Настроения и занятия" -->
+      <div style="display:flex;flex-direction:column;gap:12px">
+        <div>
+          <h2 style="font-size:20px;font-weight:800;letter-spacing:-0.02em">Настроения и занятия</h2>
+          <p style="font-size:12px;color:var(--text-secondary)">Музыка под текущий момент</p>
+        </div>
+        <div class="mood-cards-row">
+          ${MOOD_ACTIVITY_CARDS.map(
+            (mc) => `
+            <div class="mood-card" style="background:${mc.gradient}" data-discover-mood="${mc.id}">
+              <div class="mood-card-title">${escapeHtml(mc.title)}</div>
+              <div class="mood-card-sub">${escapeHtml(mc.sub)}</div>
+            </div>
+          `
+          ).join("")}
+        </div>
+      </div>
+
+      <!-- 6. Live Online Radio Section -->
       <div style="display:flex;flex-direction:column;gap:14px;margin-top:4px">
         <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px">
           <div>
@@ -1454,33 +1931,16 @@ function renderCollectionsView(animate = true) {
         <div class="search-hero-bar">
           <span style="color:var(--accent);display:inline-flex">${SVG.search}</span>
           <input class="ios-search-input" id="radioSearchInput" type="search" placeholder="Найти радиостанцию по названию (Record, Europa, Jazz, Lofi, Rock)..." value="${escapeHtml(state.radioQuery)}" />
-          ${state.radioLoading ? renderEqWaves(true) : ""}
+          <span id="radioLoadingIndicator">${state.radioLoading ? renderEqWaves(true) : ""}</span>
+          <button class="search-clear-btn ${state.radioQuery ? "" : "hidden"}" id="clearRadioSearchBtn" type="button" aria-label="Очистить поиск радио">${SVG.close}</button>
         </div>
 
         <div class="chips">
           ${RADIO_TAGS.map((t) => `<button class="chip ${state.radioTag === t.id ? "active" : ""}" data-radio-tag="${t.id}">${t.label}</button>`).join("")}
         </div>
 
-        <div class="radio-grid">
-          ${state.radioStations
-            .map((st) => {
-              const isCur = state.currentItem?.isRadio && state.currentItem?.id === st.id;
-              const initials = st.name.slice(0, 2).toUpperCase();
-              return `
-                <div class="radio-card ${isCur ? "is-playing" : ""}" data-play-radio="${st.id}">
-                  <div class="radio-icon" style="background:${st.accent || "linear-gradient(135deg,#2563eb,#0f172a)"}">
-                    ${st.favicon ? `<img src="${escapeHtml(st.favicon)}" alt="${escapeHtml(initials)}" onerror="this.replaceWith(document.createTextNode(this.alt))" />` : escapeHtml(initials)}
-                  </div>
-                  <div class="tr-meta" style="flex:1">
-                    <div class="radio-badge">${isCur ? `<span class="live-dot"></span><span>В ЭФИРЕ</span>` : `<span>LIVE${st.bitrate ? ` • ${st.bitrate}k` : ""}</span>`}</div>
-                    <span class="tr-title">${escapeHtml(st.name)}</span>
-                    <span class="tr-artist">${escapeHtml(st.tags)}</span>
-                  </div>
-                  <div>${isCur ? renderEqWaves(state.isPlaying) : `<span style="color:var(--accent)">${SVG.play}</span>`}</div>
-                </div>
-              `;
-            })
-            .join("")}
+        <div class="radio-grid" id="radioResultsContainer">
+          ${renderRadioGridHtml()}
         </div>
       </div>
     </section>
@@ -1488,61 +1948,29 @@ function renderCollectionsView(animate = true) {
   `;
 }
 
-// ===== Dedicated Music Search & Download View (Point 6) =====
+// ===== Dedicated Music Search & Download View (Smooth In-Place Results + Themed Clear) =====
 function renderSearchView(animate = true) {
-  const q = state.searchQuery.trim().toLowerCase();
-  const localHits = q
-    ? [...state.vkTracks, ...state.localTracks].filter(
-        (t) => (t.title || "").toLowerCase().includes(q) || (t.artist || "").toLowerCase().includes(q)
-      )
-    : [];
-
-  // Merge VK global search + local matches without duplicates
-  const seen = new Set();
-  const combined = [];
-  for (const t of [...state.vkSearchResults, ...localHits]) {
-    if (!seen.has(t.id)) {
-      seen.add(t.id);
-      combined.push(t);
-    }
-  }
-
+  const combined = getCombinedSearchTracks();
   return `
     <section class="glass-panel ${animate ? "view-animate" : ""}">
       <div class="panel-header">
         <div>
           <div class="ios-eyebrow">RUZTUNE • ПОИСК И СКАЧИВАНИЕ</div>
           <h1 class="ios-large-title">Поиск музыки</h1>
-          <p class="ios-subtitle">Ищите треки в VK Музыке и в вашей медиатеке — любой трек можно послушать и скачать на ПК</p>
+          <p class="ios-subtitle">Ищите треки в VK Музыке и в вашей медиатеке — любой трек можно послушать и скачать</p>
         </div>
       </div>
 
       <div class="search-hero-bar">
         <span style="color:var(--accent);display:inline-flex">${SVG.search}</span>
-        <input class="ios-search-input" id="musicSearchInput" type="search" placeholder="Введите название песни или исполнителя..." value="${escapeHtml(state.searchQuery)}" />
-        ${state.vkSearching ? renderEqWaves(true) : ""}
+        <input class="ios-search-input" id="musicSearchInput" type="search" autocomplete="off" spellcheck="false" placeholder="Введите название песни или исполнителя..." value="${escapeHtml(state.searchQuery)}" />
+        <span id="searchLoadingIndicator">${state.vkSearching ? renderEqWaves(true) : ""}</span>
+        <button class="search-clear-btn ${state.searchQuery ? "" : "hidden"}" id="clearMusicSearchBtn" type="button" aria-label="Очистить поиск">${SVG.close}</button>
       </div>
 
-      ${
-        !q
-          ? `
-            <div class="empty-state">
-              <div class="empty-icon-wrap">${SVG.search}</div>
-              <div class="empty-title">Начните вводить название трека или артиста</div>
-              <p class="empty-desc">
-                ${
-                  state.vkUser
-                    ? "Поиск идёт по всей базе VK Музыки и вашей локальной папке. Нажмите ⬇ на любом треке, чтобы скачать его на компьютер."
-                    : "Войдите в аккаунт ВКонтакте для поиска по всей базе VK Музыки, или ищите среди добавленных файлов."
-                }
-              </p>
-              ${!state.vkUser ? `<button class="btn-lime" id="searchVkBtn">${SVG.link}<span>Войти в ВКонтакте</span></button>` : ""}
-            </div>
-          `
-          : combined.length === 0
-          ? `<div class="empty-state"><div class="empty-title">${state.vkSearching ? "Ищем музыку..." : "Ничего не найдено"}</div><p class="empty-desc">Попробуйте другой запрос.</p></div>`
-          : renderTrackRowsHtml(combined, { allowDelete: false })
-      }
+      <div id="searchResultsContainer">
+        ${renderSearchResultsHtml()}
+      </div>
     </section>
     ${renderRightNowPlayingPane(combined)}
   `;
@@ -1574,9 +2002,11 @@ function renderPlaylistsView(animate = true) {
                   const cnt = pl.source === "vk" ? pl.count : (pl.trackIds || []).length;
                   return `
                     <div class="pl-card" data-open-pl="${pl.id}">
-                      <span class="pl-badge">${pl.source === "vk" ? "VK" : "RuzTune"}</span>
-                      ${pl.source !== "vk" ? `<button class="modal-close-btn" style="top:18px;right:18px;width:28px;height:28px" data-del-pl="${pl.id}" title="Удалить плейлист">${SVG.trash}</button>` : ""}
-                      <div class="pl-cover">${pl.cover ? `<img src="${escapeHtml(pl.cover)}" alt="" loading="lazy" />` : SVG.musicLg}</div>
+                      <div class="pl-cover">
+                        <span class="pl-badge">${pl.source === "vk" ? "VK" : "RuzTune"}</span>
+                        ${pl.source !== "vk" ? `<button class="pl-del-btn" data-del-pl="${pl.id}" title="Удалить плейлист">${SVG.trash}</button>` : ""}
+                        ${pl.cover ? `<img src="${escapeHtml(pl.cover)}" alt="" loading="lazy" />` : SVG.musicLg}
+                      </div>
                       <div style="font-size:14px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(pl.title)}</div>
                       <div style="font-size:12px;color:var(--text-secondary)">${cnt} трек(ов)</div>
                     </div>
@@ -1592,6 +2022,9 @@ function renderPlaylistsView(animate = true) {
 
 function renderSettingsView(animate = true) {
   const s = state.settings;
+  const eq = s.eq || DEFAULT_SETTINGS.eq;
+  const eqBands = Array.isArray(eq.bands) && eq.bands.length === 5 ? eq.bands : [0, 0, 0, 0, 0];
+  const sleepLeft = state.sleepTimerEndAt > Date.now() ? Math.ceil((state.sleepTimerEndAt - Date.now()) / 60000) : 0;
   const hkDefs = [
     { key: "playPause", label: "Воспроизведение / Пауза" },
     { key: "nextTrack", label: "Следующий трек" },
@@ -1615,12 +2048,12 @@ function renderSettingsView(animate = true) {
           <div class="cc-tile">
             <div>
               <div class="cc-title">Оформление</div>
-              <div class="cc-sub">Тема, акцентный цвет и эффект стекла</div>
+              <div class="cc-sub">Тема, акцентный цвет, размытие и плотность списка</div>
             </div>
             <div class="ios-segmented">
               <button class="seg-btn ${s.theme === "dark" ? "active" : ""}" data-set-theme="dark">Тёмная</button>
+              <button class="seg-btn ${s.theme === "amoled" ? "active" : ""}" data-set-theme="amoled">AMOLED</button>
               <button class="seg-btn ${s.theme === "light" ? "active" : ""}" data-set-theme="light">Светлая</button>
-              <button class="seg-btn ${s.theme === "system" ? "active" : ""}" data-set-theme="system">Системная</button>
             </div>
 
             <div style="display:flex;flex-direction:column;gap:9px">
@@ -1666,7 +2099,7 @@ function renderSettingsView(animate = true) {
                 <span style="font-size:12.5px">Размытие стекла (Blur)</span>
                 <span style="font-size:12.5px;font-weight:700;color:var(--accent)" id="blurValLabel">${s.blur}px</span>
               </div>
-              <input class="ios-range" type="range" min="8" max="44" value="${s.blur}" id="blurRange" />
+              <input class="ios-range" type="range" min="0" max="44" value="${s.blur}" id="blurRange" />
             </div>
 
             <div style="display:flex;flex-direction:column;gap:6px">
@@ -1712,6 +2145,65 @@ function renderSettingsView(animate = true) {
         </div>
 
         <div class="settings-col">
+          <!-- Real 5-Band Web Audio Equalizer & Playback Settings (All Platforms!) -->
+          <div class="cc-tile">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px">
+              <div>
+                <div class="cc-title">Эквалайзер и звук</div>
+                <div class="cc-sub">5-полосный эквалайзер, скорость и таймер сна</div>
+              </div>
+              <button class="ios-switch ${eq.enabled ? "on" : ""}" id="toggleEqBtn" type="button" aria-label="Включить эквалайзер"><span class="ios-switch-knob"></span></button>
+            </div>
+
+            <div class="eq-presets-row">
+              ${EQ_PRESETS.map(
+                (p) => `<button class="eq-preset-btn ${eq.preset === p.id ? "active" : ""}" data-eq-preset="${p.id}" type="button">${p.label}</button>`
+              ).join("")}
+            </div>
+
+            <div class="eq-bands-grid ${eq.enabled ? "" : "disabled"}">
+              ${EQ_BANDS.map((b, i) => {
+                const val = Number(eqBands[i]) || 0;
+                return `
+                  <div class="eq-band-col">
+                    <span class="eq-band-db" id="eqDb_${i}">${val > 0 ? `+${val}` : val} дБ</span>
+                    <div class="eq-slider-wrap">
+                      <input class="eq-band-slider" type="range" min="-12" max="12" step="1" value="${val}" data-eq-band="${i}" />
+                    </div>
+                    <span class="eq-band-freq">${b.label}</span>
+                    <span class="eq-band-label">${b.sub}</span>
+                  </div>
+                `;
+              }).join("")}
+            </div>
+
+            <div style="display:flex;flex-direction:column;gap:6px">
+              <span style="font-size:12px;font-weight:600">Скорость воспроизведения</span>
+              <div class="ios-segmented">
+                ${[0.75, 1, 1.25, 1.5]
+                  .map((r) => `<button class="seg-btn ${Number(s.playbackRate || 1) === r ? "active" : ""}" data-set-rate="${r}">${r}×</button>`)
+                  .join("")}
+              </div>
+            </div>
+
+            <div style="display:flex;flex-direction:column;gap:6px">
+              <div class="ios-toggle-row">
+                <span style="font-size:12px;font-weight:600">Таймер сна</span>
+                <span style="font-size:11.5px;font-weight:700;color:var(--accent)" id="sleepTimerRemainLabel">${sleepLeft > 0 ? `Осталось ${sleepLeft} мин` : "Выкл"}</span>
+              </div>
+              <div class="ios-segmented">
+                ${[0, 15, 30, 45, 60]
+                  .map((m) => `<button class="seg-btn ${(sleepLeft > 0 ? state.sleepTimerMinutes : 0) === m ? "active" : ""}" data-set-sleep="${m}">${m === 0 ? "Выкл" : `${m}м`}</button>`)
+                  .join("")}
+              </div>
+            </div>
+
+            <div class="ios-toggle-row">
+              <span>Плавное затухание звука</span>
+              <button class="ios-switch ${s.smoothFade !== false ? "on" : ""}" id="toggleSmoothFadeBtn" type="button"><span class="ios-switch-knob"></span></button>
+            </div>
+          </div>
+
           <div class="cc-tile desktop-only">
             <div>
               <div class="cc-title">Мини-плеер поверх всех окон (HUD)</div>
@@ -2692,6 +3184,131 @@ function renderAddToPlaylistModal() {
   });
 }
 
+function renderMixPrefsModal() {
+  const wrap = document.getElementById("mixPrefsModalBackdrop");
+  if (!wrap) return;
+  if (!state.mixPrefsModalOpen) {
+    wrap.classList.remove("open");
+    wrap.setAttribute("aria-hidden", "true");
+    wrap.innerHTML = "";
+    return;
+  }
+  const d = state.mixPrefsDraft || { ...(state.settings.mixPrefs || DEFAULT_SETTINGS.mixPrefs) };
+  state.mixPrefsDraft = d;
+  wrap.classList.add("open");
+  wrap.setAttribute("aria-hidden", "false");
+
+  const moods = [
+    { id: "happy", label: "Радостно", icon: "☀️" },
+    { id: "sad", label: "Грустно", icon: "🌙" },
+    { id: "active", label: "Активно", icon: "🔥" },
+    { id: "calm", label: "Спокойно", icon: "✨" },
+  ];
+  const fams = [
+    { id: "familiar", label: "Знакомое" },
+    { id: "unfamiliar", label: "Незнакомое" },
+    { id: "new", label: "Новинки" },
+  ];
+  const langs = [
+    { id: "ru", label: "Русский" },
+    { id: "foreign", label: "Иностранный" },
+    { id: "instrumental", label: "Без слов" },
+  ];
+
+  wrap.innerHTML = `
+    <div class="ios-modal mix-tune-modal" role="dialog" aria-modal="true" aria-label="Настроить VK Микс">
+      <button class="modal-close-btn" id="closeMixPrefsBtn">${SVG.close}</button>
+      <div style="text-align:center">
+        <h2 style="font-size:21px;font-weight:800;letter-spacing:-0.02em">Настроить VK Микс</h2>
+        <p style="font-size:12px;color:var(--text-secondary);margin-top:4px">Если ничего не выбирать, останутся стандартные рекомендации</p>
+      </div>
+
+      <div>
+        <div class="tune-sec-label">Настроение</div>
+        <div class="mood-tile-grid">
+          ${moods
+            .map(
+              (m) => `
+              <button class="mood-tile ${d.mood === m.id ? "active" : ""}" data-tune-mood="${m.id}" type="button">
+                <span class="mood-tile-box">${m.icon}</span>
+                <span>${m.label}</span>
+              </button>
+            `
+            )
+            .join("")}
+        </div>
+      </div>
+
+      <div>
+        <div class="tune-sec-label">Узнаваемость</div>
+        <div class="tune-pills">
+          ${fams
+            .map(
+              (f) => `<button class="tune-pill ${d.familiarity === f.id ? "active" : ""}" data-tune-fam="${f.id}" type="button">${f.label}</button>`
+            )
+            .join("")}
+        </div>
+      </div>
+
+      <div>
+        <div class="tune-sec-label">Язык</div>
+        <div class="tune-pills">
+          ${langs
+            .map(
+              (l) => `<button class="tune-pill ${d.language === l.id ? "active" : ""}" data-tune-lang="${l.id}" type="button">${l.label}</button>`
+            )
+            .join("")}
+        </div>
+      </div>
+
+      <div style="display:grid;grid-template-columns:1fr 1.25fr;gap:10px;margin-top:4px">
+        <button class="btn-glass" id="resetMixPrefsBtn" type="button" style="border-radius:14px">Сбросить</button>
+        <button class="btn-lime" id="applyMixPrefsBtn" type="button" style="border-radius:14px">Применить</button>
+      </div>
+    </div>
+  `;
+
+  wrap.querySelector("#closeMixPrefsBtn")?.addEventListener("click", () => {
+    state.mixPrefsModalOpen = false;
+    state.mixPrefsDraft = null;
+    renderMixPrefsModal();
+  });
+  wrap.querySelectorAll("[data-tune-mood]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const val = btn.getAttribute("data-tune-mood");
+      d.mood = d.mood === val ? "" : val;
+      renderMixPrefsModal();
+    });
+  });
+  wrap.querySelectorAll("[data-tune-fam]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const val = btn.getAttribute("data-tune-fam");
+      d.familiarity = d.familiarity === val ? "" : val;
+      renderMixPrefsModal();
+    });
+  });
+  wrap.querySelectorAll("[data-tune-lang]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const val = btn.getAttribute("data-tune-lang");
+      d.language = d.language === val ? "" : val;
+      renderMixPrefsModal();
+    });
+  });
+  wrap.querySelector("#resetMixPrefsBtn")?.addEventListener("click", () => {
+    state.mixPrefsDraft = { mood: "", familiarity: "", language: "" };
+    renderMixPrefsModal();
+  });
+  wrap.querySelector("#applyMixPrefsBtn")?.addEventListener("click", () => {
+    state.settings.mixPrefs = { ...d };
+    state.mixPrefsModalOpen = false;
+    state.mixPrefsDraft = null;
+    persistSettings(true);
+    renderMixPrefsModal();
+    showToast(hasCustomMixPrefs() ? "Применяем настройки VK Микса..." : "Возвращены стандартные рекомендации");
+    loadDailyMixes(true);
+  });
+}
+
 // ===== Main Render & Event Binding =====
 function renderApp(animateView = false) {
   applyThemeTokens();
@@ -2773,63 +3390,86 @@ function bindEvents() {
     renderApp(false);
   });
 
-  // Global search box -> jumps to Search view or filters
+  // Smooth lag-free Global search box (desktop topbar)
   const gSearch = document.getElementById("globalSearchInput");
   if (gSearch) {
     gSearch.addEventListener("input", () => {
       const val = gSearch.value;
       const pos = gSearch.selectionStart;
       state.searchQuery = val;
-      if (state.tab !== "search") state.tab = "search";
+      document.getElementById("clearGlobalSearchBtn")?.classList.toggle("hidden", !val.length);
+      const mInp = document.getElementById("musicSearchInput");
+      if (mInp && mInp.value !== val) mInp.value = val;
+      if (state.tab !== "search") {
+        state.tab = "search";
+        renderApp(false);
+        const inp = document.getElementById("globalSearchInput");
+        if (inp) { inp.focus(); inp.setSelectionRange(pos, pos); }
+      } else {
+        updateSearchResultsInPlace();
+      }
       clearTimeout(vkSearchTimer);
-      vkSearchTimer = setTimeout(() => {
-        performMusicSearch(val).then(() => {
-          const inp = document.getElementById("globalSearchInput");
-          if (inp && document.activeElement !== document.getElementById("musicSearchInput")) {
-            inp.focus();
-            inp.setSelectionRange(pos, pos);
-          }
-        });
-      }, 320);
-      renderApp(false);
-      const inp = document.getElementById("globalSearchInput");
-      if (inp) { inp.focus(); inp.setSelectionRange(pos, pos); }
+      vkSearchTimer = setTimeout(() => performMusicSearch(val), 360);
     });
   }
+  document.getElementById("clearGlobalSearchBtn")?.addEventListener("click", () => {
+    state.searchQuery = "";
+    state.vkSearchResults = [];
+    state.vkSearching = false;
+    const gInp = document.getElementById("globalSearchInput");
+    const mInp = document.getElementById("musicSearchInput");
+    if (gInp) { gInp.value = ""; gInp.focus(); }
+    if (mInp) mInp.value = "";
+    updateSearchResultsInPlace();
+  });
 
-  // Dedicated Music Search input
+  // Smooth lag-free Dedicated Music Search input (never destroys input while typing!)
   const mSearch = document.getElementById("musicSearchInput");
   if (mSearch) {
     mSearch.addEventListener("input", () => {
       const val = mSearch.value;
       state.searchQuery = val;
+      const gInp = document.getElementById("globalSearchInput");
+      if (gInp && gInp.value !== val) gInp.value = val;
+      updateSearchResultsInPlace();
       clearTimeout(vkSearchTimer);
-      vkSearchTimer = setTimeout(() => {
-        performMusicSearch(val).then(() => {
-          const inp = document.getElementById("musicSearchInput");
-          if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
-        });
-      }, 320);
+      vkSearchTimer = setTimeout(() => performMusicSearch(val), 360);
     });
   }
+  document.getElementById("clearMusicSearchBtn")?.addEventListener("click", () => {
+    state.searchQuery = "";
+    state.vkSearchResults = [];
+    state.vkSearching = false;
+    const mInp = document.getElementById("musicSearchInput");
+    const gInp = document.getElementById("globalSearchInput");
+    if (mInp) { mInp.value = ""; mInp.focus(); }
+    if (gInp) gInp.value = "";
+    updateSearchResultsInPlace();
+  });
 
-  // Radio search & genre tags
+  // Smooth lag-free Radio search & genre tags
   const rSearch = document.getElementById("radioSearchInput");
   if (rSearch) {
     rSearch.addEventListener("input", () => {
       state.radioQuery = rSearch.value;
+      document.getElementById("clearRadioSearchBtn")?.classList.toggle("hidden", !state.radioQuery.length);
       clearTimeout(radioSearchTimer);
-      radioSearchTimer = setTimeout(() => {
-        loadRadioStations(state.radioQuery, state.radioTag).then(() => {
-          const inp = document.getElementById("radioSearchInput");
-          if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
-        });
-      }, 320);
+      radioSearchTimer = setTimeout(() => loadRadioStations(state.radioQuery, state.radioTag), 320);
     });
   }
+  document.getElementById("clearRadioSearchBtn")?.addEventListener("click", () => {
+    state.radioQuery = "";
+    const rInp = document.getElementById("radioSearchInput");
+    if (rInp) { rInp.value = ""; rInp.focus(); }
+    document.getElementById("clearRadioSearchBtn")?.classList.add("hidden");
+    loadRadioStations("", state.radioTag);
+  });
   document.querySelectorAll("[data-radio-tag]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.radioTag = btn.getAttribute("data-radio-tag");
+      document.querySelectorAll("[data-radio-tag]").forEach((b) =>
+        b.classList.toggle("active", b.getAttribute("data-radio-tag") === state.radioTag)
+      );
       loadRadioStations(state.radioQuery, state.radioTag);
     });
   });
@@ -2837,6 +3477,38 @@ function bindEvents() {
     el.addEventListener("click", () => {
       const st = state.radioStations.find((s) => s.id === el.getAttribute("data-play-radio"));
       if (st) playRadioStation(st);
+    });
+  });
+
+  // Mixes Tuning modal triggers ("Настроить" / "Настроить рекомендации >")
+  for (const id of ["openMixTuneBtn", "openMixTuneBarBtn"]) {
+    document.getElementById(id)?.addEventListener("click", () => {
+      state.mixPrefsDraft = { ...(state.settings.mixPrefs || DEFAULT_SETTINGS.mixPrefs) };
+      state.mixPrefsModalOpen = true;
+      renderMixPrefsModal();
+    });
+  }
+
+  // Genres, Similar tracks, and Moods/Activities handlers
+  document.querySelectorAll("[data-discover-genre]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const card = GENRE_CARDS.find((g) => g.id === btn.getAttribute("data-discover-genre"));
+      if (card) openDiscoverSection("genre", card);
+    });
+  });
+  document.querySelectorAll("[data-discover-mood]").forEach((cardEl) => {
+    cardEl.addEventListener("click", () => {
+      const card = MOOD_ACTIVITY_CARDS.find((m) => m.id === cardEl.getAttribute("data-discover-mood"));
+      if (card) openDiscoverSection("mood", card);
+    });
+  });
+  document.querySelectorAll("[data-play-similar]").forEach((row) => {
+    row.addEventListener("click", (e) => {
+      if (e.target.closest("button")) return;
+      const id = row.getAttribute("data-play-similar");
+      const list = state.mixes?.similar || [];
+      const tr = list.find((t) => t.id === id);
+      if (tr) playTrack(tr, list, true);
     });
   });
 
@@ -3128,15 +3800,74 @@ function bindEvents() {
 
   document.getElementById("blurRange")?.addEventListener("input", (e) => {
     state.settings.blur = Number(e.target.value);
-    document.getElementById("blurValLabel").textContent = `${state.settings.blur}px`;
+    const lbl = document.getElementById("blurValLabel");
+    if (lbl) lbl.textContent = `${state.settings.blur}px`;
+    applyThemeTokens();
     persistSettings(false);
   });
   document.querySelectorAll("[data-set-density]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.settings.density = btn.getAttribute("data-set-density");
+      applyThemeTokens();
       persistSettings(true);
       renderApp(false);
+      showToast(state.settings.density === "compact" ? "Включён компактный список треков" : "Включён обычный список треков", 1800);
     });
+  });
+
+  // Equalizer & Audio settings handlers (All Platforms!)
+  document.getElementById("toggleEqBtn")?.addEventListener("click", () => {
+    if (!state.settings.eq) state.settings.eq = structuredClone(DEFAULT_SETTINGS.eq);
+    state.settings.eq.enabled = !state.settings.eq.enabled;
+    applyEqSettings();
+    persistSettings(true);
+    renderApp(false);
+    showToast(state.settings.eq.enabled ? "Эквалайзер включён" : "Эквалайзер выключен", 1800);
+  });
+  document.querySelectorAll("[data-eq-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const preset = EQ_PRESETS.find((p) => p.id === btn.getAttribute("data-eq-preset"));
+      if (!preset) return;
+      state.settings.eq = { enabled: true, preset: preset.id, bands: [...preset.bands] };
+      applyEqSettings();
+      persistSettings(true);
+      renderApp(false);
+      showToast(`Эквалайзер: ${preset.label}`, 1600);
+    });
+  });
+  document.querySelectorAll("[data-eq-band]").forEach((slider) => {
+    slider.addEventListener("input", () => {
+      const idx = Number(slider.getAttribute("data-eq-band"));
+      const val = Number(slider.value);
+      if (!state.settings.eq) state.settings.eq = structuredClone(DEFAULT_SETTINGS.eq);
+      state.settings.eq.enabled = true;
+      state.settings.eq.preset = "custom";
+      state.settings.eq.bands[idx] = val;
+      const dbLbl = document.getElementById(`eqDb_${idx}`);
+      if (dbLbl) dbLbl.textContent = `${val > 0 ? `+${val}` : val} дБ`;
+      document.querySelectorAll("[data-eq-preset]").forEach((b) => b.classList.remove("active"));
+      applyEqSettings();
+      persistSettings(false);
+    });
+  });
+  document.querySelectorAll("[data-set-rate]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.settings.playbackRate = Number(btn.getAttribute("data-set-rate")) || 1;
+      applyPlaybackRate();
+      persistSettings(true);
+      renderApp(false);
+      showToast(`Скорость: ${state.settings.playbackRate}×`, 1600);
+    });
+  });
+  document.querySelectorAll("[data-set-sleep]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      setSleepTimer(Number(btn.getAttribute("data-set-sleep")) || 0);
+    });
+  });
+  document.getElementById("toggleSmoothFadeBtn")?.addEventListener("click", () => {
+    state.settings.smoothFade = state.settings.smoothFade === false ? true : false;
+    persistSettings(true);
+    renderApp(false);
   });
   document.querySelectorAll("[data-toggle-setting]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -3192,6 +3923,9 @@ function bindEvents() {
     state.colorWheelOpen = false;
     state.recordingHotkey = null;
     audioEl.volume = state.settings.volume;
+    applyEqSettings();
+    applyPlaybackRate();
+    setSleepTimer(0);
     persistSettings(true);
     renderApp(false);
     showToast("Настройки сброшены на тему Dark Lime");
@@ -3225,8 +3959,9 @@ for (const [id, key, fn] of [
   ["vkModalBackdrop", "vkModalOpen", renderVkModal],
   ["playlistModalBackdrop", "playlistModalOpen", renderPlaylistModal],
   ["addToPlModalBackdrop", "addToPlTrackId", renderAddToPlaylistModal],
+  ["mixPrefsModalBackdrop", "mixPrefsModalOpen", renderMixPrefsModal],
 ]) {
-  document.getElementById(id).addEventListener("click", (e) => {
+  document.getElementById(id)?.addEventListener("click", (e) => {
     if (e.target.id === id) {
       state[key] = key === "addToPlTrackId" ? null : false;
       fn();
@@ -3331,6 +4066,7 @@ window.addEventListener("keydown", (e) => {
 
   if (e.key === "Escape") {
     if (state.fullPlayerOpen) { closeMobileFullPlayer(); return; }
+    if (state.mixPrefsModalOpen) { state.mixPrefsModalOpen = false; renderMixPrefsModal(); return; }
     if (state.colorWheelOpen) { state.colorWheelOpen = false; renderApp(false); }
     if (state.vkModalOpen) { state.vkModalOpen = false; renderVkModal(); }
     if (state.playlistModalOpen) { state.playlistModalOpen = false; renderPlaylistModal(); }
@@ -3392,9 +4128,13 @@ async function init() {
     state.downloadsDir = res.downloadsDir || "";
     const saved = res.state || {};
     if (saved.settings) {
+      const migratedTheme = saved.settings.theme === "system" ? "dark" : saved.settings.theme;
       state.settings = {
         ...structuredClone(DEFAULT_SETTINGS),
         ...saved.settings,
+        theme: migratedTheme || "dark",
+        eq: { ...DEFAULT_SETTINGS.eq, ...(saved.settings.eq || {}) },
+        mixPrefs: { ...DEFAULT_SETTINGS.mixPrefs, ...(saved.settings.mixPrefs || {}) },
         hotkeys: { ...DEFAULT_SETTINGS.hotkeys, ...(saved.settings.hotkeys || {}) },
       };
     }
@@ -3408,6 +4148,7 @@ async function init() {
   }
 
   audioEl.volume = state.settings.volume;
+  applyPlaybackRate();
   renderApp(true);
   loadRadioStations();
 

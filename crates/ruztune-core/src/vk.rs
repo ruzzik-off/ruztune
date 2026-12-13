@@ -265,31 +265,272 @@ pub async fn played(State(a): State<Shared>, Json(p): Json<Played>) -> Api {
     .await
 }
 
+#[derive(Deserialize, Serialize, Default, Clone)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MixPrefs {
+    pub mood: String,        // "" | "happy" | "sad" | "active" | "calm"
+    pub familiarity: String, // "" | "familiar" | "unfamiliar" | "new"
+    pub language: String,    // "" | "ru" | "foreign" | "instrumental"
+}
+
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Mix {
     token: String,
     force_refresh: bool,
+    prefs: MixPrefs,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DiscoverReq {
+    token: String,
+    kind: String,
+    id: String,
+    title: String,
+    genre_id: Option<u32>,
+    query: String,
+}
+
+fn has_cyrillic(s: &str) -> bool {
+    s.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c))
+}
+
+fn norm_key(t: &Value) -> String {
+    let a = t["artist"].as_str().unwrap_or("").trim().to_lowercase();
+    let b = t["title"].as_str().unwrap_or("").trim().to_lowercase();
+    if a.is_empty() || b.is_empty() {
+        String::new()
+    } else {
+        format!("{a}|{b}")
+    }
+}
+
+fn norm_artist(t: &Value) -> String {
+    t["artist"]
+        .as_str()
+        .unwrap_or("")
+        .split([',', '&', '×'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_lowercase()
+}
+
+fn matches_language(t: &Value, lang: &str) -> bool {
+    if lang.is_empty() {
+        return true;
+    }
+    let artist = t["artist"].as_str().unwrap_or("");
+    let title = t["title"].as_str().unwrap_or("");
+    let combined = format!("{artist} {title}").to_lowercase();
+    match lang {
+        "ru" => has_cyrillic(artist) || has_cyrillic(title),
+        "foreign" => !has_cyrillic(artist) && !has_cyrillic(title),
+        "instrumental" => {
+            [
+                "instrumental",
+                "beat",
+                "lofi",
+                "lo-fi",
+                "ambient",
+                "piano",
+                "ost",
+                "soundtrack",
+                "synthwave",
+                "phonk",
+                "chill",
+                "минус",
+                "инструментал",
+            ]
+            .iter()
+            .any(|kw| combined.contains(kw))
+        }
+        _ => true,
+    }
+}
+
+fn mood_query(mood: &str) -> Option<&'static str> {
+    match mood {
+        "happy" => Some("позитивная музыка хиты драйв"),
+        "sad" => Some("грустная лирика меланхолия"),
+        "active" => Some("энергичная тренировка фонк драйв"),
+        "calm" => Some("спокойная чилл lo-fi ambient"),
+        _ => None,
+    }
+}
+
+pub async fn discover(State(a): State<Shared>, Json(r): Json<DiscoverReq>) -> Api {
+    let key = token(&r.token);
+    let mut pool = vec![];
+    if !key.is_empty() {
+        if let Some(gid) = r.genre_id {
+            if let Ok(v) = call(
+                &a,
+                key,
+                "audio.getPopular",
+                json!({"genre_id": gid, "count": 60, "only_eng": 0}),
+            )
+            .await
+            {
+                pool.extend(tracks(&v));
+            }
+        }
+        if !r.query.trim().is_empty() {
+            if let Ok(v) = call(
+                &a,
+                key,
+                "audio.search",
+                json!({"q": r.query.trim(), "count": 50, "auto_complete": 1, "sort": 2}),
+            )
+            .await
+            {
+                pool.extend(tracks(&v));
+            }
+        }
+        if pool.len() < 15 {
+            if let Ok(v) = call(
+                &a,
+                key,
+                "audio.getRecommendations",
+                json!({"count": 50, "shuffle": 1}),
+            )
+            .await
+            {
+                pool.extend(tracks(&v));
+            }
+        }
+    } else {
+        let s = a.state.lock().await;
+        pool.extend(s["localTracks"].as_array().unwrap().iter().cloned());
+    }
+
+    let mut seen = HashSet::new();
+    let mut seen_keys = HashSet::new();
+    pool.retain(|t| {
+        let k = norm_key(t);
+        t["url"].as_str().is_some_and(|u| !u.is_empty())
+            && seen.insert(t["id"].clone())
+            && (k.is_empty() || seen_keys.insert(k))
+    });
+    pool.truncate(40);
+    let covers: Vec<_> = pool
+        .iter()
+        .filter_map(|t| t["cover"].as_str())
+        .take(4)
+        .collect();
+    let badge = if r.kind == "genre" {
+        "ЖАНР • VK"
+    } else {
+        "НАСТРОЕНИЕ • VK"
+    };
+    Ok(Json(json!({
+        "section": {
+            "id": format!("discover_{}", r.id),
+            "title": if r.title.is_empty() { "Подборка".to_string() } else { r.title },
+            "subtitle": format!("{} треков", pool.len()),
+            "badge": badge,
+            "covers": covers,
+            "trackCount": pool.len(),
+            "tracks": pool
+        }
+    })))
 }
 
 pub async fn mixes(State(a): State<Shared>, Json(r): Json<Mix>) -> Api {
     let key = token(&r.token);
-    let mut pool = vec![];
+    let mut recs = vec![];
+    let mut user_lib = vec![];
+    let mut popular = vec![];
+    let mut similar = vec![];
+    let mut mood_pool = vec![];
+
     if !key.is_empty() {
         if let Ok(v) = call(
             &a,
             key,
             "audio.getRecommendations",
-            json!({"count":150,"shuffle":1}),
+            json!({"count": 150, "shuffle": 1}),
         )
         .await
         {
-            pool.extend(tracks(&v))
+            recs.extend(tracks(&v));
         }
         if let Ok((t, _)) = library(&a, key, json!({})).await {
-            pool.extend(t)
+            user_lib.extend(t);
+        }
+        // Truly independent new/popular releases unrelated to user's library
+        let only_eng = if r.prefs.language == "foreign" { 1 } else { 0 };
+        if let Ok(v) = call(
+            &a,
+            key,
+            "audio.getPopular",
+            json!({"count": 100, "only_eng": only_eng}),
+        )
+        .await
+        {
+            popular.extend(tracks(&v));
+        }
+        if popular.len() < 20 {
+            let fallback_q = if r.prefs.language == "foreign" {
+                "new hits 2026"
+            } else {
+                "новинки 2026"
+            };
+            if let Ok(v) = call(
+                &a,
+                key,
+                "audio.search",
+                json!({"q": fallback_q, "count": 60, "auto_complete": 1, "sort": 2}),
+            )
+            .await
+            {
+                popular.extend(tracks(&v));
+            }
+        }
+        // Similar to user's recent tracks
+        if let Some(seed) = user_lib.first() {
+            if let (Some(oid), Some(aid)) = (seed["vkOwnerId"].as_i64(), seed["vkAudioId"].as_i64())
+            {
+                if let Ok(v) = call(
+                    &a,
+                    key,
+                    "audio.getRecommendations",
+                    json!({"target_audio": format!("{oid}_{aid}"), "count": 40, "shuffle": 1}),
+                )
+                .await
+                {
+                    similar.extend(tracks(&v));
+                }
+            }
+        }
+        // Optional mood / instrumental boost when user tuned the mix
+        if let Some(mq) = mood_query(&r.prefs.mood) {
+            if let Ok(v) = call(
+                &a,
+                key,
+                "audio.search",
+                json!({"q": mq, "count": 50, "auto_complete": 1, "sort": 2}),
+            )
+            .await
+            {
+                mood_pool.extend(tracks(&v));
+            }
+        }
+        if r.prefs.language == "instrumental" {
+            if let Ok(v) = call(
+                &a,
+                key,
+                "audio.search",
+                json!({"q": "instrumental lo-fi ambient beat", "count": 50, "auto_complete": 1, "sort": 2}),
+            )
+            .await
+            {
+                mood_pool.extend(tracks(&v));
+            }
         }
     }
+
     let mut hist = Value::Null;
     let _ = a
         .update(|s| {
@@ -301,27 +542,194 @@ pub async fn mixes(State(a): State<Shared>, Json(r): Json<Mix>) -> Api {
         })
         .await?;
     let s = a.state.lock().await;
-    pool.extend(s["localTracks"].as_array().unwrap().iter().cloned());
-    pool.extend(s["likedTracksCache"].as_object().unwrap().values().cloned());
+    user_lib.extend(s["localTracks"].as_array().unwrap().iter().cloned());
+    user_lib.extend(s["likedTracksCache"].as_object().unwrap().values().cloned());
     drop(s);
-    Ok(Json(json!({"mixes":build(pool,&hist)})))
+
+    Ok(Json(json!({
+        "mixes": build_rich(recs, user_lib, popular, similar, mood_pool, &hist, &r.prefs)
+    })))
 }
 
-fn build(mut pool: Vec<Value>, h: &Value) -> Value {
+fn build_rich(
+    recs: Vec<Value>,
+    user_lib: Vec<Value>,
+    popular: Vec<Value>,
+    similar_raw: Vec<Value>,
+    mood_pool: Vec<Value>,
+    h: &Value,
+    prefs: &MixPrefs,
+) -> Value {
     use std::hash::{DefaultHasher, Hash, Hasher};
-    let mut seen: HashSet<_> = h["playedIds"].as_array().unwrap().iter().cloned().collect();
-    pool.retain(|t| {
-        t["url"].as_str().is_some_and(|u| !u.is_empty()) && seen.insert(t["id"].clone())
-    });
-    let section = |id: &str, title: &str, subtitle: &str, badge: &str, gradient: &str| {
-        let mut sorted: Vec<_> = pool.iter().collect();
-        sorted.sort_by_cached_key(|t| {
+
+    let played: HashSet<Value> = h["playedIds"]
+        .as_array()
+        .map(|a| a.iter().cloned().collect())
+        .unwrap_or_default();
+
+    let clean_dedup = |items: Vec<Value>, skip_played: bool| -> Vec<Value> {
+        let mut seen_ids = HashSet::new();
+        items
+            .into_iter()
+            .filter(|t| {
+                t["url"].as_str().is_some_and(|u| !u.is_empty())
+                    && (!skip_played || !played.contains(&t["id"]))
+                    && seen_ids.insert(t["id"].clone())
+            })
+            .collect()
+    };
+
+    let mut lib_clean = clean_dedup(user_lib, true);
+    let mut recs_clean = clean_dedup(recs, true);
+    let mut pop_clean = clean_dedup(popular, true);
+    let mut sim_clean = clean_dedup(similar_raw, true);
+    let mut mood_clean = clean_dedup(mood_pool, true);
+
+    let lib_ids: HashSet<Value> = lib_clean.iter().map(|t| t["id"].clone()).collect();
+    let lib_keys: HashSet<String> = lib_clean
+        .iter()
+        .map(norm_key)
+        .filter(|k| !k.is_empty())
+        .collect();
+    let lib_artists: HashSet<String> = lib_clean
+        .iter()
+        .map(norm_artist)
+        .filter(|a| !a.is_empty())
+        .collect();
+
+    let is_in_lib = |t: &Value| {
+        let k = norm_key(t);
+        lib_ids.contains(&t["id"]) || (!k.is_empty() && lib_keys.contains(&k))
+    };
+
+    let sort_seeded = |list: &mut Vec<Value>, salt: &str| {
+        list.sort_by_cached_key(|t| {
             let mut hash = DefaultHasher::new();
-            (id, &h["date"], &h["seedNonce"], &t["id"]).hash(&mut hash);
+            (salt, &h["date"], &h["seedNonce"], &t["id"]).hash(&mut hash);
             hash.finish()
         });
-        sorted.truncate(if id == "mix_daily" { 45 } else { 30 });
-        let covers: Vec<_> = sorted
+    };
+
+    sort_seeded(&mut lib_clean, "lib");
+    sort_seeded(&mut recs_clean, "recs");
+    sort_seeded(&mut pop_clean, "pop");
+    sort_seeded(&mut sim_clean, "sim");
+    sort_seeded(&mut mood_clean, "mood");
+
+    // 1. Fresh personalized recs NOT already in user's library
+    let recs_fresh: Vec<Value> = recs_clean
+        .iter()
+        .filter(|t| !is_in_lib(t))
+        .cloned()
+        .collect();
+
+    // 2. Truly independent NEW releases (exclude user's library AND user's existing artists first!)
+    let mut new_unrelated: Vec<Value> = pop_clean
+        .iter()
+        .filter(|t| !is_in_lib(t) && !lib_artists.contains(&norm_artist(t)))
+        .cloned()
+        .collect();
+    if new_unrelated.len() < 15 {
+        for t in &pop_clean {
+            if !is_in_lib(t) && !new_unrelated.iter().any(|x| x["id"] == t["id"]) {
+                new_unrelated.push(t.clone());
+            }
+        }
+    }
+    if new_unrelated.is_empty() {
+        new_unrelated = recs_fresh.clone();
+    }
+
+    // 3. Build Hero Mix ("Специально для вас") respecting MixPrefs!
+    // Default: ~75% new personalized music + ~25% tracks from user's own music!
+    let filter_lang = |src: &[Value]| -> Vec<Value> {
+        let filtered: Vec<Value> = src
+            .iter()
+            .filter(|t| matches_language(t, &prefs.language))
+            .cloned()
+            .collect();
+        if filtered.len() >= 8 {
+            filtered
+        } else {
+            src.to_vec()
+        }
+    };
+
+    let mut hero_tracks: Vec<Value> = vec![];
+    let mut hero_seen: HashSet<Value> = HashSet::new();
+    fn push_unique(
+        dest: &mut Vec<Value>,
+        seen: &mut HashSet<Value>,
+        src: &[Value],
+        limit: usize,
+    ) {
+        let mut added = 0;
+        for t in src {
+            if added >= limit {
+                break;
+            }
+            if seen.insert(t["id"].clone()) {
+                dest.push(t.clone());
+                added += 1;
+            }
+        }
+    }
+
+    let f_mood = filter_lang(&mood_clean);
+    let f_recs = filter_lang(&recs_fresh);
+    let f_new = filter_lang(&new_unrelated);
+    let f_lib = filter_lang(&lib_clean);
+
+    match prefs.familiarity.as_str() {
+        "familiar" => {
+            if !f_mood.is_empty() {
+                push_unique(&mut hero_tracks, &mut hero_seen, &f_mood, 10);
+            }
+            push_unique(&mut hero_tracks, &mut hero_seen, &f_lib, 34);
+            push_unique(&mut hero_tracks, &mut hero_seen, &f_recs, 11);
+        }
+        "unfamiliar" => {
+            if !f_mood.is_empty() {
+                push_unique(&mut hero_tracks, &mut hero_seen, &f_mood, 18);
+            }
+            push_unique(&mut hero_tracks, &mut hero_seen, &f_recs, 27);
+            push_unique(&mut hero_tracks, &mut hero_seen, &f_new, 18);
+        }
+        "new" => {
+            if !f_mood.is_empty() {
+                push_unique(&mut hero_tracks, &mut hero_seen, &f_mood, 12);
+            }
+            push_unique(&mut hero_tracks, &mut hero_seen, &f_new, 33);
+            push_unique(&mut hero_tracks, &mut hero_seen, &f_recs, 12);
+        }
+        _ => {
+            // Standard smart balance: mostly fresh tailored tracks + some of user's own music
+            if !f_mood.is_empty() {
+                push_unique(&mut hero_tracks, &mut hero_seen, &f_mood, 16);
+            }
+            push_unique(&mut hero_tracks, &mut hero_seen, &f_recs, 32);
+            push_unique(&mut hero_tracks, &mut hero_seen, &f_lib, 12);
+            if hero_tracks.len() < 45 {
+                let rem = 45 - hero_tracks.len();
+                push_unique(&mut hero_tracks, &mut hero_seen, &f_new, rem);
+            }
+            if hero_tracks.len() < 45 {
+                let rem = 45 - hero_tracks.len();
+                push_unique(&mut hero_tracks, &mut hero_seen, &f_lib, rem);
+            }
+        }
+    }
+    sort_seeded(&mut hero_tracks, "hero_order");
+    hero_tracks.truncate(45);
+
+    let make_section = |id: &str,
+                        title: &str,
+                        subtitle: &str,
+                        badge: &str,
+                        gradient: &str,
+                        mut tracks_list: Vec<Value>| {
+        tracks_list.truncate(if id == "mix_daily" { 45 } else { 30 });
+        let covers: Vec<_> = tracks_list
             .iter()
             .filter_map(|t| t["cover"].as_str())
             .take(4)
@@ -329,59 +737,181 @@ fn build(mut pool: Vec<Value>, h: &Value) -> Value {
         json!({
             "id": id,
             "title": title,
-            "subtitle": format!("{} треков • {subtitle}",sorted.len()),
+            "subtitle": subtitle,
             "badge": badge,
             "gradient": gradient,
             "covers": covers,
-            "trackCount": sorted.len(),
-            "tracks": sorted
+            "trackCount": tracks_list.len(),
+            "tracks": tracks_list
         })
     };
-    let hero = section(
+
+    let sample_artists = |list: &[Value]| -> String {
+        let mut names = vec![];
+        for t in list {
+            if let Some(a) = t["artist"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                let first = a.split([',', '&']).next().unwrap_or(a).trim();
+                if !first.is_empty() && !names.iter().any(|n: &String| n.eq_ignore_ascii_case(first))
+                {
+                    names.push(first.to_string());
+                    if names.len() == 3 {
+                        break;
+                    }
+                }
+            }
+        }
+        if names.is_empty() {
+            "По вашему вкусу".to_string()
+        } else {
+            format!("Вы слушали: {}", names.join(", "))
+        }
+    };
+
+    // Build personalized "Плейлист дня 1 / 2 / 3" slices from distinct mixes of recs + lib
+    let mut combined_taste = vec![];
+    let mut taste_seen = HashSet::new();
+    for t in recs_fresh.iter().chain(lib_clean.iter()) {
+        if taste_seen.insert(t["id"].clone()) {
+            combined_taste.push(t.clone());
+        }
+    }
+    sort_seeded(&mut combined_taste, "day_clusters");
+    let day_slice = |offset: usize| -> Vec<Value> {
+        if combined_taste.is_empty() {
+            return vec![];
+        }
+        let len = combined_taste.len();
+        (0..len.min(30))
+            .map(|i| combined_taste[(offset + i * 3) % len].clone())
+            .collect()
+    };
+    let day1 = day_slice(0);
+    let day2 = day_slice(1);
+    let day3 = day_slice(2);
+
+    let hero_sub = {
+        let mut tags = vec![];
+        match prefs.mood.as_str() {
+            "happy" => tags.push("Радостно"),
+            "sad" => tags.push("Грустно"),
+            "active" => tags.push("Активно"),
+            "calm" => tags.push("Спокойно"),
+            _ => {}
+        }
+        match prefs.familiarity.as_str() {
+            "familiar" => tags.push("Знакомое"),
+            "unfamiliar" => tags.push("Незнакомое"),
+            "new" => tags.push("Новинки"),
+            _ => {}
+        }
+        match prefs.language.as_str() {
+            "ru" => tags.push("Русский"),
+            "foreign" => tags.push("Иностранный"),
+            "instrumental" => tags.push("Без слов"),
+            _ => {}
+        }
+        if tags.is_empty() {
+            format!(
+                "{} треков • Новое под ваш вкус и любимые хиты",
+                hero_tracks.len()
+            )
+        } else {
+            format!("{} треков • {}", hero_tracks.len(), tags.join(" · "))
+        }
+    };
+
+    let hero = make_section(
         "mix_daily",
         "Специально для вас",
-        "Без повторов",
-        &format!("МИКС ДНЯ • {}", h["date"].as_str().unwrap_or("")),
+        &hero_sub,
+        &format!("VK МИКС • {}", h["date"].as_str().unwrap_or("")),
         "linear-gradient(125deg, #101614 0%, #1d3314 55%, #84cc16 100%)",
+        hero_tracks,
     );
+
+    let discover_tracks = if !recs_fresh.is_empty() {
+        recs_fresh.clone()
+    } else {
+        new_unrelated.clone()
+    };
+
+    let sub1 = sample_artists(&day1);
+    let sub2 = sample_artists(&day2);
+    let sub3 = sample_artists(&day3);
+
     let sections = [
-        section(
-            "mix_night",
-            "Ночной вайб",
-            "Атмосфера",
-            "ВЕЧЕР И НОЧЬ",
-            "linear-gradient(145deg, #365314 0%, #1a2e05 45%, #090d0a 100%)",
-        ),
-        section(
-            "mix_energy",
-            "Энергия и драйв",
-            "Ритм дня",
-            "ЗАРЯД",
-            "linear-gradient(145deg, #9a3412 0%, #431407 52%, #140b08 100%)",
-        ),
-        section(
-            "mix_focus",
-            "Фокус и поток",
-            "Для работы",
-            "КОНЦЕНТРАЦИЯ",
-            "linear-gradient(145deg, #075985 0%, #0c4a6e 50%, #08121c 100%)",
-        ),
-        section(
+        make_section(
             "mix_discover",
-            "Открытия дня",
-            "Новое из VK",
-            "НОВИНКИ",
-            "linear-gradient(145deg, #6b21a8 0%, #3b0764 52%, #13091c 100%)",
+            "Открытия",
+            "В вашем вкусе",
+            "ОТКРЫТИЯ",
+            "linear-gradient(160deg, #9333ea 0%, #c026d3 52%, #581c87 100%)",
+            discover_tracks,
         ),
-        section(
-            "mix_artists",
-            "Любимые артисты",
-            "По вашему вкусу",
-            "ХИТЫ",
-            "linear-gradient(145deg, #854d0e 0%, #422006 52%, #141008 100%)",
+        make_section(
+            "mix_new",
+            "Новинки",
+            "Свежие треки вне вашей медиатеки",
+            "НОВИНКИ",
+            "linear-gradient(160deg, #0891b2 0%, #06b6d4 52%, #164e63 100%)",
+            new_unrelated,
+        ),
+        make_section(
+            "mix_day_1",
+            "Плейлист дня 1",
+            &sub1,
+            "МИКС ДНЯ",
+            "linear-gradient(160deg, #2563eb 0%, #3b82f6 52%, #1e3a8a 100%)",
+            day1,
+        ),
+        make_section(
+            "mix_day_2",
+            "Плейлист дня 2",
+            &sub2,
+            "МИКС ДНЯ",
+            "linear-gradient(160deg, #db2777 0%, #ec4899 52%, #831843 100%)",
+            day2,
+        ),
+        make_section(
+            "mix_day_3",
+            "Плейлист дня 3",
+            &sub3,
+            "МИКС ДНЯ",
+            "linear-gradient(160deg, #ea580c 0%, #f97316 52%, #7c2d12 100%)",
+            day3,
         ),
     ];
-    json!({"date":h["date"],"hero":hero,"sections":sections})
+
+    // Similar to recently played (prefer tracks not already in user's library)
+    let mut similar_tracks: Vec<Value> = sim_clean
+        .iter()
+        .filter(|t| !is_in_lib(t))
+        .cloned()
+        .collect();
+    if similar_tracks.len() < 9 {
+        for t in recs_fresh.iter().chain(sim_clean.iter()) {
+            if !similar_tracks.iter().any(|x| x["id"] == t["id"]) {
+                similar_tracks.push(t.clone());
+                if similar_tracks.len() >= 12 {
+                    break;
+                }
+            }
+        }
+    }
+    similar_tracks.truncate(12);
+
+    json!({
+        "date": h["date"],
+        "prefs": prefs,
+        "hero": hero,
+        "sections": sections,
+        "similar": similar_tracks
+    })
+}
+
+#[cfg(test)]
+fn build(pool: Vec<Value>, h: &Value) -> Value {
+    build_rich(vec![], pool, vec![], vec![], vec![], h, &MixPrefs::default())
 }
 
 #[cfg(test)]
@@ -449,14 +979,15 @@ mod provider {
                 json!({"count":51,"items":rows})
             }
             "audio.search" => {
-                if headers[header::USER_AGENT] == UA {
+                if headers[header::USER_AGENT] == UA && q.get("q").map(String::as_str) == Some("a + b") {
                     return Json(json!({"error":{"error_code":15}}));
                 }
-                assert_eq!(headers[header::USER_AGENT], ALT);
-                assert_eq!(q["q"], "a + b");
-                assert_eq!(q["sort"], "2");
-                assert_eq!(q["auto_complete"], "1");
-                assert_eq!(q["count"], "60");
+                if q.get("q").map(String::as_str) == Some("a + b") {
+                    assert_eq!(headers[header::USER_AGENT], ALT);
+                    assert_eq!(q["sort"], "2");
+                    assert_eq!(q["auto_complete"], "1");
+                    assert_eq!(q["count"], "60");
+                }
                 json!({"count":1,"items":[track]})
             }
             "audio.add" => {
@@ -466,10 +997,13 @@ mod provider {
             "audio.delete" => json!(1),
             "audio.getRecommendations" => {
                 assert_eq!(q["shuffle"], "1");
-                assert_eq!(q["count"], "150");
                 json!({"items":[track]})
             }
-            _ => panic!("Unexpected VK method"),
+            "audio.getPopular" => {
+                let fresh = json!({"owner_id":99,"id":500,"title":"Fresh Hit","artist":"New Star","url":"https://music.example/fresh.mp3"});
+                json!({"items":[fresh]})
+            }
+            _ => panic!("Unexpected VK method: {method}"),
         };
         Json(json!({"response":data}))
     }

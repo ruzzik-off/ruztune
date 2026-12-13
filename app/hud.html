@@ -47,6 +47,12 @@
     }
     .hud-surface:active { cursor: grabbing; }
 
+    [data-theme="amoled"] .hud-surface {
+      background: rgba(0, 0, 0, var(--hud-alpha));
+      border: 1px solid rgba(255, 255, 255, calc(0.12 * var(--hud-alpha) + 0.04));
+      color: #ffffff;
+    }
+
     [data-theme="light"] .hud-surface {
       background: rgba(246, 248, 252, var(--hud-alpha));
       border: 1px solid rgba(15, 23, 42, calc(0.14 * var(--hud-alpha) + 0.04));

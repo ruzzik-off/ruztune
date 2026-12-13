@@ -57,8 +57,17 @@ export const api = {
   searchVkAudio: (token, q) =>
     jsonReq("/api/vk/search", { method: "POST", body: JSON.stringify({ token, q }) }),
 
-  getDailyMixes: (token = "", forceRefresh = false) =>
-    jsonReq("/api/vk/mixes", { method: "POST", body: JSON.stringify({ token, forceRefresh }) }),
+  getDailyMixes: (token = "", forceRefresh = false, prefs = null) =>
+    jsonReq("/api/vk/mixes", {
+      method: "POST",
+      body: JSON.stringify({ token, forceRefresh, ...(prefs ? { prefs } : {}) }),
+    }),
+
+  discoverVkSection: (token = "", payload = {}) =>
+    jsonReq("/api/vk/discover", {
+      method: "POST",
+      body: JSON.stringify({ token, ...payload }),
+    }),
 
   markMixPlayed: (trackId) =>
     jsonReq("/api/mix/played", { method: "POST", body: JSON.stringify({ trackId }) }),
