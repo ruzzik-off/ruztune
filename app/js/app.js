@@ -99,6 +99,10 @@ const state = {
   duration: 0,
   muted: false,
   dynamicCoverColor: null,
+  fullPlayerOpen: false,
+  fullPlayerQueueOpen: false,
+  fullPlayerHasSwiped: false,
+  fullPlayerSeeking: false,
 };
 
 let wheelController = null;
@@ -139,6 +143,8 @@ const SVG = {
   refresh: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>`,
   back: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>`,
   chevron: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`,
+  chevronDownLg: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`,
+  queue: `<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>`,
   user: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>`,
   sparkles: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3L12 3Z"/></svg>`,
 };
@@ -696,7 +702,7 @@ function playNext(auto = false) {
   playTrack(list[nextIdx], list, Boolean(state.activeMixView));
 }
 
-function playPrev() {
+function playPrev(forcePrev = false) {
   if (state.currentItem?.isRadio) {
     const idx = state.radioStations.findIndex((s) => s.id === state.currentItem.id);
     if (state.radioStations.length > 0) playRadioStation(state.radioStations[(idx - 1 + state.radioStations.length) % state.radioStations.length]);
@@ -704,7 +710,7 @@ function playPrev() {
   }
   const list = state.activeQueue.length > 0 ? state.activeQueue : getDisplayedTracks();
   if (list.length === 0) return;
-  if (audioEl.currentTime > 3) { audioEl.currentTime = 0; return; }
+  if (!forcePrev && audioEl.currentTime > 3) { audioEl.currentTime = 0; return; }
   const curIdx = list.findIndex((t) => t.id === state.currentItem?.id);
   const prevIdx = curIdx <= 0 ? list.length - 1 : curIdx - 1;
   playTrack(list[prevIdx], list, Boolean(state.activeMixView));
@@ -714,18 +720,31 @@ audioEl.addEventListener("timeupdate", () => {
   if (state.currentItem?.isRadio) return;
   state.currentTime = audioEl.currentTime;
   if (Number.isFinite(audioEl.duration) && audioEl.duration > 0) state.duration = audioEl.duration;
+  const pct = state.duration > 0 ? (state.currentTime / state.duration) * 100 : 0;
   const seek = document.getElementById("seekSlider");
   const curEl = document.getElementById("timeCurrent");
   const durEl = document.getElementById("timeDuration");
   if (seek && state.duration > 0) {
-    const pct = (state.currentTime / state.duration) * 100;
     seek.value = String(pct);
     seek.style.background = `linear-gradient(90deg, var(--accent) ${pct}%, var(--bg-hover) ${pct}%)`;
   }
   if (curEl) curEl.textContent = formatTime(state.currentTime);
   if (durEl && state.duration > 0) durEl.textContent = formatTime(state.duration);
+  const miniProg = document.getElementById("miniProgressFill");
+  if (miniProg && state.duration > 0) miniProg.style.width = `${pct}%`;
+  if (state.fullPlayerOpen && !state.fullPlayerSeeking) {
+    const mfpSeek = document.getElementById("mfpSeekSlider");
+    const mfpCur = document.getElementById("mfpTimeCurrent");
+    const mfpRem = document.getElementById("mfpTimeRemain");
+    if (mfpSeek && state.duration > 0) {
+      mfpSeek.value = String(pct);
+      mfpSeek.style.background = `linear-gradient(90deg, var(--accent) ${pct}%, var(--border-strong) ${pct}%)`;
+    }
+    if (mfpCur) mfpCur.textContent = formatTime(state.currentTime);
+    if (mfpRem && state.duration > 0) mfpRem.textContent = `-${formatTime(Math.max(0, state.duration - state.currentTime))}`;
+  }
   const hudProg = document.getElementById("hudProgressFill");
-  if (hudProg && state.duration > 0) hudProg.style.width = `${(state.currentTime / state.duration) * 100}%`;
+  if (hudProg && state.duration > 0) hudProg.style.width = `${pct}%`;
   pushNowPlayingToBackend(false);
 });
 
@@ -1757,7 +1776,7 @@ function renderPlayerDock() {
   const isInMyVk = Boolean(isVkTrack && findMyVkTrack(cur));
 
   return `
-    <footer class="player-island">
+    <footer class="player-island" id="playerIslandDock">
       <div class="pi-inner">
         <div class="pi-left">
           <div class="pi-art" style="${isRadio && cur.accent ? `background:${cur.accent}` : ""}">
@@ -1782,6 +1801,18 @@ function renderPlayerDock() {
               `
               : ""
           }
+        </div>
+
+        <div class="pi-mobile-controls">
+          ${
+            cur && !isRadio
+              ? isVkTrack
+                ? `<button class="pi-mob-btn ${isInMyVk ? "in-vk" : ""}" id="mobVkToggleBtn" aria-label="${isInMyVk ? "Убрать из VK" : "Добавить в VK"}">${isInMyVk ? SVG.checkCurrent : SVG.plus}</button>`
+                : `<button class="pi-mob-btn" data-add-pl-track="${cur.id}" aria-label="Добавить в плейлист">${SVG.plus}</button>`
+              : ""
+          }
+          <button class="pi-mob-play" id="mobPlayPauseBtn" aria-label="Пауза / Старт">${state.isPlaying ? SVG.pause : SVG.play}</button>
+          <button class="pi-mob-btn" id="mobNextBtn" aria-label="Следующий трек">${SVG.next}</button>
         </div>
 
         <div class="pi-center">
@@ -1811,8 +1842,554 @@ function renderPlayerDock() {
           <input class="vol-slider" id="volSlider" type="range" min="0" max="1" step="0.01" value="${state.muted ? 0 : state.settings.volume}" />
         </div>
       </div>
+      <div class="pi-mini-progress-track">
+        <div class="pi-mini-progress-fill" id="miniProgressFill" style="width:${isRadio ? 100 : pct}%"></div>
+      </div>
     </footer>
   `;
+}
+
+// ===== Mobile Full-Screen Now Playing Sheet (Swipe Cover Left/Right to Change Track) =====
+let mfpSkipLock = false;
+
+function getFullPlayerContext() {
+  const cur = state.currentItem;
+  if (cur?.isRadio) return { eyebrow: "ПРЯМОЙ ЭФИР", title: "Онлайн-радио" };
+  if (state.activeMixView) return { eyebrow: "МИКС ДНЯ • RUZTUNE", title: state.activeMixView.title || "Микс дня" };
+  if (state.activePlaylistId) {
+    const pl = getAllPlaylists().find((p) => p.id === state.activePlaylistId);
+    if (pl) return { eyebrow: pl.source === "vk" ? "ПЛЕЙЛИСТ VK" : "ПЛЕЙЛИСТ RUZTUNE", title: pl.title };
+  }
+  return {
+    eyebrow: cur?.source === "vk" ? "VK МУЗЫКА" : cur?.source === "local" ? "ПАПКА RUZTUNE" : "СЕЙЧАС ИГРАЕТ",
+    title: state.filter === "liked" ? "Избранное" : "Моя музыка",
+  };
+}
+
+function getNeighborItems() {
+  const cur = state.currentItem;
+  if (cur?.isRadio) {
+    const list = state.radioStations || [];
+    if (list.length <= 1) return { prevItem: null, nextItem: null, queueList: list };
+    const idx = list.findIndex((s) => s.id === cur.id);
+    const prevSt = list[(idx - 1 + list.length) % list.length];
+    const nextSt = list[(idx + 1) % list.length];
+    const toItem = (st) => ({ id: st.id, title: st.name, artist: st.tags || "Онлайн-радио", cover: st.favicon || null, accent: st.accent, isRadio: true });
+    return { prevItem: toItem(prevSt), nextItem: toItem(nextSt), queueList: list };
+  }
+  const list = state.activeQueue.length > 0 ? state.activeQueue : getDisplayedTracks();
+  if (list.length <= 1) return { prevItem: null, nextItem: null, queueList: list };
+  const idx = list.findIndex((t) => t.id === cur?.id);
+  const safeIdx = idx < 0 ? 0 : idx;
+  return {
+    prevItem: list[(safeIdx - 1 + list.length) % list.length],
+    nextItem: list[(safeIdx + 1) % list.length],
+    queueList: list,
+  };
+}
+
+function renderMfpCoverCardHtml(item, fallbackLabel = "RuzTune") {
+  if (!item) {
+    return `<div class="mfp-cover-card"><div class="mfp-cover-placeholder">${SVG.musicLg}<span style="font-size:13px;font-weight:600">${escapeHtml(fallbackLabel)}</span></div></div>`;
+  }
+  const bgStyle = item.isRadio && item.accent ? `style="background:${item.accent}"` : "";
+  return `
+    <div class="mfp-cover-card" ${bgStyle}>
+      ${
+        item.cover
+          ? `<img src="${escapeHtml(item.cover)}" alt="" draggable="false" />`
+          : `<div class="mfp-cover-placeholder">${item.isRadio ? SVG.radio : SVG.musicLg}<span style="font-size:13px;font-weight:600;text-align:center;padding:0 16px">${escapeHtml(item.title || fallbackLabel)}</span></div>`
+      }
+    </div>
+  `;
+}
+
+function openMobileFullPlayer() {
+  if (!mobileLayout()) return;
+  const el = document.getElementById("mobileFullPlayer");
+  if (!el) return;
+  state.fullPlayerOpen = true;
+  state.fullPlayerQueueOpen = false;
+  renderMobileFullPlayer();
+  el.setAttribute("aria-hidden", "false");
+  el.style.transform = "";
+  requestAnimationFrame(() => el.classList.add("open"));
+}
+
+function closeMobileFullPlayer() {
+  const el = document.getElementById("mobileFullPlayer");
+  state.fullPlayerOpen = false;
+  state.fullPlayerQueueOpen = false;
+  state.fullPlayerSeeking = false;
+  if (!el) return;
+  el.classList.remove("dragging-sheet");
+  el.style.transform = "";
+  el.classList.remove("open");
+  el.setAttribute("aria-hidden", "true");
+}
+
+function animateFullPlayerSkip(direction) {
+  if (mfpSkipLock) return;
+  const trackEl = document.getElementById("mfpCoverTrack");
+  const stageEl = document.getElementById("mfpCoverStage");
+  const curSlide = document.getElementById("mfpSlideCur");
+  const targetSlide = direction < 0 ? document.getElementById("mfpSlideNext") : document.getElementById("mfpSlidePrev");
+  const triggerSwitch = () => {
+    mfpSkipLock = false;
+    if (direction < 0) playNext(false);
+    else playPrev(true);
+    if (state.fullPlayerOpen) renderMobileFullPlayer();
+  };
+  if (!trackEl || !stageEl) {
+    triggerSwitch();
+    return;
+  }
+  const slideDist = (curSlide?.offsetWidth || (stageEl.clientWidth * 0.84) || 320) * 1.08;
+  mfpSkipLock = true;
+  trackEl.classList.remove("swiping");
+  trackEl.style.transition = "transform 0.26s cubic-bezier(0.22, 1, 0.36, 1)";
+  trackEl.style.transform = `translate3d(${direction * slideDist}px, 0, 0)`;
+  if (curSlide) {
+    curSlide.style.transition = "transform 0.26s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.22s ease";
+    curSlide.style.transform = "translate3d(0, 0, 0) scale(0.88)";
+    curSlide.style.opacity = "0.4";
+  }
+  if (targetSlide) {
+    targetSlide.style.transition = "transform 0.26s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.22s ease";
+    targetSlide.style.transform = `translate3d(${direction < 0 ? "108%" : "-108%"}, 0, 0) scale(1)`;
+    targetSlide.style.opacity = "1";
+  }
+  setTimeout(triggerSwitch, 255);
+}
+
+function renderMobileFullPlayer() {
+  const el = document.getElementById("mobileFullPlayer");
+  if (!el) return;
+  if (!state.fullPlayerOpen) {
+    el.classList.remove("open");
+    el.setAttribute("aria-hidden", "true");
+    return;
+  }
+
+  const cur = state.currentItem;
+  const isRadio = Boolean(cur?.isRadio);
+  const pct = !isRadio && state.duration > 0 ? (state.currentTime / state.duration) * 100 : 0;
+  const remainSec = !isRadio && state.duration > 0 ? Math.max(0, state.duration - state.currentTime) : 0;
+  const isLiked = Boolean(cur && !isRadio && state.likedIds.has(cur.id));
+  const isVkTrack = Boolean(cur && !isRadio && cur.vkOwnerId && cur.vkAudioId);
+  const isInMyVk = Boolean(isVkTrack && findMyVkTrack(cur));
+  const ctx = getFullPlayerContext();
+  const { prevItem, nextItem, queueList } = getNeighborItems();
+  const hasMultiple = Boolean(prevItem || nextItem);
+  const bgCover = cur?.cover ? `background-image:url('${escapeHtml(cur.cover.replace(/'/g, "\\'"))}')` : "";
+  const repeatLabel = state.settings.repeat === "one" ? "Повтор 1" : state.settings.repeat === "all" ? "Повтор все" : "Повтор";
+
+  el.innerHTML = `
+    <div class="mfp-bg-art" style="${bgCover}"></div>
+    <div class="mfp-bg-scrim"></div>
+
+    <div class="mfp-content">
+      <div>
+        <div class="mfp-grabber-wrap" id="mfpGrabberArea">
+          <div class="mfp-grabber"></div>
+        </div>
+        <div class="mfp-header" id="mfpHeaderArea">
+          <button class="mfp-hdr-btn" id="mfpCloseBtn" aria-label="Свернуть плеер">${SVG.chevronDownLg}</button>
+          <div class="mfp-hdr-center">
+            <span class="mfp-hdr-eyebrow">${escapeHtml(ctx.eyebrow)}</span>
+            <span class="mfp-hdr-context">${escapeHtml(ctx.title)}</span>
+          </div>
+          <button class="mfp-hdr-btn" id="mfpQueueTopBtn" aria-label="Очередь">${SVG.queue}</button>
+        </div>
+      </div>
+
+      <div class="mfp-cover-stage ${state.fullPlayerHasSwiped || !hasMultiple ? "has-swiped" : ""}" id="mfpCoverStage">
+        <div class="mfp-cover-track" id="mfpCoverTrack">
+          ${prevItem ? `<div class="mfp-cover-slide prev" id="mfpSlidePrev">${renderMfpCoverCardHtml(prevItem)}</div>` : ""}
+          <div class="mfp-cover-slide current ${state.isPlaying ? "" : "paused"}" id="mfpSlideCur">${renderMfpCoverCardHtml(cur, "Выберите трек")}</div>
+          ${nextItem ? `<div class="mfp-cover-slide next" id="mfpSlideNext">${renderMfpCoverCardHtml(nextItem)}</div>` : ""}
+        </div>
+        ${hasMultiple ? `<div class="mfp-swipe-hint">← Свайп по обложке для смены трека →</div>` : ""}
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:14px">
+        <div class="mfp-info-row">
+          <div class="mfp-track-meta">
+            <div class="mfp-title">${cur ? escapeHtml(cur.title) : "Ничего не играет"}</div>
+            <div class="mfp-artist">${cur ? escapeHtml(cur.artist) : "Нажмите Play, чтобы начать"}</div>
+          </div>
+          ${
+            cur && !isRadio
+              ? `
+                <div class="mfp-quick-btns">
+                  <button class="mfp-circle-btn ${isInMyVk ? "active" : ""}" id="mfpPrimaryAddBtn" aria-label="${isVkTrack ? (isInMyVk ? "Убрать из VK" : "Добавить в VK") : "В плейлист"}">
+                    ${isVkTrack ? (isInMyVk ? SVG.checkCurrent : SVG.plus) : SVG.plus}
+                  </button>
+                  <button class="mfp-circle-btn ${isLiked ? "active" : ""}" id="mfpLikeBtn" aria-label="${isLiked ? "Убрать из избранного" : "В избранное"}">
+                    ${isLiked ? SVG.heartFill : SVG.heart}
+                  </button>
+                </div>
+              `
+              : ""
+          }
+        </div>
+
+        ${
+          !isRadio
+            ? `
+              <div class="mfp-pills-row">
+                <button class="mfp-pill-btn ${state.settings.shuffle ? "active" : ""}" id="mfpShuffleBtn">${SVG.shuffle}<span>Перемешать</span></button>
+                <button class="mfp-pill-btn ${state.settings.repeat !== "off" ? "active" : ""}" id="mfpRepeatBtn">${SVG.repeat}<span>${repeatLabel}</span></button>
+                ${cur ? `<button class="mfp-pill-btn" id="mfpDownloadBtn">${SVG.download}<span>Скачать</span></button>` : ""}
+                ${cur ? `<button class="mfp-pill-btn" id="mfpAddPlBtn">${SVG.folder}<span>В плейлист</span></button>` : ""}
+              </div>
+            `
+            : ""
+        }
+
+        <div class="mfp-scrubber-wrap">
+          ${
+            isRadio
+              ? `<div style="display:flex;align-items:center;justify-content:center;gap:8px;padding:8px 0;font-size:12.5px;font-weight:700;color:var(--accent)"><span class="live-dot"></span><span>ПРЯМОЙ ЭФИР</span>${renderEqWaves(state.isPlaying)}</div>`
+              : `
+                <input class="mfp-seek-slider" id="mfpSeekSlider" type="range" min="0" max="100" step="0.1" value="${pct}" style="background:linear-gradient(90deg, var(--accent) ${pct}%, var(--border-strong) ${pct}%)" />
+                <div class="mfp-time-row">
+                  <span id="mfpTimeCurrent">${formatTime(state.currentTime)}</span>
+                  <span id="mfpTimeRemain">${state.duration > 0 ? `-${formatTime(remainSec)}` : "0:00"}</span>
+                </div>
+              `
+          }
+        </div>
+
+        <div class="mfp-transport">
+          <button class="mfp-skip-btn" id="mfpPrevBtn" aria-label="Предыдущий трек">${SVG.prev}</button>
+          <button class="mfp-play-btn" id="mfpPlayBtn" aria-label="Пауза / Старт">${state.isPlaying ? SVG.pause : SVG.play}</button>
+          <button class="mfp-skip-btn" id="mfpNextBtn" aria-label="Следующий трек">${SVG.next}</button>
+        </div>
+      </div>
+
+      <div class="mfp-bottom-dock" id="mfpQueueDockBtn">
+        <div class="mfp-dock-title">
+          ${SVG.queue}
+          <span>${isRadio ? `Станции (${queueList.length})` : `Далее в очереди${queueList.length ? ` · ${queueList.length}` : ""}`}</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="mfp-queue-sheet ${state.fullPlayerQueueOpen ? "open" : ""}" id="mfpQueueSheet">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px">
+        <h3 style="font-size:18px;font-weight:800">${isRadio ? "Радиостанции" : "Очередь воспроизведения"}</h3>
+        <button class="mfp-hdr-btn" id="mfpCloseQueueBtn" aria-label="Закрыть очередь">${SVG.close}</button>
+      </div>
+      <div class="mfp-queue-list">
+        ${
+          queueList.length === 0
+            ? `<div style="padding:28px 12px;text-align:center;color:var(--text-secondary);font-size:13.5px">Очередь пока пуста</div>`
+            : queueList
+                .slice(0, 60)
+                .map((item) => {
+                  const active = cur && item.id === cur.id;
+                  const title = isRadio ? item.name : item.title;
+                  const artist = isRadio ? item.tags || "Онлайн-радио" : item.artist;
+                  const cover = isRadio ? item.favicon : item.cover;
+                  return `
+                    <div class="mfp-queue-item ${active ? "active" : ""}" data-mfp-pick="${escapeHtml(item.id)}">
+                      <div class="mfp-queue-art" ${isRadio && item.accent ? `style="background:${item.accent}"` : ""}>
+                        ${cover ? `<img src="${escapeHtml(cover)}" alt="" loading="lazy" />` : isRadio ? SVG.radio : SVG.music}
+                      </div>
+                      <div class="tr-meta" style="flex:1">
+                        <span class="tr-title" style="${active ? "color:var(--accent)" : ""}">${escapeHtml(title)}</span>
+                        <span class="tr-artist">${escapeHtml(artist)}</span>
+                      </div>
+                      ${active ? renderEqWaves(state.isPlaying) : !isRadio && item.duration ? `<span class="time-txt" style="text-align:right">${formatTime(item.duration)}</span>` : ""}
+                    </div>
+                  `;
+                })
+                .join("")
+        }
+      </div>
+    </div>
+  `;
+
+  bindMobileFullPlayerEvents(el, hasMultiple, isRadio);
+}
+
+function bindMobileFullPlayerEvents(sheetEl, hasMultiple, isRadio) {
+  sheetEl.querySelector("#mfpCloseBtn")?.addEventListener("click", closeMobileFullPlayer);
+  sheetEl.querySelector("#mfpPlayBtn")?.addEventListener("click", togglePlayPause);
+  sheetEl.querySelector("#mfpPrevBtn")?.addEventListener("click", () => {
+    if (!isRadio && audioEl.currentTime > 3) {
+      audioEl.currentTime = 0;
+      return;
+    }
+    animateFullPlayerSkip(1);
+  });
+  sheetEl.querySelector("#mfpNextBtn")?.addEventListener("click", () => animateFullPlayerSkip(-1));
+
+  sheetEl.querySelector("#mfpPrimaryAddBtn")?.addEventListener("click", () => {
+    const cur = state.currentItem;
+    if (!cur || cur.isRadio) return;
+    if (cur.vkOwnerId && cur.vkAudioId) toggleTrackInVk(cur);
+    else {
+      state.addToPlTrackId = cur.id;
+      renderAddToPlaylistModal();
+    }
+  });
+  sheetEl.querySelector("#mfpLikeBtn")?.addEventListener("click", () => {
+    if (state.currentItem && !state.currentItem.isRadio) toggleFavorite(state.currentItem);
+  });
+  sheetEl.querySelector("#mfpShuffleBtn")?.addEventListener("click", () => {
+    state.settings.shuffle = !state.settings.shuffle;
+    persistSettings(true);
+    pushNowPlayingToBackend(true);
+    renderApp(false);
+  });
+  sheetEl.querySelector("#mfpRepeatBtn")?.addEventListener("click", () => {
+    const order = ["off", "all", "one"];
+    state.settings.repeat = order[(order.indexOf(state.settings.repeat) + 1) % order.length];
+    persistSettings(true);
+    pushNowPlayingToBackend(true);
+    renderApp(false);
+    showToast(state.settings.repeat === "off" ? "Повтор выключен" : state.settings.repeat === "all" ? "Повтор списка" : "Повтор одного трека");
+  });
+  sheetEl.querySelector("#mfpDownloadBtn")?.addEventListener("click", () => {
+    if (state.currentItem && !state.currentItem.isRadio) downloadTrackToPC(state.currentItem);
+  });
+  sheetEl.querySelector("#mfpAddPlBtn")?.addEventListener("click", () => {
+    if (state.currentItem && !state.currentItem.isRadio) {
+      state.addToPlTrackId = state.currentItem.id;
+      renderAddToPlaylistModal();
+    }
+  });
+
+  const openQueue = () => {
+    state.fullPlayerQueueOpen = true;
+    sheetEl.querySelector("#mfpQueueSheet")?.classList.add("open");
+  };
+  sheetEl.querySelector("#mfpQueueTopBtn")?.addEventListener("click", openQueue);
+  sheetEl.querySelector("#mfpQueueDockBtn")?.addEventListener("click", openQueue);
+  sheetEl.querySelector("#mfpCloseQueueBtn")?.addEventListener("click", () => {
+    state.fullPlayerQueueOpen = false;
+    sheetEl.querySelector("#mfpQueueSheet")?.classList.remove("open");
+  });
+  sheetEl.querySelectorAll("[data-mfp-pick]").forEach((row) => {
+    row.addEventListener("click", () => {
+      const id = row.getAttribute("data-mfp-pick");
+      state.fullPlayerQueueOpen = false;
+      if (isRadio) {
+        const st = state.radioStations.find((s) => s.id === id);
+        if (st) playRadioStation(st);
+      } else {
+        const list = state.activeQueue.length > 0 ? state.activeQueue : getDisplayedTracks();
+        const tr = list.find((t) => t.id === id) || getAllTracksMap().get(id);
+        if (tr) playTrack(tr, list, Boolean(state.activeMixView));
+      }
+      renderMobileFullPlayer();
+    });
+  });
+
+  // Smooth touch-friendly progress scrubber
+  const mfpSeek = sheetEl.querySelector("#mfpSeekSlider");
+  if (mfpSeek) {
+    const updatePreview = () => {
+      const pct = Number(mfpSeek.value);
+      mfpSeek.style.background = `linear-gradient(90deg, var(--accent) ${pct}%, var(--border-strong) ${pct}%)`;
+      if (state.duration > 0) {
+        const target = (pct / 100) * state.duration;
+        const cEl = sheetEl.querySelector("#mfpTimeCurrent");
+        const rEl = sheetEl.querySelector("#mfpTimeRemain");
+        if (cEl) cEl.textContent = formatTime(target);
+        if (rEl) rEl.textContent = `-${formatTime(Math.max(0, state.duration - target))}`;
+      }
+    };
+    mfpSeek.addEventListener("pointerdown", () => { state.fullPlayerSeeking = true; });
+    mfpSeek.addEventListener("input", () => {
+      state.fullPlayerSeeking = true;
+      updatePreview();
+    });
+    const commitSeek = () => {
+      if (state.duration > 0) {
+        audioEl.currentTime = (Number(mfpSeek.value) / 100) * state.duration;
+      }
+      state.fullPlayerSeeking = false;
+    };
+    mfpSeek.addEventListener("change", commitSeek);
+    mfpSeek.addEventListener("pointerup", commitSeek);
+    mfpSeek.addEventListener("pointercancel", () => { state.fullPlayerSeeking = false; });
+  }
+
+  // Interactive horizontal cover swipe (left = next track, right = prev track) + vertical drag-to-dismiss
+  const stage = sheetEl.querySelector("#mfpCoverStage");
+  const track = sheetEl.querySelector("#mfpCoverTrack");
+  const curSlide = sheetEl.querySelector("#mfpSlideCur");
+  const prevSlide = sheetEl.querySelector("#mfpSlidePrev");
+  const nextSlide = sheetEl.querySelector("#mfpSlideNext");
+
+  if (stage && track) {
+    let gesture = null;
+    const resetCoverTransforms = (animate = true) => {
+      if (animate) {
+        track.classList.remove("swiping");
+        track.style.transition = "transform 0.34s cubic-bezier(0.22, 1, 0.36, 1)";
+      }
+      track.style.transform = "translate3d(0, 0, 0)";
+      if (curSlide) { curSlide.style.transform = ""; curSlide.style.opacity = ""; }
+      if (prevSlide) { prevSlide.style.transform = ""; prevSlide.style.opacity = ""; }
+      if (nextSlide) { nextSlide.style.transform = ""; nextSlide.style.opacity = ""; }
+    };
+
+    stage.addEventListener("pointerdown", (e) => {
+      if (mfpSkipLock || e.button !== 0) return;
+      gesture = {
+        id: e.pointerId,
+        x0: e.clientX,
+        y0: e.clientY,
+        dx: 0,
+        dy: 0,
+        t0: performance.now(),
+        lastX: e.clientX,
+        lastY: e.clientY,
+        lastT: performance.now(),
+        vx: 0,
+        vy: 0,
+        axis: null,
+      };
+      stage.setPointerCapture(e.pointerId);
+    });
+
+    stage.addEventListener("pointermove", (e) => {
+      if (!gesture || e.pointerId !== gesture.id) return;
+      const dx = e.clientX - gesture.x0;
+      const dy = e.clientY - gesture.y0;
+      const now = performance.now();
+      const dt = Math.max(8, now - gesture.lastT);
+      gesture.vx = (e.clientX - gesture.lastX) / dt;
+      gesture.vy = (e.clientY - gesture.lastY) / dt;
+      gesture.lastX = e.clientX;
+      gesture.lastY = e.clientY;
+      gesture.lastT = now;
+      gesture.dx = dx;
+      gesture.dy = dy;
+
+      if (!gesture.axis && Math.hypot(dx, dy) > 8) {
+        gesture.axis = Math.abs(dx) >= Math.abs(dy) ? "x" : "y";
+        if (gesture.axis === "x") {
+          track.classList.add("swiping");
+          track.style.transition = "";
+        } else if (dy > 0) {
+          sheetEl.classList.add("dragging-sheet");
+        }
+      }
+
+      if (gesture.axis === "x") {
+        const w = stage.clientWidth || window.innerWidth || 360;
+        const resist = hasMultiple ? 1 : 0.28;
+        const moveX = dx * resist;
+        const prog = Math.min(1, Math.abs(moveX) / (w * 0.85));
+        track.style.transform = `translate3d(${moveX}px, 0, 0)`;
+        if (curSlide) {
+          const baseScale = state.isPlaying ? 1 : 0.91;
+          const sc = baseScale - prog * 0.08;
+          const rot = (moveX / w) * 5;
+          curSlide.style.transform = `translate3d(0, 0, 0) scale(${sc.toFixed(3)}) rotate(${rot.toFixed(2)}deg)`;
+          curSlide.style.opacity = String((1 - prog * 0.28).toFixed(3));
+        }
+        if (moveX < 0 && nextSlide) {
+          nextSlide.style.transform = `translate3d(108%, 0, 0) scale(${(0.86 + prog * 0.14).toFixed(3)})`;
+          nextSlide.style.opacity = String((0.45 + prog * 0.55).toFixed(3));
+        }
+        if (moveX > 0 && prevSlide) {
+          prevSlide.style.transform = `translate3d(-108%, 0, 0) scale(${(0.86 + prog * 0.14).toFixed(3)})`;
+          prevSlide.style.opacity = String((0.45 + prog * 0.55).toFixed(3));
+        }
+      } else if (gesture.axis === "y" && dy > 0) {
+        sheetEl.style.transform = `translate3d(0, ${dy}px, 0)`;
+      }
+    });
+
+    const finishGesture = (e, cancelled = false) => {
+      if (!gesture || e.pointerId !== gesture.id) return;
+      const g = gesture;
+      gesture = null;
+
+      if (g.axis === "x") {
+        const w = stage.clientWidth || window.innerWidth || 360;
+        const threshold = Math.min(78, w * 0.21);
+        const fastFlick = Math.abs(g.vx) > 0.36 && Math.abs(g.dx) > 22;
+        if (!cancelled && hasMultiple && (Math.abs(g.dx) > threshold || fastFlick)) {
+          state.fullPlayerHasSwiped = true;
+          const dir = g.dx < 0 ? -1 : 1; // -1 = swipe left (next), +1 = swipe right (prev)
+          const slideDist = (curSlide?.offsetWidth || w * 0.84) * 1.08;
+          const incomingSlide = dir < 0 ? nextSlide : prevSlide;
+          mfpSkipLock = true;
+          track.classList.remove("swiping");
+          track.style.transition = "transform 0.25s cubic-bezier(0.22, 1, 0.36, 1)";
+          track.style.transform = `translate3d(${dir * slideDist}px, 0, 0)`;
+          if (curSlide) {
+            curSlide.style.transition = "transform 0.25s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.22s ease";
+            curSlide.style.transform = "translate3d(0, 0, 0) scale(0.86)";
+            curSlide.style.opacity = "0.35";
+          }
+          if (incomingSlide) {
+            incomingSlide.style.transition = "transform 0.25s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.22s ease";
+            incomingSlide.style.transform = `translate3d(${dir < 0 ? "108%" : "-108%"}, 0, 0) scale(1)`;
+            incomingSlide.style.opacity = "1";
+          }
+          setTimeout(() => {
+            mfpSkipLock = false;
+            if (dir < 0) playNext(false);
+            else playPrev(true);
+            if (state.fullPlayerOpen) renderMobileFullPlayer();
+          }, 245);
+        } else {
+          resetCoverTransforms(true);
+        }
+      } else if (g.axis === "y") {
+        sheetEl.classList.remove("dragging-sheet");
+        if (!cancelled && (g.dy > 96 || g.vy > 0.45)) {
+          closeMobileFullPlayer();
+        } else {
+          sheetEl.style.transform = "";
+        }
+      }
+    };
+
+    stage.addEventListener("pointerup", (e) => finishGesture(e, false));
+    stage.addEventListener("pointercancel", (e) => finishGesture(e, true));
+  }
+
+  // Also allow vertical drag-to-dismiss from the top grabber & header
+  for (const dragId of ["#mfpGrabberArea", "#mfpHeaderArea"]) {
+    const area = sheetEl.querySelector(dragId);
+    if (!area) continue;
+    let hdrDrag = null;
+    area.addEventListener("pointerdown", (e) => {
+      if (e.target.closest("button") || e.button !== 0) return;
+      hdrDrag = { id: e.pointerId, y0: e.clientY, dy: 0, lastY: e.clientY, lastT: performance.now(), vy: 0 };
+      sheetEl.classList.add("dragging-sheet");
+      area.setPointerCapture(e.pointerId);
+    });
+    area.addEventListener("pointermove", (e) => {
+      if (!hdrDrag || e.pointerId !== hdrDrag.id) return;
+      const dy = Math.max(0, e.clientY - hdrDrag.y0);
+      const now = performance.now();
+      hdrDrag.vy = (e.clientY - hdrDrag.lastY) / Math.max(8, now - hdrDrag.lastT);
+      hdrDrag.lastY = e.clientY;
+      hdrDrag.lastT = now;
+      hdrDrag.dy = dy;
+      sheetEl.style.transform = `translate3d(0, ${dy}px, 0)`;
+    });
+    const endHdr = (e, cancelled = false) => {
+      if (!hdrDrag || e.pointerId !== hdrDrag.id) return;
+      const g = hdrDrag;
+      hdrDrag = null;
+      sheetEl.classList.remove("dragging-sheet");
+      if (!cancelled && (g.dy > 88 || g.vy > 0.4)) closeMobileFullPlayer();
+      else sheetEl.style.transform = "";
+    };
+    area.addEventListener("pointerup", (e) => endHdr(e, false));
+    area.addEventListener("pointercancel", (e) => endHdr(e, true));
+  }
 }
 
 // Web fallback HUD (when running in browser without native desktop window)
@@ -2137,6 +2714,7 @@ function renderApp(animateView = false) {
   `;
 
   renderWebFloatingHud();
+  if (state.fullPlayerOpen) renderMobileFullPlayer();
   bindEvents();
 
   if (state.tab === "settings" && state.colorWheelOpen) {
@@ -2444,8 +3022,26 @@ function bindEvents() {
     }
   });
 
-  document.getElementById("dockVkToggleBtn")?.addEventListener("click", () => {
+  document.getElementById("dockVkToggleBtn")?.addEventListener("click", (e) => {
+    e.stopPropagation();
     if (state.currentItem) toggleTrackInVk(state.currentItem);
+  });
+  document.getElementById("mobVkToggleBtn")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (state.currentItem) toggleTrackInVk(state.currentItem);
+  });
+  document.getElementById("mobPlayPauseBtn")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    togglePlayPause();
+  });
+  document.getElementById("mobNextBtn")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    playNext(false);
+  });
+  document.getElementById("playerIslandDock")?.addEventListener("click", (e) => {
+    if (!mobileLayout()) return;
+    if (e.target.closest("button, input")) return;
+    openMobileFullPlayer();
   });
 
   // Player dock controls
@@ -2734,6 +3330,7 @@ window.addEventListener("keydown", (e) => {
   }
 
   if (e.key === "Escape") {
+    if (state.fullPlayerOpen) { closeMobileFullPlayer(); return; }
     if (state.colorWheelOpen) { state.colorWheelOpen = false; renderApp(false); }
     if (state.vkModalOpen) { state.vkModalOpen = false; renderVkModal(); }
     if (state.playlistModalOpen) { state.playlistModalOpen = false; renderPlaylistModal(); }

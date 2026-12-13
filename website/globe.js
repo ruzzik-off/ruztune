@@ -18,8 +18,48 @@ let current = 2,
   lat = 30,
   start,
   frame,
+  spinFrame,
+  lastSpinTime = 0,
+  pauseSpinUntil = 0,
+  isVisible = true,
   points = [],
   pins = [];
+const SPIN_DEG_PER_SEC = 10;
+const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+const clampLat = (n) => Math.max(-90, Math.min(90, n));
+
+function stopSpin() {
+  cancelAnimationFrame(spinFrame);
+  spinFrame = 0;
+  lastSpinTime = 0;
+}
+
+function startSpin(delayMs = 0) {
+  if (reduced.matches) return;
+  if (delayMs > 0) pauseSpinUntil = Math.max(pauseSpinUntil, performance.now() + delayMs);
+  if (spinFrame) return;
+  lastSpinTime = 0;
+  function tick(now) {
+    spinFrame = 0;
+    if (reduced.matches || start || frame || !isVisible || document.hidden) {
+      lastSpinTime = 0;
+      return;
+    }
+    if (now >= pauseSpinUntil) {
+      if (lastSpinTime > 0) {
+        const dt = Math.min(0.08, (now - lastSpinTime) / 1000);
+        lon = (lon - dt * SPIN_DEG_PER_SEC + 360) % 360;
+        draw();
+      }
+      lastSpinTime = now;
+    } else {
+      lastSpinTime = 0;
+    }
+    spinFrame = requestAnimationFrame(tick);
+  }
+  spinFrame = requestAnimationFrame(tick);
+}
+
 const mask = new Image();
 mask.onload = () => {
   const tmp = document.createElement("canvas");
@@ -33,6 +73,7 @@ mask.onload = () => {
       if (pixels[(y * 1080 + x) * 4]) points.push([x / 3 - 180, 90 - y / 3]);
     }
   draw();
+  startSpin();
 };
 mask.src = "land.png";
 function draw() {
@@ -84,10 +125,10 @@ function draw() {
     }
   });
 }
-const reduced = matchMedia("(prefers-reduced-motion: reduce)");
-const clampLat = (n) => Math.max(-90, Math.min(90, n));
 function pick(i) {
   cancelAnimationFrame(frame);
+  frame = 0;
+  stopSpin();
   current = (i + cities.length) % cities.length;
   const [name, x, y] = cities[current];
   document.querySelector("output").textContent = name;
@@ -102,7 +143,12 @@ function pick(i) {
     lon = from + dx * ease;
     lat = tilt + (y - tilt) * ease;
     draw();
-    if (t < 1) frame = requestAnimationFrame(rotate);
+    if (t < 1) {
+      frame = requestAnimationFrame(rotate);
+    } else {
+      frame = 0;
+      startSpin(2400);
+    }
   }
   rotate(begin);
 }
@@ -126,6 +172,8 @@ function hit(e) {
 canvas.onpointerdown = (e) => {
   if (start || e.button !== 0) return;
   cancelAnimationFrame(frame);
+  frame = 0;
+  stopSpin();
   start = {
     id: e.pointerId,
     x: e.clientX,
@@ -165,6 +213,7 @@ canvas.onlostpointercapture = canvas.onpointercancel = (e) => {
   if (start?.id === e.pointerId) {
     start = null;
     canvas.style.cursor = "grab";
+    startSpin(900);
   }
 };
 canvas.onpointerup = (e) => {
@@ -177,11 +226,17 @@ canvas.onpointerup = (e) => {
       pin != null &&
       pin === hit(e) &&
       Math.hypot(e.clientX - x, e.clientY - y) < 6
-    )
+    ) {
       pick(pin);
+    } else {
+      startSpin(600);
+    }
     return;
   }
-  if (reduced.matches || e.timeStamp - time > 75 || !Math.hypot(vx, vy)) return;
+  if (reduced.matches || e.timeStamp - time > 75 || !Math.hypot(vx, vy)) {
+    startSpin(900);
+    return;
+  }
   // Integrate exponential decay from the release position, independent of frame rate.
   const from = lon,
     tilt = lat,
@@ -193,10 +248,30 @@ canvas.onpointerup = (e) => {
     lon = from + vx * travel;
     lat = clampLat(tilt + vy * travel);
     draw();
-    if (elapsed < 900) frame = requestAnimationFrame(coast);
+    if (elapsed < 900) {
+      frame = requestAnimationFrame(coast);
+    } else {
+      frame = 0;
+      startSpin(600);
+    }
   }
   frame = requestAnimationFrame(coast);
 };
+if ("IntersectionObserver" in window) {
+  new IntersectionObserver((entries) => {
+    isVisible = entries.some((entry) => entry.isIntersecting);
+    if (isVisible) startSpin();
+    else stopSpin();
+  }).observe(canvas);
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) stopSpin();
+  else startSpin();
+});
+reduced.addEventListener?.("change", () => {
+  if (reduced.matches) stopSpin();
+  else startSpin();
+});
 document.querySelector("#west").onclick = () => pick(current - 1);
 document.querySelector("#east").onclick = () => pick(current + 1);
 document.querySelector("output").textContent = cities[current][0];
