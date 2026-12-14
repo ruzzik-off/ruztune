@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   device:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     env:
       IPHONEOS_DEPLOYMENT_TARGET: '15.0'
     steps:
@@ -24,8 +24,15 @@ jobs:
       - name: Install XcodeGen and Tauri CLI
         run: |
           command -v xcodegen || brew install xcodegen
-          curl -fsSL --retry 3 -o cli.zip https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v2.13.0/cargo-tauri-aarch64-apple-darwin.zip
-          echo '222e3bf173cb79d80075dcabdc8df6c4def0776bdcd9229893cb410c64b635f4  cli.zip' | shasum -a 256 -c -
+          if [ "$(uname -m)" = "arm64" ]; then
+            cli_url="https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v2.13.0/cargo-tauri-aarch64-apple-darwin.zip"
+            cli_sha="222e3bf173cb79d80075dcabdc8df6c4def0776bdcd9229893cb410c64b635f4"
+          else
+            cli_url="https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v2.13.0/cargo-tauri-x86_64-apple-darwin.zip"
+            cli_sha="afc5a3ac0bf7f598048ac185bbd86a287eb38b565ab39794de2cd121a4f6626c"
+          fi
+          curl -fsSL --retry 3 -o cli.zip "$cli_url"
+          echo "$cli_sha  cli.zip" | shasum -a 256 -c -
           mkdir -p "$HOME/.cargo/bin"
           export PATH="$HOME/.cargo/bin:$PATH"
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
