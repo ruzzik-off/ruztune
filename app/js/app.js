@@ -117,6 +117,12 @@ const state = {
   vkStatusText: "",
   vkError: "",
   playlistModalOpen: false,
+  playlistModalMode: "local", // "local" | "shared"
+  playlistModalCreatedLink: "",
+  playlistModalCreatedTitle: "",
+  playlistModalCreatedId: "",
+  playlistModalBusy: false,
+  shareFolderModalPlId: null,
   addToPlTrackId: null,
   mixPrefsModalOpen: false,
   mixPrefsDraft: null,
@@ -132,6 +138,9 @@ const state = {
   vkPlaylists: [],
   vkPlaylistTracks: {},
   vkPlaylistLoading: null,
+  sharedFolderTracks: {},
+  sharedFolderLoading: null,
+  renderedTrackLimit: 90,
 
   localTracks: [],
   customPlaylists: [],
@@ -209,8 +218,87 @@ const SVG = {
   sliders: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>`,
   queue: `<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>`,
   user: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>`,
+  users: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`,
+  copy: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`,
+  logout: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>`,
   sparkles: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3L12 3Z"/></svg>`,
 };
+
+function renderCoverImg(coverUrl, extraAttrs = "") {
+  if (!coverUrl) return "";
+  return `<img src="${escapeHtml(coverUrl)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" data-cover-raw="${escapeHtml(coverUrl)}" ${extraAttrs} />`;
+}
+
+function trackNormKey(t) {
+  if (!t) return "";
+  const a = String(t.artist || "").trim().toLowerCase().replace(/\s+/g, " ");
+  const b = String(t.title || "").trim().toLowerCase().replace(/\s+/g, " ");
+  return a && b ? `${a}|${b}` : "";
+}
+
+function dedupeTracks(tracks) {
+  const out = [];
+  const seenIds = new Set();
+  const seenKeys = new Map();
+  for (const t of tracks || []) {
+    if (!t || !t.id) continue;
+    if (seenIds.has(t.id)) continue;
+    const nk = trackNormKey(t);
+    if (nk) {
+      const prevDur = seenKeys.get(nk);
+      const curDur = Number(t.duration || 0);
+      if (prevDur !== undefined && (curDur === 0 || prevDur === 0 || Math.abs(prevDur - curDur) <= 5)) {
+        continue;
+      }
+      seenKeys.set(nk, curDur);
+    }
+    seenIds.add(t.id);
+    out.push(t);
+  }
+  return out;
+}
+
+function getCurrentUserLabel() {
+  return state.vkUser ? getVkDisplayName(state.vkUser) : "Участник";
+}
+
+function toSharedTrackMeta(track) {
+  const key = track.sharedKey || (track.vkOwnerId && track.vkAudioId ? `vk_${track.vkOwnerId}_${track.vkAudioId}` : track.id);
+  return {
+    key,
+    vkOwnerId: track.vkOwnerId ?? null,
+    vkAudioId: track.vkAudioId ?? null,
+    artist: track.artist || "",
+    title: track.title || "",
+    album: track.album || "VK Музыка",
+    cover: track.cover || null,
+    duration: Number(track.duration || 0),
+  };
+}
+
+async function copyTextToClipboard(text) {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {}
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
 
 function renderEqWaves(playing, large = false) {
   return `<span class="eq-waves ${playing ? "playing" : "paused"} ${large ? "lg" : ""}" aria-hidden="true"><span></span><span></span><span></span><span></span></span>`;
@@ -396,6 +484,10 @@ function applyThemeTokens() {
   const { r, g, b } = hexToRgb(accent);
   root.setAttribute("data-theme", effTheme);
   root.setAttribute("data-density", density === "compact" ? "compact" : "normal");
+  const metaTheme = document.querySelector('meta[name="theme-color"]');
+  if (metaTheme) {
+    metaTheme.setAttribute("content", effTheme === "light" ? "#EDF0F5" : effTheme === "amoled" ? "#000000" : "#0A0B0D");
+  }
   root.style.setProperty("--accent", accent);
   root.style.setProperty("--accent-rgb", `${r}, ${g}, ${b}`);
   root.style.setProperty("--accent-hover", accent);
@@ -657,10 +749,12 @@ async function toggleTrackInVk(track) {
         vkAudioId: newAudioId,
         source: "vk",
       };
-      state.vkTracks.unshift(addedTrack);
-      state.vkTotalCount = Math.max(state.vkTotalCount + 1, state.vkTracks.length);
+      if (!state.vkTracks.some((t) => t.id === addedTrack.id)) {
+        state.vkTracks.unshift(addedTrack);
+        state.vkTotalCount = Math.max(state.vkTotalCount + 1, state.vkTracks.length);
+      }
       pushNowPlayingToBackend(true);
-      renderApp(false);
+      updatePlaybackUIOnly();
       showToast(`Добавлено в вашу музыку ВК: «${track.title}»`);
     } catch (err) {
       showToast(`VK: ${err.message}`);
@@ -686,6 +780,9 @@ function getAllTracksMap() {
   for (const list of Object.values(state.vkPlaylistTracks)) {
     for (const t of list) if (!map.has(t.id)) map.set(t.id, t);
   }
+  for (const list of Object.values(state.sharedFolderTracks)) {
+    for (const t of list) if (!map.has(t.id)) map.set(t.id, t);
+  }
   if (state.mixes) {
     for (const t of state.mixes.hero?.tracks || []) if (!map.has(t.id)) map.set(t.id, t);
     for (const sec of state.mixes.sections || []) {
@@ -703,6 +800,30 @@ function getAllPlaylists() {
   return [...state.customPlaylists, ...state.vkPlaylists];
 }
 
+function getLikedMatchIds(track) {
+  if (!track) return [];
+  const matches = [];
+  if (state.likedIds.has(track.id)) matches.push(track.id);
+  const nk = trackNormKey(track);
+  if (!nk) return matches;
+  const map = getAllTracksMap();
+  for (const id of state.likedIds) {
+    if (id === track.id) continue;
+    const other = map.get(id);
+    if (other && trackNormKey(other) === nk) matches.push(id);
+  }
+  return matches;
+}
+
+function isTrackLiked(track) {
+  return getLikedMatchIds(track).length > 0;
+}
+
+function getDeduplicatedLikedCount() {
+  const map = getAllTracksMap();
+  return dedupeTracks([...state.likedIds].map((id) => map.get(id)).filter(Boolean)).length;
+}
+
 function getDisplayedTracks() {
   if (state.activeMixView) {
     return state.activeMixView.tracks || [];
@@ -712,21 +833,25 @@ function getDisplayedTracks() {
     const customPl = state.customPlaylists.find((p) => p.id === state.activePlaylistId);
     const vkPl = state.vkPlaylists.find((p) => p.id === state.activePlaylistId);
     if (customPl) {
-      const map = getAllTracksMap();
-      list = (customPl.trackIds || []).map((id) => map.get(id)).filter(Boolean);
+      if (customPl.source === "shared") {
+        list = state.sharedFolderTracks[customPl.id] || [];
+      } else {
+        const map = getAllTracksMap();
+        list = dedupeTracks((customPl.trackIds || []).map((id) => map.get(id)).filter(Boolean));
+      }
     } else if (vkPl) {
-      list = state.vkPlaylistTracks[vkPl.id] || [];
+      list = dedupeTracks(state.vkPlaylistTracks[vkPl.id] || []);
     }
   } else {
     if (state.filter === "liked") {
       const map = getAllTracksMap();
-      list = [...state.likedIds].map((id) => map.get(id)).filter(Boolean);
+      list = dedupeTracks([...state.likedIds].map((id) => map.get(id)).filter(Boolean));
     } else if (state.filter === "vk") {
-      list = [...state.vkTracks];
+      list = dedupeTracks(state.vkTracks);
     } else if (state.filter === "local") {
-      list = [...state.localTracks];
+      list = dedupeTracks(state.localTracks);
     } else {
-      list = [...state.vkTracks, ...state.localTracks];
+      list = dedupeTracks([...state.vkTracks, ...state.localTracks]);
     }
   }
   const q = state.searchQuery.trim().toLowerCase();
@@ -748,6 +873,9 @@ let mediaSessionBound = false;
 let lastMediaSessionKey = "";
 
 function syncWebMediaSession(cur) {
+  // On native Android/iOS, MediaPlaybackService / MPRemoteCommandCenter owns OS media & headphone controls.
+  // Registering a competing Chromium WebView MediaSession breaks Bluetooth headphone play/pause resume.
+  if (window.__RUZTUNE_PLATFORM__?.mobile) return;
   if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
   try {
     if (!mediaSessionBound) {
@@ -888,14 +1016,14 @@ function playTrack(track, queueList = null, fromMix = false, opts = {}) {
       else audioEl.volume = targetVol;
       pushNowPlayingToBackend(true);
       syncDynamicAccentForCurrentItem();
-      renderApp(false);
+      updatePlaybackUIOnly();
     })
     .catch(() => {
       state.isPlaying = false;
       audioEl.volume = targetVol;
       pushNowPlayingToBackend(true);
       showToast("Не удалось воспроизвести трек");
-      renderApp(false);
+      updatePlaybackUIOnly();
     });
 }
 
@@ -928,7 +1056,7 @@ function playRadioStation(station) {
         pushNowPlayingToBackend(true);
         syncDynamicAccentForCurrentItem();
         showToast(`В эфире: ${station.name}`);
-        renderApp(false);
+        updatePlaybackUIOnly();
       })
       .catch(() => {
         if (!fallback) tryPlay(`/api/radio/stream?url=${encodeURIComponent(station.url)}`, true);
@@ -936,7 +1064,7 @@ function playRadioStation(station) {
           state.isPlaying = false;
           pushNowPlayingToBackend(true);
           showToast(`Станция «${station.name}» недоступна`);
-          renderApp(false);
+          updatePlaybackUIOnly();
         }
       });
   };
@@ -953,14 +1081,14 @@ function pausePlayback(immediate = false) {
     audioEl.pause();
     audioEl.volume = targetVol;
     pushNowPlayingToBackend(true);
-    renderApp(false);
+    updatePlaybackUIOnly();
     return;
   }
   fadeAudioVolume(audioEl.volume, 0, 170, () => {
     audioEl.pause();
     audioEl.volume = targetVol;
     pushNowPlayingToBackend(true);
-    renderApp(false);
+    updatePlaybackUIOnly();
   });
 }
 
@@ -973,21 +1101,44 @@ function resumePlayback(immediate = false) {
   }
   cancelVolumeFade();
   const targetVol = state.muted ? 0 : state.settings.volume;
+  if (eqAudioCtx && eqAudioCtx.state === "suspended") {
+    eqAudioCtx.resume().catch(() => {});
+  }
   applyEqSettings();
   applyPlaybackRate();
   const shouldFade = Boolean(!immediate && state.settings.smoothFade && !document.hidden);
   audioEl.volume = shouldFade ? Math.min(targetVol, 0.12) : targetVol;
-  audioEl.play().then(() => {
+
+  const onPlayed = () => {
     state.isPlaying = true;
     if (shouldFade) fadeAudioVolume(audioEl.volume, targetVol, 220);
     else audioEl.volume = targetVol;
     pushNowPlayingToBackend(true);
-    renderApp(false);
-  }).catch(() => {
-    state.isPlaying = false;
-    audioEl.volume = targetVol;
-    pushNowPlayingToBackend(true);
-    renderApp(false);
+    updatePlaybackUIOnly();
+  };
+
+  audioEl.play().then(onPlayed).catch(() => {
+    // Recover cleanly if a backgrounded stream closed while paused on mobile
+    if (state.currentItem?.url) {
+      const savedPos = state.currentItem.isRadio ? 0 : (state.currentTime || 0);
+      audioEl.src = state.currentItem.url;
+      if (savedPos > 0) {
+        audioEl.addEventListener("loadedmetadata", () => {
+          try { audioEl.currentTime = savedPos; } catch {}
+        }, { once: true });
+      }
+      audioEl.play().then(onPlayed).catch(() => {
+        state.isPlaying = false;
+        audioEl.volume = targetVol;
+        pushNowPlayingToBackend(true);
+        updatePlaybackUIOnly();
+      });
+    } else {
+      state.isPlaying = false;
+      audioEl.volume = targetVol;
+      pushNowPlayingToBackend(true);
+      updatePlaybackUIOnly();
+    }
   });
 }
 
@@ -1006,7 +1157,7 @@ function togglePlayPause(immediate = false) {
     resumePlayback(immediate);
     return;
   }
-  if (audioEl.paused) resumePlayback(immediate);
+  if (audioEl.paused || !state.isPlaying) resumePlayback(immediate);
   else pausePlayback(immediate);
 }
 
@@ -1088,7 +1239,7 @@ audioEl.addEventListener("play", () => {
   if (state.currentItem && !state.isPlaying) {
     state.isPlaying = true;
     pushNowPlayingToBackend(true);
-    renderApp(false);
+    updatePlaybackUIOnly();
   }
 });
 
@@ -1096,7 +1247,7 @@ audioEl.addEventListener("pause", () => {
   if (!audioEl.ended && state.isPlaying) {
     state.isPlaying = false;
     pushNowPlayingToBackend(true);
-    renderApp(false);
+    updatePlaybackUIOnly();
   }
 });
 
@@ -1150,14 +1301,33 @@ audioEl.addEventListener("loadedmetadata", () => {
 
 audioEl.addEventListener("ended", () => playNext(true));
 
-// ===== Download Track to Computer (Point 6) =====
+// ===== Download Track (Desktop, Android MediaStore, iOS Share Sheet & Web) =====
 async function downloadTrackToPC(track) {
   if (!track || !track.url) {
     showToast("Нет ссылки для скачивания этого трека");
     return;
   }
   const fileName = `${track.artist} - ${track.title}.mp3`;
-  showToast(`Скачиваем «${track.title}» на компьютер...`, 0);
+  showToast(`Скачиваем «${track.title}»...`, 0);
+
+  if (window.__RUZTUNE_PLATFORM__?.mobile) {
+    try {
+      const res = await api.downloadMobile(track.url, fileName);
+      if (!res.native) {
+        // Fallback: save to local offline RuzTune folder if native bridge returned false
+        const saved = await api.downloadSaveToDisk(track.url, fileName, true);
+        if (saved.track) {
+          state.localTracks.unshift(saved.track);
+          renderApp(false);
+        }
+        showToast(`Сохранено в Папку RuzTune: ${saved.filename}`, 3800);
+      }
+      // Native Android/iOS dispatches 'ruztune-download-done' when download completes
+    } catch (err) {
+      showToast(`Ошибка скачивания: ${err.message}`);
+    }
+    return;
+  }
 
   if (state.isDesktop) {
     try {
@@ -1171,7 +1341,6 @@ async function downloadTrackToPC(track) {
       showToast(`Ошибка скачивания: ${err.message}`);
     }
   } else {
-    // Also trigger browser file save in web mode
     const a = document.createElement("a");
     a.href = `/api/download?url=${encodeURIComponent(track.url)}&name=${encodeURIComponent(fileName)}`;
     a.download = fileName;
@@ -1182,23 +1351,35 @@ async function downloadTrackToPC(track) {
   }
 }
 
-// ===== Favorites, Local Upload, Delete =====
+// ===== Favorites (Deduplicated), Local Upload, Delete =====
 async function toggleFavorite(track) {
   if (!track) return;
-  const nowLiked = !state.likedIds.has(track.id);
+  const matchedIds = getLikedMatchIds(track);
+  const nowLiked = matchedIds.length === 0;
   if (nowLiked) {
     state.likedIds.add(track.id);
     state.likedTracksCache[track.id] = track;
+    if (state.filter === "liked") renderApp(false);
+    else updatePlaybackUIOnly();
+    try {
+      await api.saveFavorite(track.id, true, track);
+      showToast("Сохранено в Избранном", 2000);
+    } catch {
+      showToast("Ошибка сохранения избранного");
+    }
   } else {
-    state.likedIds.delete(track.id);
-    delete state.likedTracksCache[track.id];
-  }
-  renderApp(false);
-  try {
-    await api.saveFavorite(track.id, nowLiked, nowLiked ? track : null);
-    showToast(nowLiked ? "Сохранено в Избранном" : "Убрано из Избранного", 2000);
-  } catch {
-    showToast("Ошибка сохранения избранного");
+    for (const id of matchedIds) {
+      state.likedIds.delete(id);
+      delete state.likedTracksCache[id];
+    }
+    if (state.filter === "liked") renderApp(false);
+    else updatePlaybackUIOnly();
+    try {
+      await Promise.all(matchedIds.map((id) => api.saveFavorite(id, false, null)));
+      showToast("Убрано из Избранного", 2000);
+    } catch {
+      showToast("Ошибка сохранения избранного");
+    }
   }
 }
 
@@ -1246,6 +1427,25 @@ async function handleDeleteTrack(track) {
   if (state.activePlaylistId) {
     const customPl = state.customPlaylists.find((p) => p.id === state.activePlaylistId);
     if (customPl) {
+      if (customPl.source === "shared" && customPl.sharedId) {
+        const key = track.sharedKey || (track.vkOwnerId && track.vkAudioId ? `vk_${track.vkOwnerId}_${track.vkAudioId}` : track.id);
+        try {
+          const res = await api.removeSharedFolderTrack(customPl.sharedId, key);
+          state.sharedFolderTracks[customPl.id] = (state.sharedFolderTracks[customPl.id] || []).filter(
+            (t) => t.id !== track.id && t.sharedKey !== key
+          );
+          if (res.folder) {
+            customPl.trackCount = (res.folder.tracks || []).length;
+            customPl.members = res.folder.members || customPl.members || [];
+            await api.saveCustomPlaylists(state.customPlaylists).catch(() => {});
+          }
+          showToast(`Убрано из общей папки «${customPl.title}»`);
+          renderApp(false);
+        } catch (err) {
+          showToast(`Ошибка удаления: ${err.message}`);
+        }
+        return;
+      }
       customPl.trackIds = (customPl.trackIds || []).filter((id) => id !== track.id);
       await api.saveCustomPlaylists(state.customPlaylists).catch(() => {});
       showToast(`Убрано из плейлиста «${customPl.title}»`);
@@ -1295,7 +1495,7 @@ async function connectVkWithToken(token, silent = false) {
     const data = await api.connectVk(clean);
     state.vkToken = clean;
     state.vkUser = data.user;
-    state.vkTracks = data.tracks || [];
+    state.vkTracks = dedupeTracks(data.tracks || []);
     state.vkTotalCount = data.totalCount || state.vkTracks.length;
     state.vkPlaylists = data.playlists || [];
     state.vkPlaylistTracks = {};
@@ -1303,6 +1503,10 @@ async function connectVkWithToken(token, silent = false) {
     state.vkModalOpen = false;
     renderVkModal();
     renderApp(false);
+
+    // Refresh any open shared folder now that we have a fresh VK token
+    const openShared = state.customPlaylists.find((p) => p.id === state.activePlaylistId && p.source === "shared");
+    if (openShared) syncSharedFolder(openShared, true);
 
     // Build today's VK Mixes right away
     loadDailyMixes(false);
@@ -1323,7 +1527,7 @@ async function connectVkWithToken(token, silent = false) {
   }
 }
 
-async function disconnectVk() {
+async function disconnectVk(silent = false) {
   await api.disconnectVk().catch(() => {});
   state.vkUser = null;
   state.vkToken = "";
@@ -1331,11 +1535,19 @@ async function disconnectVk() {
   state.vkTotalCount = 0;
   state.vkPlaylists = [];
   state.vkPlaylistTracks = {};
+  state.vkSearchResults = [];
   state.mixes = null;
+  state.activeMixView = null;
+  if (state.activePlaylistId && state.activePlaylistId.startsWith("vkpl_")) {
+    state.activePlaylistId = null;
+  }
   if (state.currentItem?.source === "vk") {
     audioEl.pause(); audioEl.src = ""; state.currentItem = null; state.isPlaying = false;
   }
-  showToast("Аккаунт ВКонтакте отключён");
+  state.vkModalOpen = false;
+  renderVkModal();
+  pushNowPlayingToBackend(true);
+  if (!silent) showToast("Вы вышли из аккаунта ВКонтакте");
   renderApp(false);
 }
 
@@ -1632,11 +1844,73 @@ function updateRadioResultsInPlace() {
   }
 }
 
+async function syncSharedFolder(pl, silent = false) {
+  if (!pl || !pl.sharedId) return;
+  state.sharedFolderLoading = pl.id;
+  if (!silent && state.tab === "library" && state.activePlaylistId === pl.id) {
+    renderApp(false);
+  }
+  try {
+    const res = await api.fetchSharedFolder(pl.sharedId, state.vkToken || "");
+    const folder = res.folder;
+    const resolved = dedupeTracks(res.tracks || []);
+    state.sharedFolderTracks[pl.id] = resolved;
+    if (folder) {
+      pl.title = folder.title || pl.title;
+      pl.members = folder.members || pl.members || [];
+      pl.trackCount = resolved.length;
+      pl.shareUrl = res.shareUrl || pl.shareUrl || `https://ruzzik-off.github.io/ruztune/?folder=${pl.sharedId}`;
+      await api.saveCustomPlaylists(state.customPlaylists).catch(() => {});
+    }
+    if (!silent) showToast(`Общая папка «${pl.title}» обновлена (${resolved.length} трек.)`, 2400);
+  } catch (err) {
+    if (!silent) showToast(`Не удалось загрузить общую папку: ${err.message}`);
+  } finally {
+    state.sharedFolderLoading = null;
+    if (state.tab === "library" && state.activePlaylistId === pl.id) renderApp(false);
+  }
+}
+
+async function convertPlaylistToShared(pl) {
+  if (!pl || pl.source === "shared") return;
+  const map = getAllTracksMap();
+  const vkTracks = (pl.trackIds || [])
+    .map((id) => map.get(id))
+    .filter((t) => t && (t.vkOwnerId && t.vkAudioId || t.artist && t.title))
+    .map(toSharedTrackMeta);
+  showToast("Создаём общую папку в облаке...", 0);
+  try {
+    const res = await api.createSharedFolder(pl.title, getCurrentUserLabel(), vkTracks);
+    const folder = res.folder;
+    pl.source = "shared";
+    pl.sharedId = folder.id;
+    pl.shareUrl = res.shareUrl || `https://ruzzik-off.github.io/ruztune/?folder=${folder.id}`;
+    pl.members = folder.members || [getCurrentUserLabel()];
+    pl.trackCount = (folder.tracks || []).length;
+    await api.saveCustomPlaylists(state.customPlaylists).catch(() => {});
+    await syncSharedFolder(pl, true);
+    state.shareFolderModalPlId = pl.id;
+    renderShareFolderModal();
+    renderApp(false);
+    showToast(`Папка «${pl.title}» теперь общая! Скопируйте ссылку для друзей`, 3600);
+  } catch (err) {
+    showToast(`Ошибка публикации папки: ${err.message}`);
+  }
+}
+
 async function openPlaylist(playlistId) {
   state.activeMixView = null;
   state.activePlaylistId = playlistId;
   state.tab = "library";
   state.filter = "all";
+  state.renderedTrackLimit = 90;
+
+  const customPl = state.customPlaylists.find((p) => p.id === playlistId);
+  if (customPl && customPl.source === "shared" && customPl.sharedId) {
+    renderApp(true);
+    await syncSharedFolder(customPl, true);
+    return;
+  }
 
   const vkPl = state.vkPlaylists.find((p) => p.id === playlistId);
   if (vkPl && !state.vkPlaylistTracks[playlistId] && state.vkToken) {
@@ -1644,8 +1918,8 @@ async function openPlaylist(playlistId) {
     renderApp(true);
     try {
       const data = await api.getVkPlaylistTracks(state.vkToken, vkPl.vkOwnerId, vkPl.vkPlaylistId, vkPl.accessKey || "");
-      state.vkPlaylistTracks[playlistId] = data.tracks || [];
-      vkPl.count = data.totalCount || (data.tracks || []).length;
+      state.vkPlaylistTracks[playlistId] = dedupeTracks(data.tracks || []);
+      vkPl.count = data.totalCount || state.vkPlaylistTracks[playlistId].length;
     } catch (err) {
       showToast(`Ошибка загрузки плейлиста: ${err.message}`);
       state.vkPlaylistTracks[playlistId] = [];
@@ -1736,7 +2010,8 @@ function renderTopBar() {
 }
 
 function renderSidebar() {
-  const totalCount = state.vkTracks.length + state.localTracks.length;
+  const totalCount = dedupeTracks([...state.vkTracks, ...state.localTracks]).length;
+  const likedCount = getDeduplicatedLikedCount();
   const allPlaylists = getAllPlaylists();
   const plCollapsed = Boolean(state.settings.playlistsCollapsed);
 
@@ -1751,7 +2026,7 @@ function renderSidebar() {
           </div>
           <div class="sb-item ${state.tab === "library" && !state.activePlaylistId && state.filter === "liked" ? "active" : ""}" data-sb-filter="liked">
             <span class="sb-item-left">${SVG.heart}<span class="sb-hide-collapsed">Избранное</span></span>
-            <span class="sb-count sb-hide-collapsed">${state.likedIds.size}</span>
+            <span class="sb-count sb-hide-collapsed">${likedCount}</span>
           </div>
           <div class="sb-item ${state.tab === "library" && !state.activePlaylistId && state.filter === "vk" ? "active" : ""}" data-sb-filter="vk">
             <span class="sb-item-left">${SVG.disc}<span class="sb-hide-collapsed">VK Музыка</span></span>
@@ -1775,7 +2050,7 @@ function renderSidebar() {
             <span class="sb-chevron ${plCollapsed ? "collapsed" : ""}">${SVG.chevron}</span>
             <span>ПЛЕЙЛИСТЫ (${allPlaylists.length})</span>
           </span>
-          <button id="sbCreatePlBtn" title="Создать плейлист" style="background:none;border:none;color:var(--accent);cursor:pointer;display:inline-flex">${SVG.plus}</button>
+          <button id="sbCreatePlBtn" title="Создать плейлист или общую папку" style="background:none;border:none;color:var(--accent);cursor:pointer;display:inline-flex">${SVG.plus}</button>
         </div>
 
         <div class="sb-pl-collapsible ${plCollapsed ? "collapsed" : ""}">
@@ -1785,10 +2060,15 @@ function renderSidebar() {
                 ? `<div class="sb-hide-collapsed" style="padding:8px 10px;font-size:12px;color:var(--text-muted)">Пока нет плейлистов</div>`
                 : allPlaylists
                     .map((pl) => {
-                      const cnt = pl.source === "vk" ? pl.count : (pl.trackIds || []).length;
+                      const isShared = pl.source === "shared";
+                      const cnt = pl.source === "vk"
+                        ? pl.count
+                        : isShared
+                        ? (state.sharedFolderTracks[pl.id]?.length ?? pl.trackCount ?? 0)
+                        : (pl.trackIds || []).length;
                       return `
                         <div class="sb-item ${state.activePlaylistId === pl.id ? "active" : ""}" data-open-pl="${pl.id}">
-                          <span class="sb-item-left">${SVG.folder}<span class="sb-hide-collapsed" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(pl.title)}</span></span>
+                          <span class="sb-item-left">${isShared ? SVG.users : SVG.folder}<span class="sb-hide-collapsed" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(pl.title)}</span></span>
                           <span class="sb-count sb-hide-collapsed">${cnt}</span>
                         </div>
                       `;
@@ -1816,37 +2096,47 @@ function renderSidebar() {
   `;
 }
 
-function renderTrackRowsHtml(tracks, { isCustomPl = false, allowDelete = true, fromMix = false, ownedBadge = false } = {}) {
-  return `
-    <div class="track-list">
-      ${tracks
-        .map((t, idx) => {
-          const isCur = !state.currentItem?.isRadio && state.currentItem?.id === t.id;
-          const isLiked = state.likedIds.has(t.id);
-          const canDelete = allowDelete && (isCustomPl || t.source === "local" || (t.source === "vk" && state.vkToken && !fromMix));
-          const delTitle = isCustomPl ? "Убрать из плейлиста" : t.source === "local" ? "Удалить с ПК" : "Удалить из VK";
+function renderSingleTrackRowHtml(t, idx, { isCustomPl = false, isSharedPl = false, allowDelete = true, fromMix = false, ownedBadge = false } = {}) {
+  const isCur = !state.currentItem?.isRadio && state.currentItem?.id === t.id;
+  const isLiked = isTrackLiked(t);
+  const canDelete = allowDelete && (isCustomPl || isSharedPl || t.source === "local" || (t.source === "vk" && state.vkToken && !fromMix));
+  const delTitle = isSharedPl ? "Убрать из общей папки" : isCustomPl ? "Убрать из плейлиста" : t.source === "local" ? "Удалить с устройства" : "Удалить из VK";
 
-          return `
-            <div class="track-row ${isCur ? "is-playing" : ""}" data-play-track="${t.id}" data-from-mix="${fromMix ? "1" : "0"}">
-              <div class="tr-idx">${isCur ? renderEqWaves(state.isPlaying) : String(idx + 1).padStart(2, "0")}</div>
-              <div class="tr-art">${t.cover ? `<img src="${escapeHtml(t.cover)}" alt="" loading="lazy" />` : SVG.music}</div>
-              <div class="tr-meta">
-                <span class="tr-title">${escapeHtml(t.title)}${ownedBadge ? `<span class="tr-owned-badge">У вас</span>` : ""}</span>
-                <span class="tr-artist">${escapeHtml(t.artist)}</span>
-              </div>
-              <span class="tr-album">${escapeHtml(t.album || (t.source === "vk" ? "VK Музыка" : "Папка RuzTune"))}</span>
-              <div class="tr-actions">
-                <button class="row-act-btn ${isLiked ? "liked" : ""}" data-like-track="${t.id}" title="${isLiked ? "Убрать из избранного" : "В избранное"}">${isLiked ? SVG.heartFill : SVG.heart}</button>
-                <button class="row-act-btn dl" data-dl-track="${t.id}" title="Скачать трек на компьютер">${SVG.download}</button>
-                <button class="row-act-btn ${findMyVkTrack(t) ? "liked" : ""}" data-add-pl-track="${t.id}" title="Добавить в VK или плейлист">${SVG.plus}</button>
-                ${canDelete ? `<button class="row-act-btn danger" data-del-track="${t.id}" title="${delTitle}">${SVG.trash}</button>` : ""}
-              </div>
-              <span class="tr-dur">${t.duration ? formatTime(t.duration) : "—:—"}</span>
-            </div>
-          `;
-        })
-        .join("")}
+  return `
+    <div class="track-row ${isCur ? "is-playing" : ""}" data-play-track="${escapeHtml(t.id)}" data-row-num="${String(idx + 1).padStart(2, "0")}" data-from-mix="${fromMix ? "1" : "0"}">
+      <div class="tr-idx">${isCur ? renderEqWaves(state.isPlaying) : String(idx + 1).padStart(2, "0")}</div>
+      <div class="tr-art">${t.cover ? renderCoverImg(t.cover) : SVG.music}</div>
+      <div class="tr-meta">
+        <span class="tr-title">${escapeHtml(t.title)}${ownedBadge ? `<span class="tr-owned-badge">У вас</span>` : ""}${isSharedPl && t.addedBy ? `<span class="tr-added-by">${escapeHtml(t.addedBy)}</span>` : ""}</span>
+        <span class="tr-artist">${escapeHtml(t.artist)}</span>
+      </div>
+      <span class="tr-album">${escapeHtml(t.album || (t.source === "vk" ? "VK Музыка" : "Папка RuzTune"))}</span>
+      <div class="tr-actions">
+        <button class="row-act-btn ${isLiked ? "liked" : ""}" data-like-track="${escapeHtml(t.id)}" title="${isLiked ? "Убрать из избранного" : "В избранное"}">${isLiked ? SVG.heartFill : SVG.heart}</button>
+        <button class="row-act-btn dl" data-dl-track="${escapeHtml(t.id)}" title="Скачать трек">${SVG.download}</button>
+        <button class="row-act-btn ${findMyVkTrack(t) ? "liked" : ""}" data-add-pl-track="${escapeHtml(t.id)}" title="Добавить в VK или папку">${SVG.plus}</button>
+        ${canDelete ? `<button class="row-act-btn danger" data-del-track="${escapeHtml(t.id)}" title="${delTitle}">${SVG.trash}</button>` : ""}
+      </div>
+      <span class="tr-dur">${t.duration ? formatTime(t.duration) : "—:—"}</span>
     </div>
+  `;
+}
+
+function renderTrackRowsHtml(tracks, opts = {}) {
+  const { limit = 0 } = opts;
+  const visible = limit > 0 ? tracks.slice(0, limit) : tracks;
+  const hasMore = limit > 0 && tracks.length > visible.length;
+  return `
+    <div class="track-list" id="activeTrackList" data-total-tracks="${tracks.length}">
+      ${visible.map((t, idx) => renderSingleTrackRowHtml(t, idx, opts)).join("")}
+    </div>
+    ${
+      hasMore
+        ? `<div class="track-list-sentinel" id="trackListSentinel" data-next-offset="${visible.length}">
+             <button class="btn-glass" id="loadMoreTracksBtn" type="button" style="padding:8px 18px;font-size:12.5px">Показать ещё (${tracks.length - visible.length})</button>
+           </div>`
+        : ""
+    }
   `;
 }
 
@@ -1866,7 +2156,7 @@ function renderRightNowPlayingPane(listForQueue) {
       <div class="np-squircle-art ${cur && state.isPlaying ? "playing" : ""}" style="${isRadio && cur.accent ? `background:${cur.accent}` : ""}">
         ${
           cur && cur.cover
-            ? `<img src="${escapeHtml(cur.cover)}" alt="" />`
+            ? renderCoverImg(cur.cover)
             : `<div style="display:flex;flex-direction:column;align-items:center;gap:10px;opacity:0.75">${isRadio ? SVG.radio : SVG.musicLg}<span style="font-size:12px;font-weight:600">${isRadio ? escapeHtml(cur.title) : "RuzTune"}</span></div>`
         }
         ${cur ? `<div class="np-art-wave-overlay">${renderEqWaves(state.isPlaying)}</div>` : ""}
@@ -1908,6 +2198,7 @@ function renderLibraryView(animate = true) {
   const activeVkPl = state.vkPlaylists.find((p) => p.id === state.activePlaylistId);
   const activeMix = state.activeMixView;
   const activePl = activeCustomPl || activeVkPl;
+  const isSharedPl = Boolean(activeCustomPl && activeCustomPl.source === "shared");
 
   const heading = activeMix
     ? activeMix.title
@@ -1921,55 +2212,86 @@ function renderLibraryView(animate = true) {
     ? "VK Музыка"
     : "Моя музыка";
 
-  const isLoadingPl = state.vkPlaylistLoading && state.vkPlaylistLoading === state.activePlaylistId;
+  const isLoadingPl =
+    (state.vkPlaylistLoading && state.vkPlaylistLoading === state.activePlaylistId) ||
+    (state.sharedFolderLoading && state.sharedFolderLoading === state.activePlaylistId && list.length === 0);
   const totalSec = list.reduce((acc, t) => acc + (t.duration || 0), 0);
   const hours = Math.floor(totalSec / 3600);
   const mins = Math.floor((totalSec % 3600) / 60);
   const timeTxt = hours > 0 ? `${hours} ч ${mins} мин` : mins > 0 ? `${mins} мин` : "";
+  const membersArr = isSharedPl ? (activeCustomPl.members || []) : [];
+  const membersStr = membersArr.length > 0 ? ` • Участники: ${membersArr.slice(0, 4).join(", ")}${membersArr.length > 4 ? ` +${membersArr.length - 4}` : ""}` : "";
   const subtitle = isLoadingPl
-    ? "Загружаем треки плейлиста из ВКонтакте..."
+    ? (isSharedPl ? "Синхронизируем общую папку и подгружаем треки из VK..." : "Загружаем треки плейлиста из ВКонтакте...")
     : activeMix
     ? `${activeMix.badge} • ${list.length} трек(ов) без повторов`
+    : isSharedPl
+    ? `${list.length} трек(ов)${timeTxt ? ` • ${timeTxt}` : ""}${membersStr}`
     : list.length === 0
-    ? "Добавьте аудиофайлы с ПК или войдите в аккаунт ВКонтакте"
+    ? "Добавьте аудиофайлы или войдите в аккаунт ВКонтакте"
     : `${list.length} трек(ов)${timeTxt ? ` • ${timeTxt}` : ""}`;
 
   let contentHtml = "";
   if (isLoadingPl) {
-    contentHtml = `<div class="empty-state">${renderEqWaves(true, true)}<div class="empty-title">Загрузка треков из VK...</div></div>`;
+    contentHtml = `<div class="empty-state">${renderEqWaves(true, true)}<div class="empty-title">${isSharedPl ? "Синхронизация общей папки..." : "Загрузка треков из VK..."}</div></div>`;
   } else if (list.length === 0) {
     contentHtml = `
       <div class="empty-state">
-        <div class="empty-icon-wrap">${SVG.musicLg}</div>
-        <div class="empty-title">${activePl ? `Плейлист «${escapeHtml(activePl.title)}» пуст` : "Медиатека пока пуста"}</div>
-        <p class="empty-desc">Войдите в аккаунт ВКонтакте, чтобы загрузить всю свою музыку и плейлисты, или добавьте аудиофайлы с компьютера.</p>
+        <div class="empty-icon-wrap">${isSharedPl ? SVG.users : SVG.musicLg}</div>
+        <div class="empty-title">${activePl ? `${isSharedPl ? "Общая папка" : "Плейлист"} «${escapeHtml(activePl.title)}» пуст` : "Медиатека пока пуста"}</div>
+        <p class="empty-desc">${
+          isSharedPl
+            ? "Нажмите «+» на любом треке в Моей музыке, Подборках или Поиске, чтобы добавить его в эту общую папку — все участники сразу его увидят!"
+            : "Войдите в аккаунт ВКонтакте, чтобы загрузить всю свою музыку и плейлисты, или добавьте аудиофайлы с устройства."
+        }</p>
         <div class="cta-group" style="margin-top:6px">
-          ${!state.vkUser ? `<button class="btn-lime" id="emptyVkConnectBtn">${SVG.link}<span>Войти в ВКонтакте</span></button>` : ""}
-          <button class="btn-glass" id="emptyAddFilesBtn">${SVG.plus}<span>Добавить аудио с ПК</span></button>
+          ${isSharedPl ? `<button class="btn-lime" id="emptyShareFolderBtn">${SVG.users}<span>Пригласить друга</span></button>` : ""}
+          ${!isSharedPl && !state.vkUser ? `<button class="btn-lime" id="emptyVkConnectBtn">${SVG.link}<span>Войти в ВКонтакте</span></button>` : ""}
+          ${!isSharedPl ? `<button class="btn-glass" id="emptyAddFilesBtn">${SVG.plus}<span>Добавить аудио</span></button>` : ""}
         </div>
       </div>
     `;
   } else {
     contentHtml = renderTrackRowsHtml(list, {
-      isCustomPl: Boolean(activeCustomPl),
+      isCustomPl: Boolean(activeCustomPl && !isSharedPl),
+      isSharedPl,
       allowDelete: !activeMix,
       fromMix: Boolean(activeMix),
+      limit: state.renderedTrackLimit,
     });
   }
+
+  const allCount = dedupeTracks([...state.vkTracks, ...state.localTracks]).length;
+  const likedCount = getDeduplicatedLikedCount();
 
   return `
     <section class="glass-panel ${animate ? "view-animate" : ""}">
       <div class="panel-header">
         <div>
-          <div class="ios-eyebrow">${activeMix ? "МИКС ДНЯ • VK" : activePl ? (activeVkPl ? "ПЛЕЙЛИСТ VK" : "ПЛЕЙЛИСТ RUZTUNE") : "RUZTUNE • МЕДИАТЕКА"}</div>
+          <div class="ios-eyebrow">${
+            activeMix
+              ? "МИКС ДНЯ • VK"
+              : isSharedPl
+              ? `ОБЩАЯ ПАПКА • ${Math.max(1, membersArr.length)} УЧАСТН.`
+              : activePl
+              ? (activeVkPl ? "ПЛЕЙЛИСТ VK" : "ПЛЕЙЛИСТ RUZTUNE")
+              : "RUZTUNE • МЕДИАТЕКА"
+          }</div>
           <h1 class="ios-large-title">${escapeHtml(heading)}</h1>
-          <p class="ios-subtitle">${subtitle}</p>
+          <p class="ios-subtitle">${escapeHtml(subtitle)}</p>
         </div>
         <div class="cta-group">
           ${activePl || activeMix ? `<button class="btn-glass" id="backFromPlBtn">${SVG.back}<span>Назад</span></button>` : ""}
           <button class="btn-lime" id="libPlayAllBtn" ${list.length === 0 ? "disabled" : ""}>${SVG.play}<span>Слушать</span></button>
           <button class="btn-glass" id="libShuffleBtn" ${list.length === 0 ? "disabled" : ""}>${SVG.shuffle}<span>Перемешать</span></button>
-          <button class="btn-glass" id="libAddFilesBtn">${SVG.plus}<span>Добавить аудио</span></button>
+          ${
+            isSharedPl
+              ? `<button class="btn-glass" id="shareFolderInviteBtn">${SVG.users}<span>Пригласить</span></button>
+                 <button class="btn-glass ${state.sharedFolderLoading === activeCustomPl.id ? "is-spinning" : ""}" id="refreshSharedFolderBtn" title="Обновить треки из облака">${SVG.refresh}<span>Обновить</span></button>`
+              : activeCustomPl
+              ? `<button class="btn-glass" id="convertToSharedBtn" title="Сделать папку общей и получить ссылку">${SVG.users}<span>Пригласить</span></button>`
+              : `<button class="btn-glass" id="libAddFilesBtn">${SVG.plus}<span>Добавить аудио</span></button>`
+          }
         </div>
       </div>
 
@@ -1977,10 +2299,10 @@ function renderLibraryView(animate = true) {
         !activePl && !activeMix
           ? `
             <div class="chips">
-              <button class="chip ${state.filter === "all" ? "active" : ""}" data-filter="all">Все треки (${state.vkTracks.length + state.localTracks.length})</button>
+              <button class="chip ${state.filter === "all" ? "active" : ""}" data-filter="all">Все треки (${allCount})</button>
               <button class="chip ${state.filter === "vk" ? "active" : ""}" data-filter="vk">VK Музыка (${state.vkTracks.length})</button>
               <button class="chip ${state.filter === "local" ? "active" : ""}" data-filter="local">Папка RuzTune (${state.localTracks.length})</button>
-              <button class="chip ${state.filter === "liked" ? "active" : ""}" data-filter="liked">Избранное (${state.likedIds.size})</button>
+              <button class="chip ${state.filter === "liked" ? "active" : ""}" data-filter="liked">Избранное (${likedCount})</button>
             </div>
           `
           : ""
@@ -2127,7 +2449,7 @@ function renderCollectionsView(animate = true) {
                     const inVk = Boolean(findMyVkTrack(t));
                     return `
                       <div class="similar-row ${isCur ? "is-playing" : ""}" data-play-similar="${t.id}">
-                        <div class="tr-art" style="width:46px;height:46px;border-radius:11px">${t.cover ? `<img src="${escapeHtml(t.cover)}" alt="" loading="lazy" />` : SVG.music}</div>
+                        <div class="tr-art" style="width:46px;height:46px;border-radius:11px">${t.cover ? renderCoverImg(t.cover) : SVG.music}</div>
                         <div class="tr-meta" style="flex:1">
                           <span class="tr-title" style="${isCur ? "color:var(--accent)" : ""}">${escapeHtml(t.title)}</span>
                           <span class="tr-artist">${escapeHtml(t.artist)}</span>
@@ -2238,19 +2560,27 @@ function renderPlaylistsView(animate = true) {
         allPls.length === 0
           ? `<div class="empty-state"><div class="empty-icon-wrap">${SVG.folder}</div><div class="empty-title">Плейлистов пока нет</div><p class="empty-desc">Создайте плейлист в RuzTune или войдите в ВКонтакте для синхронизации.</p><button class="btn-lime" id="emptyCreatePlBtn">${SVG.plus}<span>Создать плейлист</span></button></div>`
           : `
-            <div class="playlist-grid">
+              <div class="playlist-grid">
               ${allPls
                 .map((pl) => {
-                  const cnt = pl.source === "vk" ? pl.count : (pl.trackIds || []).length;
+                  const isShared = pl.source === "shared";
+                  const cnt = pl.source === "vk"
+                    ? pl.count
+                    : isShared
+                    ? (state.sharedFolderTracks[pl.id]?.length ?? pl.trackCount ?? 0)
+                    : (pl.trackIds || []).length;
+                  const sub = isShared
+                    ? `${cnt} трек(ов) • ${Math.max(1, (pl.members || []).length)} участн.`
+                    : `${cnt} трек(ов)`;
                   return `
                     <div class="pl-card" data-open-pl="${pl.id}">
                       <div class="pl-cover">
-                        <span class="pl-badge">${pl.source === "vk" ? "VK" : "RuzTune"}</span>
+                        <span class="pl-badge ${isShared ? "shared" : ""}">${pl.source === "vk" ? "VK" : isShared ? "Общая" : "RuzTune"}</span>
                         ${pl.source !== "vk" ? `<button class="pl-del-btn" data-del-pl="${pl.id}" title="Удалить плейлист">${SVG.trash}</button>` : ""}
-                        ${pl.cover ? `<img src="${escapeHtml(pl.cover)}" alt="" loading="lazy" />` : SVG.musicLg}
+                        ${pl.cover ? renderCoverImg(pl.cover) : isShared ? SVG.users : SVG.musicLg}
                       </div>
                       <div style="font-size:14px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(pl.title)}</div>
-                      <div style="font-size:12px;color:var(--text-secondary)">${cnt} трек(ов)</div>
+                      <div style="font-size:12px;color:var(--text-secondary)">${sub}</div>
                     </div>
                   `;
                 })
@@ -2319,7 +2649,7 @@ function renderSettingsView(animate = true) {
                   <div class="brightness-track" id="brightnessTrack"><div class="brightness-thumb" id="brightnessThumb"></div></div>
                   <div class="wheel-footer">
                     <input class="wheel-hex-input" id="wheelHexInput" value="${escapeHtml(s.accent.toUpperCase())}" maxlength="7" />
-                    <button class="btn-glass" id="closeWheelBtn" style="padding:6px 14px;font-size:12px">Готово</button>
+                    <button class="btn-glass wheel-done-btn" id="closeWheelBtn" type="button">Готово</button>
                   </div>
                 </div>
               </div>
@@ -2371,7 +2701,8 @@ function renderSettingsView(animate = true) {
                     </div>
                     <div class="cta-group">
                       <button class="btn-glass" id="refreshVkBtn" style="padding:7px 12px;font-size:12px">${SVG.refresh}<span>Обновить</span></button>
-                      <button class="btn-glass" id="disconnectVkBtn" style="padding:7px 12px;font-size:12px">Выйти</button>
+                      <button class="btn-glass" id="switchVkAccountBtn" style="padding:7px 12px;font-size:12px">${SVG.user}<span>Сменить</span></button>
+                      <button class="btn-danger-soft" id="disconnectVkBtn" style="padding:7px 12px;font-size:12px">${SVG.logout}<span>Выйти</span></button>
                     </div>
                   </div>
                 `
@@ -2505,7 +2836,7 @@ function renderPlayerDock() {
   const cur = state.currentItem;
   const isRadio = Boolean(cur?.isRadio);
   const pct = !isRadio && state.duration > 0 ? (state.currentTime / state.duration) * 100 : 0;
-  const isLiked = cur && !isRadio && state.likedIds.has(cur.id);
+  const isLiked = cur && !isRadio && isTrackLiked(cur);
   const isVkTrack = Boolean(cur && !isRadio && cur.vkOwnerId && cur.vkAudioId);
   const isInMyVk = Boolean(isVkTrack && findMyVkTrack(cur));
 
@@ -2514,7 +2845,7 @@ function renderPlayerDock() {
       <div class="pi-inner">
         <div class="pi-left">
           <div class="pi-art" style="${isRadio && cur.accent ? `background:${cur.accent}` : ""}">
-            ${cur && cur.cover ? `<img src="${escapeHtml(cur.cover)}" alt="" />` : isRadio ? SVG.radio : SVG.music}
+            ${cur && cur.cover ? renderCoverImg(cur.cover) : isRadio ? SVG.radio : SVG.music}
           </div>
           <div class="tr-meta" style="flex:1">
             <span class="tr-title">${cur ? escapeHtml(cur.title) : "RuzTune"}</span>
@@ -2709,7 +3040,7 @@ function renderMobileFullPlayer() {
   const isRadio = Boolean(cur?.isRadio);
   const pct = !isRadio && state.duration > 0 ? (state.currentTime / state.duration) * 100 : 0;
   const remainSec = !isRadio && state.duration > 0 ? Math.max(0, state.duration - state.currentTime) : 0;
-  const isLiked = Boolean(cur && !isRadio && state.likedIds.has(cur.id));
+  const isLiked = Boolean(cur && !isRadio && isTrackLiked(cur));
   const isVkTrack = Boolean(cur && !isRadio && cur.vkOwnerId && cur.vkAudioId);
   const isInMyVk = Boolean(isVkTrack && findMyVkTrack(cur));
   const ctx = getFullPlayerContext();
@@ -3203,7 +3534,7 @@ function renderWebFloatingHud() {
   });
 }
 
-// ===== Modals (VK Account Login + Token Tab, Playlist, Add-to-Playlist) =====
+// ===== Modals (VK Account Login + Logout/Switch, Playlist/Shared Folder, Share Link, Add-to-Playlist) =====
 function renderVkModal() {
   const wrap = document.getElementById("vkModalBackdrop");
   if (!state.vkModalOpen) {
@@ -3214,27 +3545,64 @@ function renderVkModal() {
   }
   wrap.classList.add("open");
   wrap.setAttribute("aria-hidden", "false");
+  const isLoggedIn = Boolean(state.vkUser);
+
   wrap.innerHTML = `
-    <div class="ios-modal" role="dialog" aria-modal="true" aria-label="Вход в ВКонтакте">
+    <div class="ios-modal" role="dialog" aria-modal="true" aria-label="${isLoggedIn ? "Аккаунт ВКонтакте" : "Вход в ВКонтакте"}">
       <button class="modal-close-btn" id="closeVkModalBtn">${SVG.close}</button>
 
-      <img src="/assets/logo.png" alt="RuzTune" style="width:64px;height:64px;object-fit:contain;filter:drop-shadow(0 8px 22px rgba(var(--accent-rgb),0.35))" />
+      ${
+        isLoggedIn
+          ? `
+            <div style="text-align:center">
+              <div class="ios-eyebrow">ПОДКЛЮЧЁННЫЙ АККАУНТ</div>
+              <h2 style="font-size:22px;font-weight:800;letter-spacing:-0.03em">Аккаунт ВКонтакте</h2>
+            </div>
 
-      <div style="text-align:center">
-        <h2 style="font-size:24px;font-weight:800;letter-spacing:-0.03em">Вход в ВКонтакте</h2>
-        <p style="font-size:13px;color:var(--text-secondary);margin-top:6px;line-height:1.45">
-          Войдите через официальный VK ID (Маруся) или по API-токену — RuzTune загрузит всю вашу музыку, плейлисты и Микс дня.
-        </p>
-      </div>
+            <div class="vk-account-card">
+              ${
+                state.vkUser.photo
+                  ? `<img class="vk-account-avatar" src="${escapeHtml(state.vkUser.photo)}" alt="" referrerpolicy="no-referrer" />`
+                  : `<div class="vk-account-avatar">${SVG.user}</div>`
+              }
+              <div class="tr-meta" style="flex:1">
+                <span style="font-size:15px;font-weight:700">${escapeHtml(getVkDisplayName(state.vkUser))}</span>
+                <span style="font-size:12px;color:var(--accent)">Подключён • ${state.vkTracks.length} треков • ${state.vkPlaylists.length} плейлистов</span>
+              </div>
+            </div>
 
-      <button class="btn-lime" id="vkDirectLoginBtn" style="width:100%;padding:13px;border-radius:15px;font-size:14.5px">
-        ${state.isDesktop ? "Войти через VK ID (Маруся)" : "Войти через VK ID (Маруся) ↗"}
-      </button>
+            <div style="width:100%;display:flex;flex-direction:column;gap:8px">
+              <button class="btn-glass" id="modalRefreshVkBtn" style="width:100%;border-radius:14px;padding:11px">
+                ${SVG.refresh}<span>Обновить медиатеку VK</span>
+              </button>
+              <button class="btn-glass" id="modalSwitchVkBtn" style="width:100%;border-radius:14px;padding:11px">
+                ${SVG.user}<span>Сменить аккаунт ВКонтакте</span>
+              </button>
+              <button class="btn-danger-soft" id="modalLogoutVkBtn" style="width:100%;border-radius:14px;padding:12px">
+                ${SVG.logout}<span>Выйти из аккаунта</span>
+              </button>
+            </div>
+          `
+          : `
+            <img src="/assets/logo.png" alt="RuzTune" style="width:64px;height:64px;object-fit:contain;filter:drop-shadow(0 8px 22px rgba(var(--accent-rgb),0.35))" />
 
-      <div style="display:flex;align-items:center;gap:7px;font-size:12px;color:var(--text-muted)">
-        <span style="color:var(--accent);display:inline-flex">${SVG.shield}</span>
-        <span>${state.isDesktop ? "Откроется окно VK ID — после входа аккаунт подключится автоматически" : "Данные авторизации хранятся только локально"}</span>
-      </div>
+            <div style="text-align:center">
+              <h2 style="font-size:24px;font-weight:800;letter-spacing:-0.03em">Вход в ВКонтакте</h2>
+              <p style="font-size:13px;color:var(--text-secondary);margin-top:6px;line-height:1.45">
+                Войдите через официальный VK ID (Маруся) или по API-токену — RuzTune загрузит всю вашу музыку, плейлисты и Микс дня.
+              </p>
+            </div>
+
+            <button class="btn-lime" id="vkDirectLoginBtn" style="width:100%;padding:13px;border-radius:15px;font-size:14.5px">
+              ${state.isDesktop ? "Войти через VK ID (Маруся)" : "Войти через VK ID (Маруся) ↗"}
+            </button>
+
+            <div style="display:flex;align-items:center;gap:7px;font-size:12px;color:var(--text-muted)">
+              <span style="color:var(--accent);display:inline-flex">${SVG.shield}</span>
+              <span>${state.isDesktop ? "Откроется окно VK ID — после входа аккаунт подключится автоматически" : "Данные авторизации хранятся только локально"}</span>
+            </div>
+          `
+      }
 
       ${state.vkError ? `<div class="error-box">${escapeHtml(state.vkError)}</div>` : ""}
 
@@ -3242,7 +3610,7 @@ function renderVkModal() {
         <div class="token-acc-hdr" id="vkTokenAccHdr">
           <span style="display:inline-flex;align-items:center;gap:8px">
             <span style="color:var(--accent);display:inline-flex">${SVG.key}</span>
-            <span>Войти по API-токену</span>
+            <span>${isLoggedIn ? "Войти по другому API-токену" : "Войти по API-токену"}</span>
           </span>
           <span style="color:var(--text-secondary)">${state.vkTokenTabOpen ? "⌃" : "⌄"}</span>
         </div>
@@ -3250,7 +3618,7 @@ function renderVkModal() {
         ${
           state.vkTokenTabOpen
             ? `
-              <input class="ios-input" id="vkTokenInput" type="password" placeholder="Вставьте access_token или ссылку после входа..." value="${escapeHtml(state.vkToken)}" />
+              <input class="ios-input" id="vkTokenInput" type="password" placeholder="Вставьте access_token или ссылку после входа..." value="${isLoggedIn ? "" : escapeHtml(state.vkToken)}" />
               <button class="btn-glass" id="vkTokenSubmitBtn" style="width:100%;border-radius:13px;padding:11px" ${state.vkConnecting ? "disabled" : ""}>
                 ${state.vkConnecting ? escapeHtml(state.vkStatusText || "Подключение...") : "Подключить по токену"}
               </button>
@@ -3266,13 +3634,38 @@ function renderVkModal() {
     renderVkModal();
   });
 
-  document.getElementById("vkDirectLoginBtn").addEventListener("click", async () => {
+  document.getElementById("modalRefreshVkBtn")?.addEventListener("click", () => {
+    if (state.vkToken) {
+      state.vkModalOpen = false;
+      renderVkModal();
+      showToast("Обновляем медиатеку VK...", 0);
+      connectVkWithToken(state.vkToken, false);
+    }
+  });
+
+  document.getElementById("modalLogoutVkBtn")?.addEventListener("click", () => {
+    disconnectVk(false);
+  });
+
+  document.getElementById("modalSwitchVkBtn")?.addEventListener("click", async () => {
+    await disconnectVk(true);
+    if (state.isDesktop || window.__RUZTUNE_PLATFORM__?.mobile) {
+      await api.openNativeVkLogin().catch(() => {});
+      showToast("Выберите другой аккаунт в окне VK ID");
+    } else {
+      state.vkModalOpen = true;
+      state.vkTokenTabOpen = false;
+      renderVkModal();
+    }
+  });
+
+  document.getElementById("vkDirectLoginBtn")?.addEventListener("click", async () => {
     if (state.isDesktop || window.__RUZTUNE_PLATFORM__?.mobile) {
       await api.openNativeVkLogin().catch(() => {});
       showToast("Открыто окно VK ID (Маруся) — войдите в свой аккаунт");
     } else {
       window.open(
-        "https://oauth.vk.com/authorize?client_id=6463690&display=page&redirect_uri=https://oauth.vk.com/blank.html&scope=audio,offline&response_type=token&v=5.131",
+        "https://oauth.vk.com/authorize?client_id=6463690&display=page&redirect_uri=https://oauth.vk.com/blank.html&scope=audio,offline&response_type=token&revoke=1&v=5.131",
         "_blank",
         "noopener,noreferrer"
       );
@@ -3300,25 +3693,144 @@ function renderPlaylistModal() {
     wrap.classList.remove("open");
     wrap.setAttribute("aria-hidden", "true");
     wrap.innerHTML = "";
+    state.playlistModalCreatedLink = "";
+    state.playlistModalCreatedTitle = "";
+    state.playlistModalCreatedId = "";
+    state.playlistModalBusy = false;
     return;
   }
   wrap.classList.add("open");
   wrap.setAttribute("aria-hidden", "false");
+  const isSharedMode = state.playlistModalMode === "shared";
+
   wrap.innerHTML = `
-    <div class="ios-modal" role="dialog" aria-modal="true" style="max-width:400px">
+    <div class="ios-modal" role="dialog" aria-modal="true" style="max-width:440px">
       <button class="modal-close-btn" id="closePlModalBtn">${SVG.close}</button>
-      <h2 style="font-size:20px;font-weight:800">Новый плейлист</h2>
-      <input class="ios-input" id="newPlNameInput" type="text" placeholder="Название плейлиста..." autofocus />
-      <button class="btn-lime" id="confirmCreatePlBtn" style="width:100%;border-radius:14px">Создать</button>
+
+      ${
+        state.playlistModalCreatedLink
+          ? `
+            <div style="text-align:center">
+              <div class="ios-eyebrow">ОБЩАЯ ПАПКА СОЗДАНА</div>
+              <h2 style="font-size:21px;font-weight:800">${escapeHtml(state.playlistModalCreatedTitle)}</h2>
+              <p style="font-size:12.5px;color:var(--text-secondary);margin-top:6px;line-height:1.45">
+                Отправьте эту ссылку друзьям — они вставят её в RuzTune и сразу увидят все треки в папке (подгружаются из VK).
+              </p>
+            </div>
+            <div class="share-link-box">
+              <input class="share-link-input" id="createdShareLinkInput" type="text" readonly value="${escapeHtml(state.playlistModalCreatedLink)}" />
+              <button class="btn-lime" id="copyCreatedLinkBtn" style="padding:8px 14px;font-size:12.5px">${SVG.copy}<span>Копировать</span></button>
+            </div>
+            <button class="btn-glass" id="openCreatedSharedBtn" style="width:100%;border-radius:14px">Открыть папку</button>
+          `
+          : `
+            <div style="text-align:center">
+              <h2 style="font-size:20px;font-weight:800">Новая папка / плейлист</h2>
+              <p style="font-size:12px;color:var(--text-secondary);margin-top:4px">
+                Создайте личный плейлист или общую папку для 2+ человек
+              </p>
+            </div>
+
+            <div class="ios-segmented" style="width:100%">
+              <button class="seg-btn ${!isSharedMode ? "active" : ""}" id="plModeLocalBtn" type="button">Личная</button>
+              <button class="seg-btn ${isSharedMode ? "active" : ""}" id="plModeSharedBtn" type="button">Общая (2+ чел.)</button>
+            </div>
+
+            <input class="ios-input" id="newPlNameInput" type="text" placeholder="${isSharedMode ? "Название общей папки..." : "Название плейлиста..."}" autofocus />
+
+            ${
+              isSharedMode
+                ? `<p style="font-size:11.5px;color:var(--text-secondary);text-align:center;line-height:1.4">
+                     После создания появится ссылка-приглашение. Все треки подгружаются из VK — новый участник сразу увидит добавленные ранее песни.
+                   </p>`
+                : ""
+            }
+
+            <button class="btn-lime" id="confirmCreatePlBtn" style="width:100%;border-radius:14px" ${state.playlistModalBusy ? "disabled" : ""}>
+              ${state.playlistModalBusy ? "Создаём..." : isSharedMode ? "Создать общую папку" : "Создать плейлист"}
+            </button>
+
+            <div class="modal-divider">или присоединиться к общей папке</div>
+
+            <div style="width:100%;display:flex;flex-direction:column;gap:8px">
+              <input class="ios-input" id="joinSharedLinkInput" type="text" placeholder="Вставьте ссылку или код папки другого человека..." />
+              <button class="btn-glass" id="confirmJoinSharedBtn" style="width:100%;border-radius:14px" ${state.playlistModalBusy ? "disabled" : ""}>
+                ${SVG.users}<span>Присоединиться по ссылке</span>
+              </button>
+            </div>
+          `
+      }
     </div>
   `;
+
   document.getElementById("closePlModalBtn").addEventListener("click", () => {
     state.playlistModalOpen = false;
     renderPlaylistModal();
   });
-  const submit = async () => {
+
+  document.getElementById("copyCreatedLinkBtn")?.addEventListener("click", async () => {
+    const ok = await copyTextToClipboard(state.playlistModalCreatedLink);
+    showToast(ok ? "Ссылка на общую папку скопирована!" : "Скопируйте ссылку из поля");
+  });
+
+  document.getElementById("openCreatedSharedBtn")?.addEventListener("click", () => {
+    const plId = state.playlistModalCreatedId;
+    state.playlistModalOpen = false;
+    renderPlaylistModal();
+    if (plId) openPlaylist(plId);
+  });
+
+  document.getElementById("plModeLocalBtn")?.addEventListener("click", () => {
+    state.playlistModalMode = "local";
+    renderPlaylistModal();
+  });
+  document.getElementById("plModeSharedBtn")?.addEventListener("click", () => {
+    state.playlistModalMode = "shared";
+    renderPlaylistModal();
+  });
+
+  const submitCreate = async () => {
+    if (state.playlistModalBusy) return;
     const title = (document.getElementById("newPlNameInput")?.value || "").trim();
-    if (!title) return;
+    if (!title) {
+      showToast("Введите название папки");
+      return;
+    }
+    if (state.playlistModalMode === "shared") {
+      state.playlistModalBusy = true;
+      renderPlaylistModal();
+      try {
+        const res = await api.createSharedFolder(title, getCurrentUserLabel(), []);
+        const folder = res.folder;
+        const shareUrl = res.shareUrl || `https://ruzzik-off.github.io/ruztune/?folder=${folder.id}`;
+        const newPl = {
+          id: `shared_${folder.id}`,
+          sharedId: folder.id,
+          title: folder.title || title,
+          source: "shared",
+          shareUrl,
+          members: folder.members || [getCurrentUserLabel()],
+          trackCount: 0,
+          trackIds: [],
+        };
+        state.customPlaylists.unshift(newPl);
+        state.sharedFolderTracks[newPl.id] = [];
+        await api.saveCustomPlaylists(state.customPlaylists).catch(() => {});
+        state.playlistModalBusy = false;
+        state.playlistModalCreatedLink = shareUrl;
+        state.playlistModalCreatedTitle = newPl.title;
+        state.playlistModalCreatedId = newPl.id;
+        renderPlaylistModal();
+        renderApp(false);
+        showToast(`Общая папка «${newPl.title}» создана!`);
+      } catch (err) {
+        state.playlistModalBusy = false;
+        renderPlaylistModal();
+        showToast(`Ошибка создания общей папки: ${err.message}`);
+      }
+      return;
+    }
+
     state.customPlaylists.unshift({ id: `pl_${Date.now()}`, title, trackIds: [], source: "local" });
     await api.saveCustomPlaylists(state.customPlaylists).catch(() => {});
     state.playlistModalOpen = false;
@@ -3326,8 +3838,130 @@ function renderPlaylistModal() {
     renderApp(false);
     showToast(`Плейлист «${title}» создан`);
   };
-  document.getElementById("confirmCreatePlBtn").addEventListener("click", submit);
-  document.getElementById("newPlNameInput").addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
+
+  const submitJoin = async () => {
+    if (state.playlistModalBusy) return;
+    const link = (document.getElementById("joinSharedLinkInput")?.value || "").trim();
+    if (!link) {
+      showToast("Вставьте ссылку или код общей папки");
+      return;
+    }
+    state.playlistModalBusy = true;
+    renderPlaylistModal();
+    try {
+      const res = await api.joinSharedFolder(link, getCurrentUserLabel(), state.vkToken || "");
+      const folder = res.folder;
+      const plId = `shared_${folder.id}`;
+      const shareUrl = res.shareUrl || `https://ruzzik-off.github.io/ruztune/?folder=${folder.id}`;
+      const resolved = dedupeTracks(res.tracks || []);
+      let existing = state.customPlaylists.find((p) => p.id === plId || p.sharedId === folder.id);
+      if (existing) {
+        existing.title = folder.title || existing.title;
+        existing.members = folder.members || existing.members || [];
+        existing.trackCount = resolved.length;
+        existing.shareUrl = shareUrl;
+      } else {
+        existing = {
+          id: plId,
+          sharedId: folder.id,
+          title: folder.title || "Общая папка",
+          source: "shared",
+          shareUrl,
+          members: folder.members || [],
+          trackCount: resolved.length,
+          trackIds: [],
+        };
+        state.customPlaylists.unshift(existing);
+      }
+      state.sharedFolderTracks[existing.id] = resolved;
+      await api.saveCustomPlaylists(state.customPlaylists).catch(() => {});
+      state.playlistModalBusy = false;
+      state.playlistModalOpen = false;
+      renderPlaylistModal();
+      state.activeMixView = null;
+      state.activePlaylistId = existing.id;
+      state.tab = "library";
+      state.renderedTrackLimit = 90;
+      renderApp(true);
+      showToast(`Вы присоединились к «${existing.title}» (${resolved.length} трек.)`, 4000);
+    } catch (err) {
+      state.playlistModalBusy = false;
+      renderPlaylistModal();
+      showToast(`Не удалось присоединиться: ${err.message}`);
+    }
+  };
+
+  document.getElementById("confirmCreatePlBtn")?.addEventListener("click", submitCreate);
+  document.getElementById("newPlNameInput")?.addEventListener("keydown", (e) => { if (e.key === "Enter") submitCreate(); });
+  document.getElementById("confirmJoinSharedBtn")?.addEventListener("click", submitJoin);
+  document.getElementById("joinSharedLinkInput")?.addEventListener("keydown", (e) => { if (e.key === "Enter") submitJoin(); });
+}
+
+function renderShareFolderModal() {
+  const wrap = document.getElementById("shareFolderModalBackdrop");
+  if (!wrap) return;
+  if (!state.shareFolderModalPlId) {
+    wrap.classList.remove("open");
+    wrap.setAttribute("aria-hidden", "true");
+    wrap.innerHTML = "";
+    return;
+  }
+  const pl = state.customPlaylists.find((p) => p.id === state.shareFolderModalPlId);
+  if (!pl || pl.source !== "shared" || !pl.sharedId) {
+    state.shareFolderModalPlId = null;
+    wrap.classList.remove("open");
+    wrap.setAttribute("aria-hidden", "true");
+    wrap.innerHTML = "";
+    return;
+  }
+  const shareUrl = pl.shareUrl || `https://ruzzik-off.github.io/ruztune/?folder=${pl.sharedId}`;
+  const members = pl.members || [];
+  wrap.classList.add("open");
+  wrap.setAttribute("aria-hidden", "false");
+  wrap.innerHTML = `
+    <div class="ios-modal" role="dialog" aria-modal="true" style="max-width:440px">
+      <button class="modal-close-btn" id="closeShareFolderBtn">${SVG.close}</button>
+      <div style="text-align:center">
+        <div class="ios-eyebrow">ОБЩАЯ ПАПКА • ПРИГЛАСИТЬ</div>
+        <h2 style="font-size:21px;font-weight:800">${escapeHtml(pl.title)}</h2>
+        <p style="font-size:12.5px;color:var(--text-secondary);margin-top:5px;line-height:1.45">
+          Скопируйте ссылку и отправьте друзьям. После вставки в RuzTune они сразу увидят все добавленные треки и смогут добавлять свои.
+        </p>
+      </div>
+
+      <div class="share-link-box">
+        <input class="share-link-input" id="shareFolderLinkInput" type="text" readonly value="${escapeHtml(shareUrl)}" />
+        <button class="btn-lime" id="copyShareFolderBtn" style="padding:8px 14px;font-size:12.5px">${SVG.copy}<span>Копировать</span></button>
+      </div>
+
+      <div style="width:100%;display:flex;align-items:center;justify-content:space-between;font-size:12px;color:var(--text-secondary);padding:0 4px">
+        <span>Код папки: <strong style="color:var(--text-primary);font-family:ui-monospace,monospace">${escapeHtml(pl.sharedId)}</strong></span>
+        <button class="btn-glass" id="copyShareCodeBtn" style="padding:5px 11px;font-size:11.5px;min-height:30px">Код</button>
+      </div>
+
+      ${
+        members.length > 0
+          ? `<div style="width:100%;padding:12px 14px;border-radius:14px;background:var(--bg-elevated);border:1px solid var(--border)">
+               <div style="font-size:11px;font-weight:700;letter-spacing:0.06em;color:var(--text-muted);text-transform:uppercase;margin-bottom:6px">Участники (${members.length})</div>
+               <div style="font-size:13px;color:var(--text-primary);line-height:1.5">${members.map((m) => escapeHtml(m)).join(" • ")}</div>
+             </div>`
+          : ""
+      }
+    </div>
+  `;
+
+  document.getElementById("closeShareFolderBtn")?.addEventListener("click", () => {
+    state.shareFolderModalPlId = null;
+    renderShareFolderModal();
+  });
+  document.getElementById("copyShareFolderBtn")?.addEventListener("click", async () => {
+    const ok = await copyTextToClipboard(shareUrl);
+    showToast(ok ? "Ссылка скопирована!" : "Скопируйте ссылку вручную");
+  });
+  document.getElementById("copyShareCodeBtn")?.addEventListener("click", async () => {
+    const ok = await copyTextToClipboard(pl.sharedId);
+    showToast(ok ? `Код ${pl.sharedId} скопирован!` : "Скопируйте код вручную");
+  });
 }
 
 function renderAddToPlaylistModal() {
@@ -3376,8 +4010,13 @@ function renderAddToPlaylistModal() {
             ? `<div style="font-size:12.5px;color:var(--text-muted);text-align:center;padding:10px">Создайте свой первый плейлист ниже</div>`
             : state.customPlaylists
                 .map((pl) => {
-                  const has = (pl.trackIds || []).includes(track.id);
-                  return `<div class="hotkey-row" data-toggle-track-pl="${pl.id}"><span>${escapeHtml(pl.title)} (${(pl.trackIds || []).length})</span><span class="hotkey-kbd">${has ? "✓ В плейлисте" : "+ Добавить"}</span></div>`;
+                  const isShared = pl.source === "shared";
+                  const sharedList = isShared ? (state.sharedFolderTracks[pl.id] || []) : [];
+                  const has = isShared
+                    ? sharedList.some((t) => t.id === track.id || (trackNormKey(t) && trackNormKey(t) === trackNormKey(track)))
+                    : (pl.trackIds || []).includes(track.id);
+                  const cnt = isShared ? (sharedList.length || pl.trackCount || 0) : (pl.trackIds || []).length;
+                  return `<div class="hotkey-row" data-toggle-track-pl="${pl.id}"><span style="display:inline-flex;align-items:center;gap:6px">${isShared ? SVG.users : SVG.folder}<span>${escapeHtml(pl.title)} (${cnt})</span></span><span class="hotkey-kbd">${has ? "✓ В папке" : "+ Добавить"}</span></div>`;
                 })
                 .join("")
         }
@@ -3400,6 +4039,39 @@ function renderAddToPlaylistModal() {
     row.addEventListener("click", async () => {
       const pl = state.customPlaylists.find((p) => p.id === row.getAttribute("data-toggle-track-pl"));
       if (!pl) return;
+      if (pl.source === "shared" && pl.sharedId) {
+        if (!track.vkOwnerId && !track.vkAudioId && track.source === "local") {
+          showToast("В общую папку можно добавлять треки из VK Музыки");
+          return;
+        }
+        const sharedList = state.sharedFolderTracks[pl.id] || [];
+        const existing = sharedList.find((t) => t.id === track.id || (trackNormKey(t) && trackNormKey(t) === trackNormKey(track)));
+        try {
+          if (existing) {
+            const key = existing.sharedKey || (existing.vkOwnerId && existing.vkAudioId ? `vk_${existing.vkOwnerId}_${existing.vkAudioId}` : existing.id);
+            const res = await api.removeSharedFolderTrack(pl.sharedId, key);
+            state.sharedFolderTracks[pl.id] = sharedList.filter((t) => t !== existing);
+            if (res.folder) pl.trackCount = (res.folder.tracks || []).length;
+            showToast(`Убрано из общей папки «${pl.title}»`);
+          } else {
+            const meta = toSharedTrackMeta(track);
+            const res = await api.addSharedFolderTrack(pl.sharedId, meta, getCurrentUserLabel());
+            state.sharedFolderTracks[pl.id] = [{ ...track, sharedKey: meta.key, addedBy: getCurrentUserLabel() }, ...sharedList];
+            if (res.folder) {
+              pl.trackCount = (res.folder.tracks || []).length;
+              pl.members = res.folder.members || pl.members || [];
+            }
+            showToast(`Добавлено в общую папку «${pl.title}» (увидят все участники)`);
+          }
+          await api.saveCustomPlaylists(state.customPlaylists).catch(() => {});
+          renderAddToPlaylistModal();
+          if (state.activePlaylistId === pl.id) renderApp(false);
+        } catch (err) {
+          showToast(`Ошибка синхронизации: ${err.message}`);
+        }
+        return;
+      }
+
       const list = pl.trackIds || [];
       if (list.includes(track.id)) {
         pl.trackIds = list.filter((id) => id !== track.id);
@@ -3551,13 +4223,423 @@ function renderMixPrefsModal() {
   });
 }
 
-// ===== Main Render & Event Binding =====
+// ===== Main Render (Flicker-Free Persistent Slots + Progressive Track List) =====
+let trackListObserver = null;
+let lastTopBarAuthKey = null;
+
+function ensureLayoutSlots() {
+  const shell = document.getElementById("appShell");
+  if (!document.getElementById("viewSlot")) {
+    shell.innerHTML = `
+      <div id="topbarSlot" class="layout-slot"></div>
+      <div class="ios-body">
+        <div id="sidebarSlot" class="layout-slot"></div>
+        <div id="viewSlot" class="layout-slot"></div>
+      </div>
+      <div id="dockSlot" class="layout-slot"></div>
+    `;
+  }
+}
+
+function appendMoreTrackRows() {
+  const listEl = document.getElementById("activeTrackList");
+  const sentinel = document.getElementById("trackListSentinel");
+  if (!listEl || !sentinel) return;
+  const full = getDisplayedTracks();
+  const offset = Number(sentinel.getAttribute("data-next-offset") || 0);
+  if (offset >= full.length) {
+    sentinel.remove();
+    return;
+  }
+  const activeCustomPl = state.customPlaylists.find((p) => p.id === state.activePlaylistId);
+  const isSharedPl = Boolean(activeCustomPl && activeCustomPl.source === "shared");
+  const activeMix = state.activeMixView;
+  const opts = {
+    isCustomPl: Boolean(activeCustomPl && !isSharedPl),
+    isSharedPl,
+    allowDelete: !activeMix,
+    fromMix: Boolean(activeMix),
+  };
+  const nextChunk = full.slice(offset, offset + 100);
+  const frag = document.createElement("div");
+  frag.innerHTML = nextChunk.map((t, i) => renderSingleTrackRowHtml(t, offset + i, opts)).join("");
+  while (frag.firstElementChild) listEl.appendChild(frag.firstElementChild);
+
+  const newOffset = offset + nextChunk.length;
+  state.renderedTrackLimit = Math.max(state.renderedTrackLimit, newOffset);
+  if (newOffset >= full.length) {
+    sentinel.remove();
+    if (trackListObserver) {
+      trackListObserver.disconnect();
+      trackListObserver = null;
+    }
+  } else {
+    sentinel.setAttribute("data-next-offset", String(newOffset));
+    const btn = sentinel.querySelector("#loadMoreTracksBtn");
+    if (btn) btn.textContent = `Показать ещё (${full.length - newOffset})`;
+  }
+}
+
+function attachTrackListObserver() {
+  if (trackListObserver) {
+    trackListObserver.disconnect();
+    trackListObserver = null;
+  }
+  const sentinel = document.getElementById("trackListSentinel");
+  if (!sentinel) return;
+  sentinel.querySelector("#loadMoreTracksBtn")?.addEventListener("click", appendMoreTrackRows);
+  const scrollRoot = document.querySelector("#viewSlot .glass-panel") || null;
+  if ("IntersectionObserver" in window) {
+    trackListObserver = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) appendMoreTrackRows();
+      },
+      { root: scrollRoot, rootMargin: "420px 0px" }
+    );
+    trackListObserver.observe(sentinel);
+  }
+}
+
+function bindTopBarEvents() {
+  const topSlot = document.getElementById("topbarSlot");
+  if (!topSlot) return;
+
+  topSlot.querySelectorAll("[data-tab]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const nxt = el.getAttribute("data-tab");
+      const sameCleanTab = state.tab === nxt && !state.activePlaylistId && !state.activeMixView;
+      if (sameCleanTab) return;
+      state.tab = nxt;
+      state.activePlaylistId = null;
+      state.activeMixView = null;
+      state.colorWheelOpen = false;
+      state.recordingHotkey = null;
+      state.renderedTrackLimit = 90;
+      if (nxt === "collections") {
+        if (state.radioStations.length === 0) loadRadioStations();
+        if (!state.mixes) loadDailyMixes(false);
+      }
+      renderApp(true);
+    });
+  });
+
+  topSlot.querySelector("#toggleSidebarBtn")?.addEventListener("click", () => {
+    state.sidebarCollapsed = !state.sidebarCollapsed;
+    renderSidebarSlot();
+  });
+
+  topSlot.querySelector("#topUserBtn")?.addEventListener("click", () => {
+    state.vkModalOpen = true;
+    state.vkError = "";
+    renderVkModal();
+  });
+
+  const gSearch = topSlot.querySelector("#globalSearchInput");
+  if (gSearch) {
+    gSearch.addEventListener("input", () => {
+      const val = gSearch.value;
+      state.searchQuery = val;
+      topSlot.querySelector("#clearGlobalSearchBtn")?.classList.toggle("hidden", !val.length);
+      const mInp = document.getElementById("musicSearchInput");
+      if (mInp && mInp.value !== val) mInp.value = val;
+      if (state.tab !== "search") {
+        state.tab = "search";
+        renderApp(false);
+      } else {
+        updateSearchResultsInPlace();
+      }
+      clearTimeout(vkSearchTimer);
+      vkSearchTimer = setTimeout(() => performMusicSearch(val), 360);
+    });
+  }
+  topSlot.querySelector("#clearGlobalSearchBtn")?.addEventListener("click", () => {
+    state.searchQuery = "";
+    state.vkSearchResults = [];
+    state.vkSearching = false;
+    const gInp = topSlot.querySelector("#globalSearchInput");
+    const mInp = document.getElementById("musicSearchInput");
+    if (gInp) { gInp.value = ""; gInp.focus(); }
+    if (mInp) mInp.value = "";
+    topSlot.querySelector("#clearGlobalSearchBtn")?.classList.add("hidden");
+    updateSearchResultsInPlace();
+  });
+}
+
+function syncTopBarActiveState() {
+  const topSlot = document.getElementById("topbarSlot");
+  if (!topSlot) return;
+  const authKey = state.vkUser ? `${state.vkUser.id}|${getVkFirstName(state.vkUser)}|${state.vkUser.photo || ""}` : "anon";
+  if (!topSlot.firstElementChild || lastTopBarAuthKey !== authKey) {
+    lastTopBarAuthKey = authKey;
+    topSlot.innerHTML = renderTopBar();
+    bindTopBarEvents();
+    return;
+  }
+  topSlot.querySelectorAll(".ftab[data-tab]").forEach((b) => {
+    b.classList.toggle("active", b.getAttribute("data-tab") === state.tab);
+  });
+  topSlot.querySelectorAll(".icon-glass-btn[data-tab]").forEach((b) => {
+    b.classList.toggle("active", b.getAttribute("data-tab") === state.tab);
+  });
+  const gInp = topSlot.querySelector("#globalSearchInput");
+  if (gInp && document.activeElement !== gInp && gInp.value !== state.searchQuery) {
+    gInp.value = state.searchQuery;
+  }
+  topSlot.querySelector("#clearGlobalSearchBtn")?.classList.toggle("hidden", !state.searchQuery.length);
+}
+
+function renderSidebarSlot() {
+  const sbSlot = document.getElementById("sidebarSlot");
+  if (!sbSlot) return;
+  const prevPlScroll = sbSlot.querySelector(".sb-pl-collapsible")?.scrollTop || 0;
+  const prevSbScroll = sbSlot.querySelector(".ios-sidebar")?.scrollTop || 0;
+  sbSlot.innerHTML = renderSidebar();
+  if (prevPlScroll) {
+    const plEl = sbSlot.querySelector(".sb-pl-collapsible");
+    if (plEl) plEl.scrollTop = prevPlScroll;
+  }
+  if (prevSbScroll) {
+    const sbEl = sbSlot.querySelector(".ios-sidebar");
+    if (sbEl) sbEl.scrollTop = prevSbScroll;
+  }
+  bindSidebarEvents(sbSlot);
+}
+
+function bindSidebarEvents(sbSlot) {
+  sbSlot.querySelectorAll("[data-tab]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const nxt = el.getAttribute("data-tab");
+      state.tab = nxt;
+      state.activePlaylistId = null;
+      state.activeMixView = null;
+      state.colorWheelOpen = false;
+      state.recordingHotkey = null;
+      state.renderedTrackLimit = 90;
+      if (nxt === "collections") {
+        if (state.radioStations.length === 0) loadRadioStations();
+        if (!state.mixes) loadDailyMixes(false);
+      }
+      renderApp(true);
+    });
+  });
+  sbSlot.querySelector("#togglePlaylistsCollapseBtn")?.addEventListener("click", (e) => {
+    if (e.target.closest("#sbCreatePlBtn")) return;
+    state.settings.playlistsCollapsed = !state.settings.playlistsCollapsed;
+    persistSettings(true);
+    renderSidebarSlot();
+  });
+  sbSlot.querySelector("#sbCreatePlBtn")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    state.playlistModalOpen = true;
+    renderPlaylistModal();
+  });
+  sbSlot.querySelector("#sbVkCard")?.addEventListener("click", () => {
+    state.vkModalOpen = true;
+    state.vkError = "";
+    renderVkModal();
+  });
+  sbSlot.querySelectorAll("[data-sb-filter]").forEach((el) => {
+    el.addEventListener("click", () => {
+      state.tab = "library";
+      state.activePlaylistId = null;
+      state.activeMixView = null;
+      state.filter = el.getAttribute("data-sb-filter");
+      state.renderedTrackLimit = 90;
+      renderApp(true);
+    });
+  });
+  sbSlot.querySelectorAll("[data-open-pl]").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      if (e.target.closest("[data-del-pl]")) return;
+      openPlaylist(el.getAttribute("data-open-pl"));
+    });
+  });
+}
+
+function renderDockSlot() {
+  const dockSlot = document.getElementById("dockSlot");
+  if (!dockSlot) return;
+  dockSlot.innerHTML = renderPlayerDock();
+  bindDockEvents(dockSlot);
+}
+
+function bindDockEvents(dockSlot) {
+  dockSlot.querySelectorAll("[data-like-track]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const tr = getAllTracksMap().get(btn.getAttribute("data-like-track")) || state.currentItem;
+      if (tr) toggleFavorite(tr);
+    });
+  });
+  dockSlot.querySelectorAll("[data-add-pl-track]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      state.addToPlTrackId = btn.getAttribute("data-add-pl-track");
+      renderAddToPlaylistModal();
+    });
+  });
+  dockSlot.querySelectorAll("[data-del-track]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const tr = getAllTracksMap().get(btn.getAttribute("data-del-track"));
+      if (tr) handleDeleteTrack(tr);
+    });
+  });
+  dockSlot.querySelector("#dockVkToggleBtn")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (state.currentItem) toggleTrackInVk(state.currentItem);
+  });
+  dockSlot.querySelector("#mobVkToggleBtn")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (state.currentItem) toggleTrackInVk(state.currentItem);
+  });
+  dockSlot.querySelector("#mobPlayPauseBtn")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    togglePlayPause();
+  });
+  dockSlot.querySelector("#mobNextBtn")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    playNext(false);
+  });
+  dockSlot.querySelector("#playerIslandDock")?.addEventListener("click", (e) => {
+    if (!mobileLayout()) return;
+    if (e.target.closest("button, input")) return;
+    openMobileFullPlayer();
+  });
+
+  dockSlot.querySelector("#btnPlayPause")?.addEventListener("click", () => togglePlayPause());
+  dockSlot.querySelector("#btnNext")?.addEventListener("click", () => playNext(false));
+  dockSlot.querySelector("#btnPrev")?.addEventListener("click", () => playPrev());
+  dockSlot.querySelector("#btnShuffle")?.addEventListener("click", () => {
+    state.settings.shuffle = !state.settings.shuffle;
+    persistSettings(true);
+    updatePlaybackUIOnly();
+  });
+  dockSlot.querySelector("#btnRepeat")?.addEventListener("click", () => {
+    const order = ["off", "all", "one"];
+    state.settings.repeat = order[(order.indexOf(state.settings.repeat) + 1) % order.length];
+    persistSettings(true);
+    updatePlaybackUIOnly();
+    showToast(state.settings.repeat === "off" ? "Повтор выключен" : state.settings.repeat === "all" ? "Повтор списка" : "Повтор одного трека");
+  });
+
+  const seek = dockSlot.querySelector("#seekSlider");
+  if (seek) seek.addEventListener("input", () => { if (state.duration > 0) audioEl.currentTime = (Number(seek.value) / 100) * state.duration; });
+
+  const vol = dockSlot.querySelector("#volSlider");
+  if (vol) {
+    vol.addEventListener("input", () => {
+      const v = Number(vol.value);
+      state.settings.volume = v;
+      state.muted = v === 0;
+      audioEl.volume = v;
+      persistSettings(false);
+    });
+  }
+  dockSlot.querySelector("#btnMute")?.addEventListener("click", () => {
+    state.muted = !state.muted;
+    audioEl.volume = state.muted ? 0 : state.settings.volume;
+    renderDockSlot();
+  });
+}
+
+// Fast, zero-flicker update when playing/pausing/switching/liking tracks — NEVER destroys the track list or covers!
+function updatePlaybackUIOnly() {
+  ensureLayoutSlots();
+  renderDockSlot();
+  renderWebFloatingHud();
+  if (state.fullPlayerOpen) renderMobileFullPlayer();
+
+  const cur = state.currentItem;
+  const curId = cur && !cur.isRadio ? cur.id : null;
+  const curRadioId = cur && cur.isRadio ? cur.id : null;
+
+  // Patch active row classes, eq waves, heart & VK icons in place (0 DOM teardown!)
+  document.querySelectorAll("#viewSlot .track-row[data-play-track]").forEach((row) => {
+    const id = row.getAttribute("data-play-track");
+    const isCur = Boolean(curId && id === curId);
+    const wasCur = row.classList.contains("is-playing");
+    if (isCur !== wasCur || isCur) {
+      row.classList.toggle("is-playing", isCur);
+      const idxEl = row.querySelector(".tr-idx");
+      if (idxEl) {
+        idxEl.innerHTML = isCur ? renderEqWaves(state.isPlaying) : (row.getAttribute("data-row-num") || "");
+      }
+    }
+    const likeBtn = row.querySelector("[data-like-track]");
+    if (likeBtn) {
+      const tr = getAllTracksMap().get(id);
+      const liked = tr ? isTrackLiked(tr) : state.likedIds.has(id);
+      if (likeBtn.classList.contains("liked") !== liked) {
+        likeBtn.classList.toggle("liked", liked);
+        likeBtn.innerHTML = liked ? SVG.heartFill : SVG.heart;
+        likeBtn.title = liked ? "Убрать из избранного" : "В избранное";
+      }
+    }
+    const addBtn = row.querySelector("[data-add-pl-track]");
+    if (addBtn) {
+      const tr = getAllTracksMap().get(id);
+      const inVk = Boolean(tr && findMyVkTrack(tr));
+      if (addBtn.classList.contains("liked") !== inVk) {
+        addBtn.classList.toggle("liked", inVk);
+      }
+    }
+  });
+
+  // Patch radio cards in place
+  document.querySelectorAll("#viewSlot .radio-card[data-play-radio]").forEach((card) => {
+    const id = card.getAttribute("data-play-radio");
+    card.classList.toggle("is-playing", Boolean(curRadioId && id === curRadioId));
+  });
+
+  // Patch right Now Playing pane in place on desktop without touching the track list
+  const oldNp = document.querySelector("#viewSlot .np-pane");
+  if (oldNp && !mobileLayout()) {
+    const queue = state.tab === "search" ? getCombinedSearchTracks() : getDisplayedTracks();
+    const tmp = document.createElement("div");
+    tmp.innerHTML = renderRightNowPlayingPane(queue);
+    const nextNp = tmp.firstElementChild;
+    if (nextNp) {
+      oldNp.replaceWith(nextNp);
+      nextNp.querySelectorAll("[data-dl-track]").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const tr = getAllTracksMap().get(btn.getAttribute("data-dl-track"));
+          if (tr) downloadTrackToPC(tr);
+        });
+      });
+      nextNp.querySelectorAll("[data-play-track]").forEach((el) => {
+        el.addEventListener("click", () => {
+          const id = el.getAttribute("data-play-track");
+          const tr = queue.find((t) => t.id === id) || getAllTracksMap().get(id);
+          if (tr) playTrack(tr, queue, Boolean(state.activeMixView));
+        });
+      });
+      nextNp.querySelectorAll("[data-play-radio]").forEach((el) => {
+        el.addEventListener("click", () => {
+          const st = state.radioStations.find((s) => s.id === el.getAttribute("data-play-radio"));
+          if (st) playRadioStation(st);
+        });
+      });
+    }
+  }
+
+  // Update liked chip / sidebar counts in place
+  const likedCount = getDeduplicatedLikedCount();
+  const sbLiked = document.querySelector('[data-sb-filter="liked"] .sb-count');
+  if (sbLiked) sbLiked.textContent = String(likedCount);
+  const chipLiked = document.querySelector('[data-filter="liked"]');
+  if (chipLiked) chipLiked.textContent = `Избранное (${likedCount})`;
+}
+
 function renderApp(animateView = false) {
   applyThemeTokens();
-  const shell = document.getElementById("appShell");
-  const prevPlScroll = shell.querySelector(".sb-pl-collapsible")?.scrollTop || 0;
-  const prevSbScroll = shell.querySelector(".ios-sidebar")?.scrollTop || 0;
-  const prevPanelScroll = !animateView ? (shell.querySelector(".glass-panel")?.scrollTop || 0) : 0;
+  ensureLayoutSlots();
+  syncTopBarActiveState();
+  renderSidebarSlot();
+
+  const viewSlot = document.getElementById("viewSlot");
+  const prevPanelScroll = !animateView ? (viewSlot.querySelector(".glass-panel")?.scrollTop || 0) : 0;
 
   let viewHtml = "";
   if (state.tab === "library") viewHtml = renderLibraryView(animateView);
@@ -3566,31 +4648,18 @@ function renderApp(animateView = false) {
   else if (state.tab === "playlists") viewHtml = renderPlaylistsView(animateView);
   else if (state.tab === "settings") viewHtml = renderSettingsView(animateView);
 
-  shell.innerHTML = `
-    ${renderTopBar()}
-    <div class="ios-body">
-      ${renderSidebar()}
-      ${viewHtml}
-    </div>
-    ${renderPlayerDock()}
-  `;
+  viewSlot.innerHTML = viewHtml;
 
-  if (prevPlScroll) {
-    const plEl = shell.querySelector(".sb-pl-collapsible");
-    if (plEl) plEl.scrollTop = prevPlScroll;
-  }
-  if (prevSbScroll) {
-    const sbEl = shell.querySelector(".ios-sidebar");
-    if (sbEl) sbEl.scrollTop = prevSbScroll;
-  }
   if (prevPanelScroll) {
-    const panelEl = shell.querySelector(".glass-panel");
+    const panelEl = viewSlot.querySelector(".glass-panel");
     if (panelEl) panelEl.scrollTop = prevPanelScroll;
   }
 
+  renderDockSlot();
   renderWebFloatingHud();
   if (state.fullPlayerOpen) renderMobileFullPlayer();
-  bindEvents();
+  bindViewEvents(viewSlot);
+  attachTrackListObserver();
 
   if (state.tab === "settings" && state.colorWheelOpen) {
     wheelController = mountColorWheel({
@@ -3618,71 +4687,11 @@ function renderApp(animateView = false) {
   }
 }
 
-function bindEvents() {
-  document.querySelectorAll("[data-tab]").forEach((el) => {
-    el.addEventListener("click", () => {
-      const nxt = el.getAttribute("data-tab");
-      state.tab = nxt;
-      state.activePlaylistId = null;
-      state.activeMixView = null;
-      state.colorWheelOpen = false;
-      state.recordingHotkey = null;
-      if (nxt === "collections") {
-        if (state.radioStations.length === 0) loadRadioStations();
-        if (!state.mixes) loadDailyMixes(false);
-      }
-      renderApp(true);
-    });
-  });
-
-  document.getElementById("toggleSidebarBtn")?.addEventListener("click", () => {
-    state.sidebarCollapsed = !state.sidebarCollapsed;
-    renderApp(false);
-  });
-
-  // Collapsible playlists header in left sidebar (Point 7)
-  document.getElementById("togglePlaylistsCollapseBtn")?.addEventListener("click", (e) => {
-    if (e.target.closest("#sbCreatePlBtn")) return;
-    state.settings.playlistsCollapsed = !state.settings.playlistsCollapsed;
-    persistSettings(true);
-    renderApp(false);
-  });
-
-  // Smooth lag-free Global search box (desktop topbar)
-  const gSearch = document.getElementById("globalSearchInput");
-  if (gSearch) {
-    gSearch.addEventListener("input", () => {
-      const val = gSearch.value;
-      const pos = gSearch.selectionStart;
-      state.searchQuery = val;
-      document.getElementById("clearGlobalSearchBtn")?.classList.toggle("hidden", !val.length);
-      const mInp = document.getElementById("musicSearchInput");
-      if (mInp && mInp.value !== val) mInp.value = val;
-      if (state.tab !== "search") {
-        state.tab = "search";
-        renderApp(false);
-        const inp = document.getElementById("globalSearchInput");
-        if (inp) { inp.focus(); inp.setSelectionRange(pos, pos); }
-      } else {
-        updateSearchResultsInPlace();
-      }
-      clearTimeout(vkSearchTimer);
-      vkSearchTimer = setTimeout(() => performMusicSearch(val), 360);
-    });
-  }
-  document.getElementById("clearGlobalSearchBtn")?.addEventListener("click", () => {
-    state.searchQuery = "";
-    state.vkSearchResults = [];
-    state.vkSearching = false;
-    const gInp = document.getElementById("globalSearchInput");
-    const mInp = document.getElementById("musicSearchInput");
-    if (gInp) { gInp.value = ""; gInp.focus(); }
-    if (mInp) mInp.value = "";
-    updateSearchResultsInPlace();
-  });
+function bindViewEvents(viewSlot) {
+  if (!viewSlot) return;
 
   // Smooth lag-free Dedicated Music Search input (never destroys input while typing!)
-  const mSearch = document.getElementById("musicSearchInput");
+  const mSearch = viewSlot.querySelector("#musicSearchInput");
   if (mSearch) {
     mSearch.addEventListener("input", () => {
       const val = mSearch.value;
@@ -3694,11 +4703,11 @@ function bindEvents() {
       vkSearchTimer = setTimeout(() => performMusicSearch(val), 360);
     });
   }
-  document.getElementById("clearMusicSearchBtn")?.addEventListener("click", () => {
+  viewSlot.querySelector("#clearMusicSearchBtn")?.addEventListener("click", () => {
     state.searchQuery = "";
     state.vkSearchResults = [];
     state.vkSearching = false;
-    const mInp = document.getElementById("musicSearchInput");
+    const mInp = viewSlot.querySelector("#musicSearchInput");
     const gInp = document.getElementById("globalSearchInput");
     if (mInp) { mInp.value = ""; mInp.focus(); }
     if (gInp) gInp.value = "";
@@ -3706,32 +4715,32 @@ function bindEvents() {
   });
 
   // Smooth lag-free Radio search & genre tags
-  const rSearch = document.getElementById("radioSearchInput");
+  const rSearch = viewSlot.querySelector("#radioSearchInput");
   if (rSearch) {
     rSearch.addEventListener("input", () => {
       state.radioQuery = rSearch.value;
-      document.getElementById("clearRadioSearchBtn")?.classList.toggle("hidden", !state.radioQuery.length);
+      viewSlot.querySelector("#clearRadioSearchBtn")?.classList.toggle("hidden", !state.radioQuery.length);
       clearTimeout(radioSearchTimer);
       radioSearchTimer = setTimeout(() => loadRadioStations(state.radioQuery, state.radioTag), 320);
     });
   }
-  document.getElementById("clearRadioSearchBtn")?.addEventListener("click", () => {
+  viewSlot.querySelector("#clearRadioSearchBtn")?.addEventListener("click", () => {
     state.radioQuery = "";
-    const rInp = document.getElementById("radioSearchInput");
+    const rInp = viewSlot.querySelector("#radioSearchInput");
     if (rInp) { rInp.value = ""; rInp.focus(); }
-    document.getElementById("clearRadioSearchBtn")?.classList.add("hidden");
+    viewSlot.querySelector("#clearRadioSearchBtn")?.classList.add("hidden");
     loadRadioStations("", state.radioTag);
   });
-  document.querySelectorAll("[data-radio-tag]").forEach((btn) => {
+  viewSlot.querySelectorAll("[data-radio-tag]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.radioTag = btn.getAttribute("data-radio-tag");
-      document.querySelectorAll("[data-radio-tag]").forEach((b) =>
+      viewSlot.querySelectorAll("[data-radio-tag]").forEach((b) =>
         b.classList.toggle("active", b.getAttribute("data-radio-tag") === state.radioTag)
       );
       loadRadioStations(state.radioQuery, state.radioTag);
     });
   });
-  document.querySelectorAll("[data-play-radio]").forEach((el) => {
+  viewSlot.querySelectorAll("[data-play-radio]").forEach((el) => {
     el.addEventListener("click", () => {
       const st = state.radioStations.find((s) => s.id === el.getAttribute("data-play-radio"));
       if (st) playRadioStation(st);
@@ -3740,7 +4749,7 @@ function bindEvents() {
 
   // Mixes Tuning modal triggers ("Настроить" / "Настроить рекомендации >")
   for (const id of ["openMixTuneBtn", "openMixTuneBarBtn"]) {
-    document.getElementById(id)?.addEventListener("click", () => {
+    viewSlot.querySelector(`#${id}`)?.addEventListener("click", () => {
       state.mixPrefsDraft = { ...(state.settings.mixPrefs || DEFAULT_SETTINGS.mixPrefs) };
       state.mixPrefsModalOpen = true;
       renderMixPrefsModal();
@@ -3748,19 +4757,19 @@ function bindEvents() {
   }
 
   // Genres, Similar tracks, and Moods/Activities handlers
-  document.querySelectorAll("[data-discover-genre]").forEach((btn) => {
+  viewSlot.querySelectorAll("[data-discover-genre]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const card = GENRE_CARDS.find((g) => g.id === btn.getAttribute("data-discover-genre"));
       if (card) openDiscoverSection("genre", card);
     });
   });
-  document.querySelectorAll("[data-discover-mood]").forEach((cardEl) => {
+  viewSlot.querySelectorAll("[data-discover-mood]").forEach((cardEl) => {
     cardEl.addEventListener("click", () => {
       const card = MOOD_ACTIVITY_CARDS.find((m) => m.id === cardEl.getAttribute("data-discover-mood"));
       if (card) openDiscoverSection("mood", card);
     });
   });
-  document.querySelectorAll("[data-play-similar]").forEach((row) => {
+  viewSlot.querySelectorAll("[data-play-similar]").forEach((row) => {
     row.addEventListener("click", (e) => {
       if (e.target.closest("button")) return;
       const id = row.getAttribute("data-play-similar");
@@ -3769,16 +4778,23 @@ function bindEvents() {
       if (tr) playTrack(tr, list, true);
     });
   });
+  viewSlot.querySelectorAll(".similar-row [data-add-pl-track]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      state.addToPlTrackId = btn.getAttribute("data-add-pl-track");
+      renderAddToPlaylistModal();
+    });
+  });
 
   // Mixes actions (Hero & 5 Sections)
-  document.getElementById("playHeroMixBtn")?.addEventListener("click", () => {
+  viewSlot.querySelector("#playHeroMixBtn")?.addEventListener("click", () => {
     const tracks = state.mixes?.hero?.tracks || [];
     if (tracks.length > 0) {
       state.activeMixView = state.mixes.hero;
       playTrack(tracks[0], tracks, true);
     }
   });
-  document.getElementById("saveHeroMixBtn")?.addEventListener("click", async () => {
+  viewSlot.querySelector("#saveHeroMixBtn")?.addEventListener("click", async () => {
     const tracks = state.mixes?.hero?.tracks || [];
     if (tracks.length === 0) return;
     const title = `Микс дня (${state.mixes.date})`;
@@ -3791,13 +4807,13 @@ function bindEvents() {
     });
     await api.saveCustomPlaylists(state.customPlaylists).catch(() => {});
     showToast(`Плейлист «${title}» добавлен в вашу медиатеку!`);
-    renderApp(false);
+    renderSidebarSlot();
   });
   for (const id of ["refreshMixBtn", "refreshMixSmallBtn"]) {
-    document.getElementById(id)?.addEventListener("click", () => loadDailyMixes(true));
+    viewSlot.querySelector(`#${id}`)?.addEventListener("click", () => loadDailyMixes(true));
   }
 
-  document.querySelectorAll("[data-play-mix]").forEach((btn) => {
+  viewSlot.querySelectorAll("[data-play-mix]").forEach((btn) => {
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
       const id = btn.getAttribute("data-play-mix");
@@ -3811,7 +4827,7 @@ function bindEvents() {
     });
   });
 
-  document.querySelectorAll("[data-open-mix]").forEach((card) => {
+  viewSlot.querySelectorAll("[data-open-mix]").forEach((card) => {
     card.addEventListener("click", (e) => {
       if (e.target.closest("[data-play-mix]")) return;
       const id = card.getAttribute("data-open-mix");
@@ -3820,6 +4836,7 @@ function bindEvents() {
         state.activeMixView = sec;
         state.activePlaylistId = null;
         state.tab = "library";
+        state.renderedTrackLimit = 90;
         renderApp(true);
       } else {
         showToast("Войдите в ВКонтакте для загрузки треков этого раздела");
@@ -3827,80 +4844,119 @@ function bindEvents() {
     });
   });
 
-  // VK connect triggers
-  for (const id of ["topUserBtn", "sbVkCard", "emptyVkConnectBtn", "mixVkLoginBtn", "searchVkBtn", "plVkBtn", "settingsVkConnectBtn"]) {
-    document.getElementById(id)?.addEventListener("click", () => {
+  // VK connect / logout / switch triggers
+  for (const id of ["emptyVkConnectBtn", "mixVkLoginBtn", "searchVkBtn", "plVkBtn", "settingsVkConnectBtn"]) {
+    viewSlot.querySelector(`#${id}`)?.addEventListener("click", () => {
       state.vkModalOpen = true;
       state.vkError = "";
       renderVkModal();
     });
   }
-  document.getElementById("refreshVkBtn")?.addEventListener("click", () => {
+  viewSlot.querySelector("#refreshVkBtn")?.addEventListener("click", () => {
     if (state.vkToken) {
       showToast("Обновляем медиатеку VK...", 0);
       connectVkWithToken(state.vkToken, false);
     }
   });
-  document.getElementById("disconnectVkBtn")?.addEventListener("click", disconnectVk);
+  viewSlot.querySelector("#disconnectVkBtn")?.addEventListener("click", () => disconnectVk(false));
+  viewSlot.querySelector("#switchVkAccountBtn")?.addEventListener("click", async () => {
+    await disconnectVk(true);
+    if (state.isDesktop || window.__RUZTUNE_PLATFORM__?.mobile) {
+      await api.openNativeVkLogin().catch(() => {});
+      showToast("Выберите другой аккаунт в окне VK ID");
+    } else {
+      state.vkModalOpen = true;
+      state.vkTokenTabOpen = false;
+      renderVkModal();
+    }
+  });
+
+  // Shared folder actions inside Library / Playlist View
+  for (const id of ["shareFolderInviteBtn", "emptyShareFolderBtn"]) {
+    viewSlot.querySelector(`#${id}`)?.addEventListener("click", () => {
+      if (state.activePlaylistId) {
+        state.shareFolderModalPlId = state.activePlaylistId;
+        renderShareFolderModal();
+      }
+    });
+  }
+  viewSlot.querySelector("#refreshSharedFolderBtn")?.addEventListener("click", () => {
+    const pl = state.customPlaylists.find((p) => p.id === state.activePlaylistId && p.source === "shared");
+    if (pl) syncSharedFolder(pl, false);
+  });
+  viewSlot.querySelector("#convertToSharedBtn")?.addEventListener("click", () => {
+    const pl = state.customPlaylists.find((p) => p.id === state.activePlaylistId);
+    if (pl) convertPlaylistToShared(pl);
+  });
 
   // Add local audio
   for (const id of ["emptyAddFilesBtn", "libAddFilesBtn"]) {
-    document.getElementById(id)?.addEventListener("click", () => document.getElementById("audioFileInput").click());
+    viewSlot.querySelector(`#${id}`)?.addEventListener("click", () => document.getElementById("audioFileInput").click());
   }
 
   // Create / delete playlists
-  for (const id of ["sbCreatePlBtn", "createPlMainBtn", "emptyCreatePlBtn"]) {
-    document.getElementById(id)?.addEventListener("click", (e) => {
+  for (const id of ["createPlMainBtn", "emptyCreatePlBtn"]) {
+    viewSlot.querySelector(`#${id}`)?.addEventListener("click", (e) => {
       e.stopPropagation();
       state.playlistModalOpen = true;
       renderPlaylistModal();
     });
   }
-  document.querySelectorAll("[data-del-pl]").forEach((btn) => {
+  viewSlot.querySelectorAll("[data-del-pl]").forEach((btn) => {
     btn.addEventListener("click", async (e) => {
       e.stopPropagation();
       const plId = btn.getAttribute("data-del-pl");
       state.customPlaylists = state.customPlaylists.filter((p) => p.id !== plId);
+      delete state.sharedFolderTracks[plId];
       if (state.activePlaylistId === plId) state.activePlaylistId = null;
       await api.saveCustomPlaylists(state.customPlaylists).catch(() => {});
-      showToast("Плейлист удалён");
+      showToast("Папка удалена из списка");
       renderApp(false);
     });
   });
 
-  // Sidebar filters & open playlist
-  document.querySelectorAll("[data-sb-filter]").forEach((el) => {
-    el.addEventListener("click", () => {
-      state.tab = "library";
-      state.activePlaylistId = null;
-      state.activeMixView = null;
-      state.filter = el.getAttribute("data-sb-filter");
-      renderApp(true);
-    });
-  });
-  document.querySelectorAll("[data-open-pl]").forEach((el) => {
+  viewSlot.querySelectorAll("[data-open-pl]").forEach((el) => {
     el.addEventListener("click", (e) => {
       if (e.target.closest("[data-del-pl]")) return;
       openPlaylist(el.getAttribute("data-open-pl"));
     });
   });
-  document.getElementById("backFromPlBtn")?.addEventListener("click", () => {
+  viewSlot.querySelector("#backFromPlBtn")?.addEventListener("click", () => {
     const wasMix = Boolean(state.activeMixView);
     state.activePlaylistId = null;
     state.activeMixView = null;
+    state.renderedTrackLimit = 90;
     if (wasMix) state.tab = "collections";
     renderApp(true);
   });
 
-  document.querySelectorAll("[data-filter]").forEach((el) => {
+  viewSlot.querySelectorAll("[data-filter]").forEach((el) => {
     el.addEventListener("click", () => {
       state.filter = el.getAttribute("data-filter");
+      state.renderedTrackLimit = 90;
       renderApp(false);
     });
   });
 
+  // Right pane quick download/play inside viewSlot
+  viewSlot.querySelectorAll(".np-pane [data-dl-track]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const tr = getAllTracksMap().get(btn.getAttribute("data-dl-track"));
+      if (tr) downloadTrackToPC(tr);
+    });
+  });
+  viewSlot.querySelectorAll(".np-pane [data-play-track]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const id = el.getAttribute("data-play-track");
+      const list = state.tab === "search" ? getCombinedSearchTracks() : getDisplayedTracks();
+      const tr = list.find((t) => t.id === id) || getAllTracksMap().get(id);
+      if (tr) playTrack(tr, list, Boolean(state.activeMixView));
+    });
+  });
+
   // Track rows: single delegated click handler per list (fast for 1,000+ track libraries)
-  document.querySelectorAll(".track-list").forEach((listEl) => {
+  viewSlot.querySelectorAll(".track-list").forEach((listEl) => {
     listEl.addEventListener("click", (e) => {
       const likeBtn = e.target.closest("[data-like-track]");
       if (likeBtn) {
@@ -3935,17 +4991,17 @@ function bindEvents() {
       if (!row) return;
       const id = row.getAttribute("data-play-track");
       const fromMix = row.getAttribute("data-from-mix") === "1";
-      const list = state.tab === "search" ? state.vkSearchResults : getDisplayedTracks();
+      const list = state.tab === "search" ? getCombinedSearchTracks() : getDisplayedTracks();
       const tr = list.find((t) => t.id === id) || getAllTracksMap().get(id);
       if (tr) playTrack(tr, list, fromMix);
     });
   });
 
-  document.getElementById("libPlayAllBtn")?.addEventListener("click", () => {
+  viewSlot.querySelector("#libPlayAllBtn")?.addEventListener("click", () => {
     const list = getDisplayedTracks();
     if (list.length > 0) playTrack(list[0], list, Boolean(state.activeMixView));
   });
-  document.getElementById("libShuffleBtn")?.addEventListener("click", () => {
+  viewSlot.querySelector("#libShuffleBtn")?.addEventListener("click", () => {
     const list = getDisplayedTracks();
     if (list.length > 0) {
       state.settings.shuffle = true;
@@ -3954,73 +5010,15 @@ function bindEvents() {
     }
   });
 
-  document.getElementById("dockVkToggleBtn")?.addEventListener("click", (e) => {
-    e.stopPropagation();
-    if (state.currentItem) toggleTrackInVk(state.currentItem);
-  });
-  document.getElementById("mobVkToggleBtn")?.addEventListener("click", (e) => {
-    e.stopPropagation();
-    if (state.currentItem) toggleTrackInVk(state.currentItem);
-  });
-  document.getElementById("mobPlayPauseBtn")?.addEventListener("click", (e) => {
-    e.stopPropagation();
-    togglePlayPause();
-  });
-  document.getElementById("mobNextBtn")?.addEventListener("click", (e) => {
-    e.stopPropagation();
-    playNext(false);
-  });
-  document.getElementById("playerIslandDock")?.addEventListener("click", (e) => {
-    if (!mobileLayout()) return;
-    if (e.target.closest("button, input")) return;
-    openMobileFullPlayer();
-  });
-
-  // Player dock controls
-  document.getElementById("btnPlayPause")?.addEventListener("click", togglePlayPause);
-  document.getElementById("btnNext")?.addEventListener("click", () => playNext(false));
-  document.getElementById("btnPrev")?.addEventListener("click", playPrev);
-  document.getElementById("btnShuffle")?.addEventListener("click", () => {
-    state.settings.shuffle = !state.settings.shuffle;
-    persistSettings(true);
-    renderApp(false);
-  });
-  document.getElementById("btnRepeat")?.addEventListener("click", () => {
-    const order = ["off", "all", "one"];
-    state.settings.repeat = order[(order.indexOf(state.settings.repeat) + 1) % order.length];
-    persistSettings(true);
-    renderApp(false);
-    showToast(state.settings.repeat === "off" ? "Повтор выключен" : state.settings.repeat === "all" ? "Повтор списка" : "Повтор одного трека");
-  });
-
-  const seek = document.getElementById("seekSlider");
-  if (seek) seek.addEventListener("input", () => { if (state.duration > 0) audioEl.currentTime = (Number(seek.value) / 100) * state.duration; });
-
-  const vol = document.getElementById("volSlider");
-  if (vol) {
-    vol.addEventListener("input", () => {
-      const v = Number(vol.value);
-      state.settings.volume = v;
-      state.muted = v === 0;
-      audioEl.volume = v;
-      persistSettings(false);
-    });
-  }
-  document.getElementById("btnMute")?.addEventListener("click", () => {
-    state.muted = !state.muted;
-    audioEl.volume = state.muted ? 0 : state.settings.volume;
-    renderApp(false);
-  });
-
   // Settings handlers
-  document.querySelectorAll("[data-set-theme]").forEach((btn) => {
+  viewSlot.querySelectorAll("[data-set-theme]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.settings.theme = btn.getAttribute("data-set-theme");
       persistSettings(true);
       renderApp(false);
     });
   });
-  document.querySelectorAll("[data-preset-hex]").forEach((btn) => {
+  viewSlot.querySelectorAll("[data-preset-hex]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const hex = btn.getAttribute("data-preset-hex");
       state.settings.dynamicAccent = false;
@@ -4035,7 +5033,7 @@ function bindEvents() {
       } else renderApp(false);
     });
   });
-  document.getElementById("toggleDynamicAccentBtn")?.addEventListener("click", () => {
+  viewSlot.querySelector("#toggleDynamicAccentBtn")?.addEventListener("click", () => {
     state.settings.dynamicAccent = !state.settings.dynamicAccent;
     persistSettings(true);
     syncDynamicAccentForCurrentItem();
@@ -4046,26 +5044,26 @@ function bindEvents() {
         : "Динамический цвет обложки выключен"
     );
   });
-  document.getElementById("hexTriggerBtn")?.addEventListener("click", (e) => {
+  viewSlot.querySelector("#hexTriggerBtn")?.addEventListener("click", (e) => {
     e.stopPropagation();
     state.colorWheelOpen = !state.colorWheelOpen;
     renderApp(false);
   });
-  document.getElementById("closeWheelBtn")?.addEventListener("click", (e) => {
+  viewSlot.querySelector("#closeWheelBtn")?.addEventListener("click", (e) => {
     e.stopPropagation();
     state.colorWheelOpen = false;
     renderApp(false);
   });
-  document.getElementById("wheelPopover")?.addEventListener("click", (e) => e.stopPropagation());
+  viewSlot.querySelector("#wheelPopover")?.addEventListener("click", (e) => e.stopPropagation());
 
-  document.getElementById("blurRange")?.addEventListener("input", (e) => {
+  viewSlot.querySelector("#blurRange")?.addEventListener("input", (e) => {
     state.settings.blur = Number(e.target.value);
     const lbl = document.getElementById("blurValLabel");
     if (lbl) lbl.textContent = `${state.settings.blur}px`;
     applyThemeTokens();
     persistSettings(false);
   });
-  document.querySelectorAll("[data-set-density]").forEach((btn) => {
+  viewSlot.querySelectorAll("[data-set-density]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.settings.density = btn.getAttribute("data-set-density");
       applyThemeTokens();
@@ -4076,7 +5074,7 @@ function bindEvents() {
   });
 
   // Equalizer & Audio settings handlers (All Platforms!)
-  document.getElementById("toggleEqBtn")?.addEventListener("click", () => {
+  viewSlot.querySelector("#toggleEqBtn")?.addEventListener("click", () => {
     if (!state.settings.eq) state.settings.eq = structuredClone(DEFAULT_SETTINGS.eq);
     state.settings.eq.enabled = !state.settings.eq.enabled;
     applyEqSettings();
@@ -4084,7 +5082,7 @@ function bindEvents() {
     renderApp(false);
     showToast(state.settings.eq.enabled ? "Эквалайзер включён" : "Эквалайзер выключен", 1800);
   });
-  document.querySelectorAll("[data-eq-preset]").forEach((btn) => {
+  viewSlot.querySelectorAll("[data-eq-preset]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const preset = EQ_PRESETS.find((p) => p.id === btn.getAttribute("data-eq-preset"));
       if (!preset) return;
@@ -4095,7 +5093,7 @@ function bindEvents() {
       showToast(`Эквалайзер: ${preset.label}`, 1600);
     });
   });
-  document.querySelectorAll("[data-eq-band]").forEach((slider) => {
+  viewSlot.querySelectorAll("[data-eq-band]").forEach((slider) => {
     slider.addEventListener("input", () => {
       const idx = Number(slider.getAttribute("data-eq-band"));
       const val = Number(slider.value);
@@ -4105,12 +5103,12 @@ function bindEvents() {
       state.settings.eq.bands[idx] = val;
       const dbLbl = document.getElementById(`eqDb_${idx}`);
       if (dbLbl) dbLbl.textContent = `${val > 0 ? `+${val}` : val} дБ`;
-      document.querySelectorAll("[data-eq-preset]").forEach((b) => b.classList.remove("active"));
+      viewSlot.querySelectorAll("[data-eq-preset]").forEach((b) => b.classList.remove("active"));
       applyEqSettings();
       persistSettings(false);
     });
   });
-  document.querySelectorAll("[data-set-rate]").forEach((btn) => {
+  viewSlot.querySelectorAll("[data-set-rate]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.settings.playbackRate = Number(btn.getAttribute("data-set-rate")) || 1;
       applyPlaybackRate();
@@ -4119,17 +5117,17 @@ function bindEvents() {
       showToast(`Скорость: ${state.settings.playbackRate}×`, 1600);
     });
   });
-  document.querySelectorAll("[data-set-sleep]").forEach((btn) => {
+  viewSlot.querySelectorAll("[data-set-sleep]").forEach((btn) => {
     btn.addEventListener("click", () => {
       setSleepTimer(Number(btn.getAttribute("data-set-sleep")) || 0);
     });
   });
-  document.getElementById("toggleSmoothFadeBtn")?.addEventListener("click", () => {
+  viewSlot.querySelector("#toggleSmoothFadeBtn")?.addEventListener("click", () => {
     state.settings.smoothFade = state.settings.smoothFade === false ? true : false;
     persistSettings(true);
     renderApp(false);
   });
-  document.querySelectorAll("[data-toggle-setting]").forEach((btn) => {
+  viewSlot.querySelectorAll("[data-toggle-setting]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const k = btn.getAttribute("data-toggle-setting");
       if (k === "overlayEnabled" && state.isDesktop) {
@@ -4145,14 +5143,14 @@ function bindEvents() {
       renderApp(false);
     });
   });
-  document.querySelectorAll("[data-set-pos]").forEach((btn) => {
+  viewSlot.querySelectorAll("[data-set-pos]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.settings.overlayPos = Number(btn.getAttribute("data-set-pos"));
       persistSettings(true);
       renderApp(false);
     });
   });
-  document.querySelectorAll("[data-set-osize]").forEach((btn) => {
+  viewSlot.querySelectorAll("[data-set-osize]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.settings.overlaySize = btn.getAttribute("data-set-osize");
       persistSettings(true);
@@ -4160,7 +5158,7 @@ function bindEvents() {
     });
   });
   let hudOpSaveTimer = null;
-  document.getElementById("hudOpacityRange")?.addEventListener("input", (e) => {
+  viewSlot.querySelector("#hudOpacityRange")?.addEventListener("input", (e) => {
     state.settings.overlayOpacity = Number(e.target.value);
     const l = document.getElementById("hudOpLabel");
     if (l) l.textContent = `${state.settings.overlayOpacity}%`;
@@ -4170,7 +5168,7 @@ function bindEvents() {
       api.saveSettings(state.settings).catch(() => {});
     }, 55);
   });
-  document.querySelectorAll("[data-record-hk]").forEach((row) => {
+  viewSlot.querySelectorAll("[data-record-hk]").forEach((row) => {
     row.addEventListener("click", (e) => {
       e.stopPropagation();
       const key = row.getAttribute("data-record-hk");
@@ -4178,7 +5176,7 @@ function bindEvents() {
       renderApp(false);
     });
   });
-  document.getElementById("resetSettingsBtn")?.addEventListener("click", () => {
+  viewSlot.querySelector("#resetSettingsBtn")?.addEventListener("click", () => {
     state.settings = structuredClone(DEFAULT_SETTINGS);
     state.colorWheelOpen = false;
     state.recordingHotkey = null;
@@ -4220,14 +5218,68 @@ for (const [id, key, fn] of [
   ["playlistModalBackdrop", "playlistModalOpen", renderPlaylistModal],
   ["addToPlModalBackdrop", "addToPlTrackId", renderAddToPlaylistModal],
   ["mixPrefsModalBackdrop", "mixPrefsModalOpen", renderMixPrefsModal],
+  ["shareFolderModalBackdrop", "shareFolderModalPlId", renderShareFolderModal],
 ]) {
   document.getElementById(id)?.addEventListener("click", (e) => {
     if (e.target.id === id) {
-      state[key] = key === "addToPlTrackId" ? null : false;
+      state[key] = (key === "addToPlTrackId" || key === "shareFolderModalPlId") ? null : false;
       fn();
     }
   });
 }
+
+// Resilient cover image auto-recovery (prevents broken/missing avatars during fast scroll)
+window.addEventListener(
+  "error",
+  (e) => {
+    const img = e.target;
+    if (!(img instanceof HTMLImageElement)) return;
+    const raw = img.getAttribute("data-cover-raw");
+    if (!raw) return;
+    const attempt = Number(img.dataset.coverRetry || "0");
+    if (attempt === 0 && /^https?:\/\//i.test(raw)) {
+      img.dataset.coverRetry = "1";
+      setTimeout(() => {
+        if (img.isConnected) img.src = `/api/cover-proxy?url=${encodeURIComponent(raw)}`;
+      }, 220);
+    } else if (attempt === 1 && /^https?:\/\//i.test(raw)) {
+      img.dataset.coverRetry = "2";
+      setTimeout(() => {
+        if (img.isConnected) img.src = `/api/cover-proxy?url=${encodeURIComponent(raw)}&r=1`;
+      }, 950);
+    } else {
+      const parent = img.parentElement;
+      if (parent && parent.classList.contains("tr-art")) {
+        parent.innerHTML = SVG.music;
+      } else {
+        img.style.display = "none";
+      }
+    }
+  },
+  true
+);
+
+// Prevent pinch-zoom & double-tap zoom on mobile touchscreens
+document.addEventListener("gesturestart", (e) => { if (mobileLayout()) e.preventDefault(); }, { passive: false });
+document.addEventListener("gesturechange", (e) => { if (mobileLayout()) e.preventDefault(); }, { passive: false });
+document.addEventListener(
+  "touchmove",
+  (e) => {
+    if (mobileLayout() && e.touches && e.touches.length > 1) e.preventDefault();
+  },
+  { passive: false }
+);
+
+// Native Mobile Download completion notification
+window.addEventListener("ruztune-download-done", (e) => {
+  const d = e.detail || {};
+  if (d.ok) {
+    const loc = d.location ? ` (${d.location})` : "";
+    showToast(`Скачано${loc}: ${d.filename || "трек"}`, 4200);
+  } else {
+    showToast(`Ошибка скачивания: ${d.error || "попробуйте снова"}`, 4200);
+  }
+});
 
 // Native Rust Desktop Event Bridges
 window.addEventListener("ruztune-vk-token", (e) => {
@@ -4250,13 +5302,13 @@ function handlePlayerCommand(e) {
     state.settings.shuffle = !state.settings.shuffle;
     persistSettings(true);
     pushNowPlayingToBackend(true);
-    renderApp(false);
+    updatePlaybackUIOnly();
   } else if (cmd === "repeat") {
     const order = ["off", "all", "one"];
     state.settings.repeat = order[(order.indexOf(state.settings.repeat) + 1) % order.length];
     persistSettings(true);
     pushNowPlayingToBackend(true);
-    renderApp(false);
+    updatePlaybackUIOnly();
   } else if (cmd === "toggle_vk") {
     if (state.currentItem) toggleTrackInVk(state.currentItem);
   }
@@ -4341,6 +5393,7 @@ window.addEventListener("keydown", (e) => {
     if (state.colorWheelOpen) { state.colorWheelOpen = false; renderApp(false); }
     if (state.vkModalOpen) { state.vkModalOpen = false; renderVkModal(); }
     if (state.playlistModalOpen) { state.playlistModalOpen = false; renderPlaylistModal(); }
+    if (state.shareFolderModalPlId) { state.shareFolderModalPlId = null; renderShareFolderModal(); }
     if (state.addToPlTrackId) { state.addToPlTrackId = null; renderAddToPlaylistModal(); }
     return;
   }

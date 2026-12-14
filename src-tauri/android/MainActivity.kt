@@ -1,13 +1,35 @@
 package app.ruztune.player
 
 import android.app.Dialog
+import android.content.ContentValues
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
+import android.util.Log
+import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
+import android.webkit.CookieManager
+import android.webkit.URLUtil
 import android.webkit.WebResourceRequest
+import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.Executors
 
 class MainActivity : TauriActivity() {
     companion object {
@@ -33,21 +55,123 @@ class MainActivity : TauriActivity() {
 
     private var player: WebView? = null
     private var login: Dialog? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val downloadExecutor = Executors.newSingleThreadExecutor()
+    private var safeTopCss = 0f
+    private var safeBottomCss = 0f
+    private var safeLeftCss = 0f
+    private var safeRightCss = 0f
+    private var currentTheme = "dark"
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        applySystemBars(currentTheme)
+        ViewCompat.setOnApplyWindowInsetsListener(window.decorView) { _, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            val density = resources.displayMetrics.density.coerceAtLeast(1f)
+            safeTopCss = bars.top / density
+            safeBottomCss = bars.bottom / density
+            safeLeftCss = bars.left / density
+            safeRightCss = bars.right / density
+            injectSafeAreaInsets()
+            insets
+        }
+        ViewCompat.requestApplyInsets(window.decorView)
+    }
+
+    private fun applySystemBars(theme: String) {
+        currentTheme = theme
+        val isLight = theme == "light"
+        val bgHex = when (theme) {
+            "light" -> "#EDF0F5"
+            "amoled" -> "#000000"
+            else -> "#0A0B0D"
+        }
+        val bgColor = Color.parseColor(bgHex)
+        try {
+            window.decorView.setBackgroundColor(bgColor)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                window.attributes = window.attributes.apply {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+            }
+            @Suppress("DEPRECATION")
+            window.statusBarColor = Color.TRANSPARENT
+            @Suppress("DEPRECATION")
+            window.navigationBarColor = Color.TRANSPARENT
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                window.isStatusBarContrastEnforced = false
+                window.isNavigationBarContrastEnforced = false
+            }
+            WindowCompat.setDecorFitsSystemWindows(window, false)
+            val controller = WindowCompat.getInsetsController(window, window.decorView)
+            controller.isAppearanceLightStatusBars = isLight
+            controller.isAppearanceLightNavigationBars = isLight
+            player?.setBackgroundColor(bgColor)
+        } catch (error: Throwable) {
+            Log.w("RuzTune", "System bar styling failed", error)
+        }
+    }
+
+    private fun injectSafeAreaInsets() {
+        val wv = player ?: return
+        val js = String.format(
+            java.util.Locale.US,
+            "(function(){var r=document.documentElement.style;" +
+                "r.setProperty('--safe-top','%.1fpx');" +
+                "r.setProperty('--safe-bottom','%.1fpx');" +
+                "r.setProperty('--safe-left','%.1fpx');" +
+                "r.setProperty('--safe-right','%.1fpx');})();",
+            safeTopCss, safeBottomCss, safeLeftCss, safeRightCss
+        )
+        wv.post {
+            try {
+                wv.evaluateJavascript(js, null)
+            } catch (_: Throwable) {
+            }
+        }
+    }
 
     override fun onWebViewCreate(webView: WebView) {
         super.onWebViewCreate(webView)
         player = webView
         activeWebView = webView
+        webView.setBackgroundColor(Color.parseColor("#0A0B0D"))
+        webView.overScrollMode = View.OVER_SCROLL_NEVER
         webView.settings.apply {
             mediaPlaybackRequiresUserGesture = false
             domStorageEnabled = true
+            setSupportZoom(false)
+            builtInZoomControls = false
+            displayZoomControls = false
+            textZoom = 100
         }
+        webView.setDownloadListener { url, _, contentDisposition, mimeType, _ ->
+            if (!url.isNullOrBlank() && url.startsWith("http://127.0.0.1:")) {
+                val guessed = URLUtil.guessFileName(url, contentDisposition, mimeType)
+                handleNativeDownload(url, guessed)
+            }
+        }
+        // Re-inject exact status bar & cutout insets once initial DOM paints
+        ViewCompat.requestApplyInsets(window.decorView)
+        mainHandler.postDelayed({ injectSafeAreaInsets() }, 220)
+        mainHandler.postDelayed({ injectSafeAreaInsets() }, 900)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        applySystemBars(currentTheme)
+        ViewCompat.requestApplyInsets(window.decorView)
+        mainHandler.postDelayed({ injectSafeAreaInsets() }, 120)
     }
 
     override fun onPause() {
         super.onPause()
         // Wry pauses the WebView. Keep the player and command listener running
-        // even between tracks and while waiting for lock-screen resume.
+        // even between tracks and while waiting for lock-screen / headphone resume.
         player?.onResume()
         player?.resumeTimers()
     }
@@ -62,6 +186,7 @@ class MainActivity : TauriActivity() {
         login?.dismiss()
         if (activeWebView === player) activeWebView = null
         player = null
+        downloadExecutor.shutdownNow()
         stopService(android.content.Intent(this, MediaPlaybackService::class.java))
         super.onDestroy()
     }
@@ -69,7 +194,134 @@ class MainActivity : TauriActivity() {
     // Called through Wry's JNI handle on the activity thread.
     fun onPlayerMessage(message: String) {
         if (isFinishing || isDestroyed) return
-        if (message == "vk-login") openLogin() else MediaPlaybackService.sync(this, JSONObject(message))
+        when (message) {
+            "vk-login" -> {
+                openLogin()
+                return
+            }
+            "vk-logout" -> {
+                clearVkSession()
+                return
+            }
+        }
+        try {
+            val obj = JSONObject(message)
+            when (obj.optString("type", "")) {
+                "download" -> {
+                    val url = obj.optString("url", "")
+                    val filename = obj.optString("filename", "RuzTune_Track.mp3")
+                    if (url.isNotBlank()) handleNativeDownload(url, filename)
+                }
+                "theme" -> {
+                    val theme = obj.optString("theme", "dark")
+                    applySystemBars(theme)
+                    injectSafeAreaInsets()
+                }
+                else -> MediaPlaybackService.sync(this, obj)
+            }
+        } catch (error: Throwable) {
+            Log.w("RuzTune", "Malformed player message", error)
+        }
+    }
+
+    private fun clearVkSession() {
+        try {
+            val cm = CookieManager.getInstance()
+            cm.removeAllCookies(null)
+            cm.flush()
+            WebStorage.getInstance().deleteAllData()
+        } catch (error: Throwable) {
+            Log.w("RuzTune", "Failed to clear VK cookies", error)
+        }
+    }
+
+    private fun sanitizeFilename(raw: String): String {
+        val cleaned = raw.replace(Regex("[/\\\\:*?\"<>|\\r\\n\\u0000]"), "_").trim(' ', '.')
+        return when {
+            cleaned.isEmpty() -> "RuzTune_Track.mp3"
+            cleaned.lowercase().endsWith(".mp3") -> cleaned
+            else -> "$cleaned.mp3"
+        }
+    }
+
+    private fun dispatchDownloadEvent(ok: Boolean, filename: String, location: String = "", error: String = "") {
+        val wv = player ?: return
+        val detail = JSONObject()
+            .put("ok", ok)
+            .put("filename", filename)
+            .put("location", location)
+            .put("error", error)
+        wv.post {
+            try {
+                wv.evaluateJavascript(
+                    "window.dispatchEvent(new CustomEvent('ruztune-download-done',{detail:$detail}));",
+                    null
+                )
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun handleNativeDownload(urlStr: String, rawFilename: String) {
+        if (!urlStr.startsWith("http://127.0.0.1:")) {
+            dispatchDownloadEvent(false, rawFilename, error = "Некорректный адрес загрузки")
+            return
+        }
+        val cleanName = sanitizeFilename(rawFilename)
+        downloadExecutor.execute {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 12000
+                    readTimeout = 45000
+                    instanceFollowRedirects = false
+                }
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    throw IllegalStateException("HTTP $code")
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, cleanName)
+                        put(MediaStore.Downloads.MIME_TYPE, "audio/mpeg")
+                        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/RuzTune")
+                        put(MediaStore.Downloads.IS_PENDING, 1)
+                    }
+                    val resolver = contentResolver
+                    val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        ?: throw IllegalStateException("Нет доступа к папке Загрузки")
+                    try {
+                        val out = resolver.openOutputStream(uri)
+                            ?: throw IllegalStateException("Не удалось записать файл")
+                        out.use { output ->
+                            conn.inputStream.use { input -> input.copyTo(output, 16384) }
+                        }
+                        val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+                        resolver.update(uri, done, null, null)
+                    } catch (err: Throwable) {
+                        resolver.delete(uri, null, null)
+                        throw err
+                    }
+                    dispatchDownloadEvent(true, cleanName, location = "Загрузки/RuzTune")
+                } else {
+                    val dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
+                    val targetDir = File(dir, "RuzTune").apply { mkdirs() }
+                    var target = File(targetDir, cleanName)
+                    if (target.exists()) {
+                        target = File(targetDir, "${System.currentTimeMillis()}_$cleanName")
+                    }
+                    FileOutputStream(target).use { output ->
+                        conn.inputStream.use { input -> input.copyTo(output, 16384) }
+                    }
+                    dispatchDownloadEvent(true, target.name, location = "Загрузки/RuzTune")
+                }
+            } catch (error: Throwable) {
+                Log.w("RuzTune", "Download failed", error)
+                dispatchDownloadEvent(false, cleanName, error = error.message ?: "Ошибка скачивания")
+            } finally {
+                conn?.disconnect()
+            }
+        }
     }
 
     private fun openLogin() {
@@ -123,6 +375,6 @@ class MainActivity : TauriActivity() {
             browser.destroy()
         }
         dialog.show()
-        browser.loadUrl("https://oauth.vk.com/authorize?client_id=6463690&display=page&redirect_uri=https://oauth.vk.com/blank.html&scope=audio,offline&response_type=token&v=5.131")
+        browser.loadUrl("https://oauth.vk.com/authorize?client_id=6463690&display=page&redirect_uri=https://oauth.vk.com/blank.html&scope=audio,offline&response_type=token&revoke=1&v=5.131")
     }
 }

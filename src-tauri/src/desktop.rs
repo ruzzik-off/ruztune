@@ -71,7 +71,7 @@ pub struct Desktop {
     pub states: tokio::sync::watch::Sender<ruztune_core::PlayerState>,
     settings: std::sync::Mutex<serde_json::Value>,
 }
-const LOGIN: &str = "https://oauth.vk.com/authorize?client_id=6463690&display=page&redirect_uri=https://oauth.vk.com/blank.html&scope=audio,offline&response_type=token&v=5.131";
+const LOGIN: &str = "https://oauth.vk.com/authorize?client_id=6463690&display=page&redirect_uri=https://oauth.vk.com/blank.html&scope=audio,offline&response_type=token&revoke=1&v=5.131";
 fn captured(url: &Url) -> Option<String> {
     if url.origin().ascii_serialization() != "https://oauth.vk.com" || url.path() != "/blank.html" {
         return None;
@@ -216,6 +216,12 @@ impl PlatformBridge for Desktop {
     fn hide_hud(&self) {
         let _ = self.hud(Some(false));
     }
+    fn clear_vk_session(&self) {
+        if let Some(w) = self.app.get_webview_window("vk-login") {
+            let _ = w.clear_all_browsing_data();
+            let _ = w.destroy();
+        }
+    }
     fn open_vk_login(&self) {
         if let Some(w) = self.app.get_webview_window("vk-login") {
             let _ = w.show();
@@ -229,6 +235,7 @@ impl PlatformBridge for Desktop {
             "vk-login",
             WebviewUrl::External(LOGIN.parse().unwrap()),
         )
+        .incognito(true)
         .title("VK ID")
         .inner_size(510., 710.)
         .on_navigation(move |url| {

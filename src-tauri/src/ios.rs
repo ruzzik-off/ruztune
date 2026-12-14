@@ -6,17 +6,24 @@ use tauri::{async_runtime::Sender, WebviewWindow};
 pub struct Ios;
 
 static COMMANDS: OnceLock<Sender<PlayerCommand>> = OnceLock::new();
+static BASE_URL: OnceLock<url::Url> = OnceLock::new();
 
 extern "C" {
     fn ruztune_install(view: *mut c_void, send: extern "C" fn(*const c_char) -> i32);
     fn ruztune_sync(json: *const c_char);
     fn ruztune_login();
+    fn ruztune_clear_vk();
+    fn ruztune_download(url: *const c_char, filename: *const c_char);
 }
 
 pub fn set_commands(commands: Sender<PlayerCommand>) {
     COMMANDS
         .set(commands)
         .expect("iOS player already installed");
+}
+
+pub fn set_base_url(url: url::Url) {
+    let _ = BASE_URL.set(url);
 }
 
 extern "C" fn send(json: *const c_char) -> i32 {
@@ -48,5 +55,23 @@ impl PlatformBridge for Ios {
 
     fn open_vk_login(&self) {
         unsafe { ruztune_login() }
+    }
+
+    fn clear_vk_session(&self) {
+        unsafe { ruztune_clear_vk() }
+    }
+
+    fn download_track(&self, path: &str, filename: &str) -> bool {
+        let Some(base) = BASE_URL.get() else {
+            return false;
+        };
+        let Ok(full) = base.join(path) else {
+            return false;
+        };
+        let (Ok(u), Ok(n)) = (CString::new(full.to_string()), CString::new(filename)) else {
+            return false;
+        };
+        unsafe { ruztune_download(u.as_ptr(), n.as_ptr()) }
+        true
     }
 }

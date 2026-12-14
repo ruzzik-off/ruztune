@@ -12,6 +12,8 @@ import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaSession
@@ -21,6 +23,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
+import android.view.KeyEvent
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
@@ -58,6 +61,9 @@ class MediaPlaybackService : Service() {
 
     private lateinit var session: MediaSession
     private lateinit var wake: PowerManager.WakeLock
+    private var audioManager: AudioManager? = null
+    private var focusRequest: AudioFocusRequest? = null
+    private var resumeAfterTransientLoss = false
     private val artworkExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var previous: JSONObject? = null
@@ -68,13 +74,129 @@ class MediaPlaybackService : Service() {
     private val becomingNoisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                resumeAfterTransientLoss = false
                 send("pause")
             }
         }
     }
+    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        when (change) {
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                val wasPlaying = latest?.optBoolean("playing", false) == true
+                if (wasPlaying) {
+                    resumeAfterTransientLoss = true
+                    send("pause")
+                }
+            }
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                if (resumeAfterTransientLoss) {
+                    resumeAfterTransientLoss = false
+                    send("resume")
+                }
+            }
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                resumeAfterTransientLoss = false
+                if (latest?.optBoolean("playing", false) == true) {
+                    send("pause")
+                }
+            }
+        }
+    }
+
     private external fun playerCommand(message: String)
 
+    private fun requestAudioFocus() {
+        val am = audioManager ?: return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val req = focusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build()
+                    )
+                    .setAcceptsDelayedFocusGain(false)
+                    .setOnAudioFocusChangeListener(audioFocusListener, mainHandler)
+                    .build().also { focusRequest = it }
+                am.requestAudioFocus(req)
+            } else {
+                @Suppress("DEPRECATION")
+                am.requestAudioFocus(
+                    audioFocusListener,
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.AUDIOFOCUS_GAIN
+                )
+            }
+        } catch (error: Throwable) {
+            Log.w("RuzTune", "Audio focus request failed", error)
+        }
+    }
+
+    private fun abandonAudioFocus() {
+        val am = audioManager ?: return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                focusRequest?.let { am.abandonAudioFocusRequest(it) }
+            } else {
+                @Suppress("DEPRECATION")
+                am.abandonAudioFocus(audioFocusListener)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun handleMediaKeyIntent(intent: Intent?): Boolean {
+        if (intent == null) return false
+        val event: KeyEvent? = if (Build.VERSION.SDK_INT >= 33) {
+            intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
+        }
+        if (event == null) return false
+        if (event.action != KeyEvent.ACTION_DOWN || event.repeatCount > 0) return true
+        return when (event.keyCode) {
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+            KeyEvent.KEYCODE_HEADSETHOOK -> {
+                // Use real WebView audio state toggle so double-tap on earbuds always pauses AND resumes!
+                send("play")
+                true
+            }
+            KeyEvent.KEYCODE_MEDIA_PLAY -> {
+                send("resume")
+                true
+            }
+            KeyEvent.KEYCODE_MEDIA_PAUSE,
+            KeyEvent.KEYCODE_MEDIA_STOP -> {
+                send("pause")
+                true
+            }
+            KeyEvent.KEYCODE_MEDIA_NEXT -> {
+                send("next")
+                true
+            }
+            KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
+                send("prev")
+                true
+            }
+            else -> false
+        }
+    }
+
     private fun send(cmd: String, position: Long? = null) {
+        if (cmd == "play" || cmd == "resume" || cmd == "next" || cmd == "prev") {
+            requestAudioFocus()
+            if (!session.isActive) session.isActive = true
+            // Hold a brief wake lock so locked-screen headphone unpause never stalls before WebView runs JS.
+            if (!wake.isHeld) {
+                try {
+                    wake.acquire(6_000L)
+                } catch (_: Throwable) {
+                }
+            }
+        }
         val message = JSONObject().put("cmd", cmd)
         if (position != null) message.put("position", position / 1000.0)
         val payload = message.toString()
@@ -87,6 +209,7 @@ class MediaPlaybackService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        audioManager = getSystemService(AudioManager::class.java)
         if (Build.VERSION.SDK_INT >= 26) {
             requireNotNull(getSystemService(NotificationManager::class.java)).createNotificationChannel(
                 NotificationChannel(CHANNEL, "RuzTune", NotificationManager.IMPORTANCE_LOW)
@@ -94,8 +217,30 @@ class MediaPlaybackService : Service() {
         }
         wake = requireNotNull(getSystemService(PowerManager::class.java))
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RuzTune:Playback")
+        wake.setReferenceCounted(false)
+
         session = MediaSession(this, "RuzTune")
+        @Suppress("DEPRECATION")
+        session.setFlags(
+            MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or
+                MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS
+        )
+        try {
+            val mbIntent = Intent(Intent.ACTION_MEDIA_BUTTON)
+                .setClass(this, MediaPlaybackService::class.java)
+            val mbFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+                if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
+            @Suppress("DEPRECATION")
+            session.setMediaButtonReceiver(PendingIntent.getService(this, 10, mbIntent, mbFlags))
+        } catch (error: Throwable) {
+            Log.w("RuzTune", "Media button receiver registration skipped", error)
+        }
+
         session.setCallback(object : MediaSession.Callback() {
+            override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
+                return if (handleMediaKeyIntent(mediaButtonIntent)) true
+                else super.onMediaButtonEvent(mediaButtonIntent)
+            }
             override fun onPlay() = send("resume")
             override fun onPause() = send("pause")
             override fun onStop() = send("pause")
@@ -104,6 +249,7 @@ class MediaPlaybackService : Service() {
             override fun onSeekTo(pos: Long) = send("seek", pos)
         })
         session.isActive = true
+
         try {
             val filter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
             if (Build.VERSION.SDK_INT >= 33) {
@@ -123,12 +269,16 @@ class MediaPlaybackService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val state = latest
+        if (intent?.action == Intent.ACTION_MEDIA_BUTTON) {
+            handleMediaKeyIntent(intent)
+            return START_NOT_STICKY
+        }
         if (state == null) {
             stopSelf()
         } else {
             if (previous == null) update(state)
             when (val action = intent?.action) {
-                "prev", "resume", "pause", "next" -> send(action)
+                "prev", "resume", "pause", "next", "play" -> send(action)
             }
         }
         return START_NOT_STICKY
@@ -141,11 +291,17 @@ class MediaPlaybackService : Service() {
         val actions = PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
             PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_STOP or
             PlaybackState.ACTION_SKIP_TO_PREVIOUS or PlaybackState.ACTION_SKIP_TO_NEXT
+
+        // Keep session active even while paused so Bluetooth headphone play/pause toggles always reach RuzTune!
+        if (!session.isActive) session.isActive = true
+        if (playing) requestAudioFocus()
+
         session.setPlaybackState(PlaybackState.Builder()
             .setActions(if (seekable) actions or PlaybackState.ACTION_SEEK_TO else actions)
             .setState(
                 if (playing) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED,
-                (state.optDouble("position", 0.0) * 1000).toLong(), if (playing) 1f else 0f
+                (state.optDouble("position", 0.0) * 1000).toLong(),
+                if (playing) 1f else 0f
             ).build())
 
         val old = previous
@@ -169,8 +325,11 @@ class MediaPlaybackService : Service() {
         val art = if (coverUrl.isNotEmpty() && loadedCoverUrl == coverUrl) loadedArtwork else null
         publishMetadataAndNotification(state, art)
 
-        if (playing && !wake.isHeld) wake.acquire()
-        if (!playing && wake.isHeld) wake.release()
+        if (playing) {
+            if (!wake.isHeld) wake.acquire()
+        } else {
+            if (wake.isHeld) wake.release()
+        }
     }
 
     private fun publishMetadataAndNotification(state: JSONObject, artwork: Bitmap?) {
@@ -299,6 +458,7 @@ class MediaPlaybackService : Service() {
         current = null
         latest = null
         loadedArtwork = null
+        abandonAudioFocus()
         if (noisyRegistered) {
             try {
                 unregisterReceiver(becomingNoisyReceiver)
@@ -307,6 +467,7 @@ class MediaPlaybackService : Service() {
             noisyRegistered = false
         }
         artworkExecutor.shutdownNow()
+        session.isActive = false
         session.release()
         if (wake.isHeld) wake.release()
         stopForeground(STOP_FOREGROUND_REMOVE)

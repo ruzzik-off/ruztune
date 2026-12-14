@@ -72,7 +72,10 @@ pub fn run() {
                 android::set_commands(server.commands.clone());
             }
             #[cfg(target_os = "ios")]
-            ios::set_commands(server.commands.clone());
+            {
+                ios::set_base_url(root.clone());
+                ios::set_commands(server.commands.clone());
+            }
             app.manage(server);
             let builder =
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::External(root.clone()))

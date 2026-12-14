@@ -175,6 +175,9 @@ pub async fn settings(State(a): State<Shared>, Json(v): Json<Value>) -> Api {
     }
     let response = a.update(|s| s["settings"] = v["settings"].clone()).await?;
     a.bridge.on_settings(&v["settings"]);
+    if let Some(theme) = v["settings"]["theme"].as_str() {
+        a.bridge.set_theme(theme);
+    }
     Ok(response)
 }
 

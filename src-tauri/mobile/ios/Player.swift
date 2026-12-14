@@ -28,6 +28,23 @@ public func openLogin() {
     }
 }
 
+@_cdecl("ruztune_clear_vk")
+public func clearVkSession() {
+    DispatchQueue.main.async {
+        let store = WKWebsiteDataStore.default()
+        store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: Date(timeIntervalSince1970: 0)) {}
+    }
+}
+
+@_cdecl("ruztune_download")
+public func downloadTrack(_ urlPtr: UnsafePointer<CChar>, _ namePtr: UnsafePointer<CChar>) {
+    let urlStr = String(cString: urlPtr)
+    let filename = String(cString: namePtr)
+    DispatchQueue.main.async {
+        Player.shared.download(urlStr: urlStr, filename: filename)
+    }
+}
+
 private struct Snapshot: Decodable {
     let id, title, artist, album: String
     let cover: String?
@@ -47,9 +64,21 @@ private final class Player {
 
     func install(_ view: WKWebView, _ send: @escaping SendCommand) {
         self.view = view
+        let dark = UIColor(red: 10.0 / 255.0, green: 11.0 / 255.0, blue: 13.0 / 255.0, alpha: 1.0)
+        view.isOpaque = false
+        view.backgroundColor = dark
+        view.scrollView.backgroundColor = dark
+        view.scrollView.bouncesZoom = false
+        view.scrollView.minimumZoomScale = 1.0
+        view.scrollView.maximumZoomScale = 1.0
+        view.scrollView.pinchGestureRecognizer?.isEnabled = false
+
         activate()
 
         func command(_ name: String, position: Double? = nil) -> MPRemoteCommandHandlerStatus {
+            if name == "resume" || name == "play" || name == "next" || name == "prev" {
+                activate()
+            }
             var payload: [String: Any] = ["cmd": name]
             if let position = position { payload["position"] = position }
             guard let data = try? JSONSerialization.data(withJSONObject: payload),
@@ -95,6 +124,66 @@ private final class Player {
                 }
                 resumeAfterInterruption = false
             }
+        }
+    }
+
+    func download(urlStr: String, filename: String) {
+        guard let url = URL(string: urlStr), url.host == "127.0.0.1" else {
+            notifyDownload(ok: false, filename: filename, error: "Некорректная ссылка")
+            return
+        }
+        let clean = filename
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeName = clean.isEmpty ? "RuzTune_Track.mp3" : (clean.lowercased().hasSuffix(".mp3") ? clean : "\(clean).mp3")
+
+        URLSession.shared.downloadTask(with: url) { [weak self] tempURL, response, error in
+            guard let self = self else { return }
+            if let error = error {
+                self.notifyDownload(ok: false, filename: safeName, error: error.localizedDescription)
+                return
+            }
+            guard let tempURL = tempURL,
+                  let http = response as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode) else {
+                self.notifyDownload(ok: false, filename: safeName, error: "Ошибка загрузки файла")
+                return
+            }
+            let dest = FileManager.default.temporaryDirectory.appendingPathComponent(safeName)
+            try? FileManager.default.removeItem(at: dest)
+            do {
+                try FileManager.default.moveItem(at: tempURL, to: dest)
+            } catch {
+                self.notifyDownload(ok: false, filename: safeName, error: error.localizedDescription)
+                return
+            }
+            DispatchQueue.main.async {
+                guard let view = self.view,
+                      let root = view.window?.rootViewController else {
+                    self.notifyDownload(ok: true, filename: safeName, location: "Файлы")
+                    return
+                }
+                let activity = UIActivityViewController(activityItems: [dest], applicationActivities: nil)
+                if let pop = activity.popoverPresentationController {
+                    pop.sourceView = view
+                    pop.sourceRect = CGRect(x: view.bounds.midX, y: view.bounds.maxY - 60, width: 1, height: 1)
+                }
+                root.present(activity, animated: true)
+                self.notifyDownload(ok: true, filename: safeName, location: "Сохраните в Файлы")
+            }
+        }.resume()
+    }
+
+    private func notifyDownload(ok: Bool, filename: String, location: String = "", error: String = "") {
+        let payload: [String: Any] = ["ok": ok, "filename": filename, "location": location, "error": error]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let json = String(data: data, encoding: .utf8) else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.view?.evaluateJavaScript(
+                "window.dispatchEvent(new CustomEvent('ruztune-download-done',{detail:\(json)}));",
+                completionHandler: nil
+            )
         }
     }
 

@@ -69,6 +69,38 @@ impl PlatformBridge for Android {
         self.dispatch("vk-login".into());
     }
 
+    fn clear_vk_session(&self) {
+        self.dispatch("vk-logout".into());
+    }
+
+    fn download_track(&self, path: &str, filename: &str) -> bool {
+        let Some(base) = BASE_URL.get() else {
+            return false;
+        };
+        let Ok(full) = base.join(path) else {
+            return false;
+        };
+        self.dispatch(
+            serde_json::json!({
+                "type": "download",
+                "url": full.to_string(),
+                "filename": filename
+            })
+            .to_string(),
+        );
+        true
+    }
+
+    fn set_theme(&self, theme: &str) {
+        self.dispatch(
+            serde_json::json!({
+                "type": "theme",
+                "theme": theme
+            })
+            .to_string(),
+        );
+    }
+
     fn on_player_sync(&self, state: PlayerState) {
         let cover_url = resolve_cover_url(state.cover.as_deref());
         self.dispatch(

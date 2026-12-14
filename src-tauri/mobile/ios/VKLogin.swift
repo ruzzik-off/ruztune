@@ -3,7 +3,7 @@ import WebKit
 
 final class VKLogin: UIViewController, WKNavigationDelegate {
     private weak var player: WKWebView?
-    private let authorize = "https://oauth.vk.com/authorize?client_id=6463690&display=page&redirect_uri=https://oauth.vk.com/blank.html&scope=audio,offline&response_type=token&v=5.131"
+    private let authorize = "https://oauth.vk.com/authorize?client_id=6463690&display=page&redirect_uri=https://oauth.vk.com/blank.html&scope=audio,offline&response_type=token&revoke=1&v=5.131"
 
     init(player: WKWebView) {
         self.player = player

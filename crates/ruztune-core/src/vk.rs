@@ -94,13 +94,24 @@ fn tracks(v: &Value) -> Vec<Value> {
 
 async fn library(a: &App, key: &str, mut params: Value) -> Api<(Vec<Value>, u64)> {
     let mut out = vec![];
+    let mut seen_ids = HashSet::new();
+    let mut offset = 0usize;
     loop {
         params["count"] = json!(1000);
-        params["offset"] = json!(out.len());
+        params["offset"] = json!(offset);
         let page = call(a, key, "audio.get", params.clone()).await?;
         let count = page["count"].as_u64().unwrap_or(items(&page).len() as u64);
-        out.extend(tracks(&page));
-        if items(&page).len() < 50 || out.len() as u64 >= count {
+        let page_tracks = tracks(&page);
+        let batch_len = page_tracks.len();
+        offset += batch_len;
+        for t in page_tracks {
+            if let Some(id) = t["id"].as_str() {
+                if seen_ids.insert(id.to_owned()) {
+                    out.push(t);
+                }
+            }
+        }
+        if batch_len < 50 || offset as u64 >= count {
             return Ok((out, count));
         }
         tokio::time::sleep(Duration::from_millis(340)).await;
@@ -177,11 +188,128 @@ pub async fn connect(State(a): State<Shared>, Json(req): Json<Token>) -> Api {
 pub async fn disconnect(State(a): State<Shared>) -> Api {
     *a.vk_lib_cache.lock().await = None;
     *a.vk_recs_cache.lock().await = None;
+    a.bridge.clear_vk_session();
     a.update(|s| {
         s["vkToken"] = json!("");
         s["mixHistory"] = json!({})
     })
     .await
+}
+
+pub async fn resolve_tracks(a: &App, raw_token: &str, metas: &[Value]) -> Vec<Value> {
+    if metas.is_empty() {
+        return vec![];
+    }
+    let key = token(raw_token);
+    let mut resolved_by_key: std::collections::HashMap<String, Value> =
+        std::collections::HashMap::new();
+
+    if !key.is_empty() {
+        // 1. Fast batch resolve via VK audio.getById (up to 80 per call)
+        let mut pair_ids: Vec<String> = Vec::new();
+        for m in metas {
+            if let (Some(o), Some(id)) = (m["vkOwnerId"].as_i64(), m["vkAudioId"].as_i64()) {
+                pair_ids.push(format!("{o}_{id}"));
+            }
+        }
+        for chunk in pair_ids.chunks(80) {
+            if chunk.is_empty() {
+                continue;
+            }
+            if let Ok(res) = call(
+                a,
+                key,
+                "audio.getById",
+                json!({"audios": chunk.join(",")}),
+            )
+            .await
+            {
+                let list = res
+                    .as_array()
+                    .or_else(|| res["items"].as_array())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                for raw in list {
+                    let tr = track(raw);
+                    if !tr["url"].as_str().unwrap_or("").is_empty() {
+                        if let Some(id) = tr["id"].as_str() {
+                            resolved_by_key.insert(id.to_owned(), tr);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Fallback search for tracks whose original copy is private/unavailable (cap 12)
+        let mut fallback_queries: Vec<(String, String)> = Vec::new();
+        for m in metas {
+            let meta_key = m["key"].as_str().unwrap_or("").to_owned();
+            let vk_id = match (m["vkOwnerId"].as_i64(), m["vkAudioId"].as_i64()) {
+                (Some(o), Some(id)) => format!("vk_{o}_{id}"),
+                _ => meta_key.clone(),
+            };
+            if resolved_by_key.contains_key(&vk_id) || resolved_by_key.contains_key(&meta_key) {
+                continue;
+            }
+            let artist = m["artist"].as_str().unwrap_or("").trim();
+            let title = m["title"].as_str().unwrap_or("").trim();
+            if !artist.is_empty() && !title.is_empty() && fallback_queries.len() < 12 {
+                fallback_queries.push((meta_key, format!("{artist} {title}")));
+            }
+        }
+        for (meta_key, q) in fallback_queries {
+            if let Ok(res) = call(
+                a,
+                key,
+                "audio.search",
+                json!({"q": q, "count": 3, "auto_complete": 1, "sort": 2}),
+            )
+            .await
+            {
+                if let Some(found) = tracks(&res)
+                    .into_iter()
+                    .find(|t| !t["url"].as_str().unwrap_or("").is_empty())
+                {
+                    resolved_by_key.insert(meta_key, found);
+                }
+            }
+        }
+    }
+
+    metas
+        .iter()
+        .map(|m| {
+            let meta_key = m["key"].as_str().unwrap_or("").to_owned();
+            let vk_id = match (m["vkOwnerId"].as_i64(), m["vkAudioId"].as_i64()) {
+                (Some(o), Some(id)) => format!("vk_{o}_{id}"),
+                _ => meta_key.clone(),
+            };
+            let found = resolved_by_key
+                .get(&vk_id)
+                .or_else(|| resolved_by_key.get(&meta_key));
+            let cover = found
+                .and_then(|t| t["cover"].as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| m["cover"].as_str().filter(|s| !s.is_empty()));
+            json!({
+                "id": found.and_then(|t| t["id"].as_str()).unwrap_or(if vk_id.is_empty() { &meta_key } else { &vk_id }),
+                "sharedKey": if meta_key.is_empty() { &vk_id } else { &meta_key },
+                "source": "vk",
+                "filename": null,
+                "vkOwnerId": found.map(|t| t["vkOwnerId"].clone()).unwrap_or_else(|| m["vkOwnerId"].clone()),
+                "vkAudioId": found.map(|t| t["vkAudioId"].clone()).unwrap_or_else(|| m["vkAudioId"].clone()),
+                "artist": m["artist"].as_str().filter(|s| !s.is_empty()).or_else(|| found.and_then(|t| t["artist"].as_str())).unwrap_or("Неизвестный"),
+                "title": m["title"].as_str().filter(|s| !s.is_empty()).or_else(|| found.and_then(|t| t["title"].as_str())).unwrap_or("Без названия"),
+                "album": m["album"].as_str().filter(|s| !s.is_empty()).or_else(|| found.and_then(|t| t["album"].as_str())).unwrap_or("Общая папка"),
+                "cover": cover.map(Value::from).unwrap_or(Value::Null),
+                "duration": found.and_then(|t| t["duration"].as_u64()).filter(|&d| d > 0).or_else(|| m["duration"].as_u64()).unwrap_or(0),
+                "rawUrl": found.and_then(|t| t["rawUrl"].as_str()).unwrap_or(""),
+                "url": found.and_then(|t| t["url"].as_str()).unwrap_or(""),
+                "addedBy": m["addedBy"].as_str().unwrap_or(""),
+                "addedAt": m["addedAt"].as_u64().unwrap_or(0)
+            })
+        })
+        .collect()
 }
 
 #[derive(Deserialize)]

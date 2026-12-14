@@ -25,6 +25,7 @@ use url::Url;
 mod library;
 mod media;
 mod radio;
+mod shared;
 mod vk;
 
 #[derive(Clone, Debug, Deserialize, Serialize, Default)]
@@ -62,6 +63,11 @@ pub enum PlayerCommand {
 
 pub trait PlatformBridge: Send + Sync + 'static {
     fn open_vk_login(&self) {}
+    fn clear_vk_session(&self) {}
+    fn download_track(&self, _url: &str, _filename: &str) -> bool {
+        false
+    }
+    fn set_theme(&self, _theme: &str) {}
     fn toggle_fullscreen(&self) {}
     fn toggle_hud(&self) {}
     fn show_hud(&self) {}
@@ -166,6 +172,9 @@ async fn serve(
 ) -> anyhow::Result<RunningServer> {
     let state = library::load(&config.data_dir).await?;
     bridge.on_settings(&state["settings"]);
+    if let Some(theme) = state["settings"]["theme"].as_str() {
+        bridge.set_theme(theme);
+    }
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
     let addr = listener.local_addr()?;
     let (shutdown, stop) = oneshot::channel();
@@ -207,6 +216,12 @@ async fn serve(
         .route("/music/{filename}", get(library::music))
         .route("/api/download", get(media::download))
         .route("/api/download/save", post(media::save))
+        .route("/api/mobile/download", post(media::mobile_download))
+        .route("/api/shared/create", post(shared::create))
+        .route("/api/shared/join", post(shared::join))
+        .route("/api/shared/fetch", post(shared::fetch))
+        .route("/api/shared/tracks/add", post(shared::add_track))
+        .route("/api/shared/tracks/remove", post(shared::remove_track))
         .route("/api/vk/stream", get(media::stream))
         .route("/api/radio/stream", get(media::stream))
         .route("/api/cover-proxy", get(media::stream))

@@ -89,7 +89,7 @@ async function loadReleaseData() {
       const rel = await res.json();
       if (Array.isArray(rel.assets) && rel.assets.length > 0) {
         return {
-          tagName: rel.tag_name || "v0.1.6",
+          tagName: rel.tag_name || "v0.1.7",
           url: rel.html_url || RELEASES_PAGE,
           assets: rel.assets.map((a) => ({
             name: a.name,
@@ -140,7 +140,7 @@ function select(id) {
       .map((ext) => {
         const a = asset(ext);
         if (!a) {
-          return `<div class="file"><div>${types[extensions.indexOf(ext)]}<small>Собирается в релизе ${releaseData.tagName || "v0.1.6"}...</small></div><a class="primary" href="${RELEASES_PAGE}">${icon("download")}Релизы</a></div>`;
+          return `<div class="file"><div>${types[extensions.indexOf(ext)]}<small>Собирается в релизе ${releaseData.tagName || "v0.1.7"}...</small></div><a class="primary" href="${RELEASES_PAGE}">${icon("download")}Релизы</a></div>`;
         }
         const sizeLabel = a.size ? ` · ${(a.size / 1e6).toFixed(1).replace(".", ",")} МБ` : "";
         return `<div class="file"><div>${types[extensions.indexOf(ext)]}${sizeLabel}<small>${a.name}</small></div><a class="primary" aria-label="Скачать ${a.name}" href="${a.url}">${icon("download")}Скачать</a></div>`;
@@ -176,4 +176,45 @@ select(Math.max(detected, 0));
 if (detected < 0) {
   $("#quick").href = "#download";
   $("#quick").textContent = "Выбрать платформу";
+}
+
+// Show clean shared-folder invite card when someone opens ?folder=rt_...
+const sharedFolderCode = new URLSearchParams(location.search).get("folder")?.trim() || "";
+if (/^rt_[a-z0-9]{8,24}$/.test(sharedFolderCode)) {
+  const banner = document.createElement("div");
+  banner.style.cssText =
+    "margin:0 0 20px;padding:16px 18px;border-radius:16px;border:1px solid rgba(255,255,255,0.18);background:rgba(255,255,255,0.06);backdrop-filter:blur(16px);display:flex;flex-direction:column;gap:10px;max-width:460px";
+  banner.innerHTML = `
+    <div style="font-size:11px;font-weight:700;letter-spacing:0.08em;opacity:0.7">ПРИГЛАШЕНИЕ В ОБЩУЮ ПАПКУ RUZTUNE</div>
+    <div id="sharedFolderTitle" style="font-size:18px;font-weight:700">Общая папка · ${sharedFolderCode}</div>
+    <div id="sharedFolderMeta" style="font-size:13px;opacity:0.75">Откройте RuzTune → Плейлисты → «+» → «Присоединиться по ссылке» и вставьте код ниже.</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+      <code style="padding:7px 10px;border-radius:10px;background:rgba(0,0,0,0.35);font-size:13px;font-weight:700">${sharedFolderCode}</code>
+      <button id="copyInviteCodeBtn" class="primary" type="button" style="padding:8px 14px;font-size:13px;cursor:pointer">Скопировать код</button>
+    </div>
+  `;
+  const intro = $(".hero .intro");
+  if (intro) intro.prepend(banner);
+  banner.querySelector("#copyInviteCodeBtn")?.addEventListener("click", async (e) => {
+    try {
+      await navigator.clipboard.writeText(sharedFolderCode);
+      e.currentTarget.textContent = "Скопировано!";
+    } catch {
+      e.currentTarget.textContent = sharedFolderCode;
+    }
+  });
+  fetch(`https://ruztune-sync.netlify.app/api/folders/${sharedFolderCode}`)
+    .then((r) => (r.ok ? r.json() : null))
+    .then((data) => {
+      if (!data?.folder) return;
+      const tEl = $("#sharedFolderTitle");
+      const mEl = $("#sharedFolderMeta");
+      if (tEl) tEl.textContent = `«${data.folder.title}»`;
+      if (mEl) {
+        const cnt = (data.folder.tracks || []).length;
+        const mem = (data.folder.members || []).length;
+        mEl.textContent = `${cnt} трек(ов) • ${mem} участн. Вставьте код в RuzTune → Плейлисты → «+» → «Присоединиться по ссылке».`;
+      }
+    })
+    .catch(() => {});
 }

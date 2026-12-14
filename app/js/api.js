@@ -91,6 +91,43 @@ export const api = {
       body: JSON.stringify({ url, name, addToLibrary }),
     }),
 
+  downloadMobile: (url, name) =>
+    jsonReq("/api/mobile/download", {
+      method: "POST",
+      body: JSON.stringify({ url, name }),
+    }),
+
+  // Collaborative Shared Folders (Cloud Sync via Netlify Blobs)
+  createSharedFolder: (title, creator = "", tracks = []) =>
+    jsonReq("/api/shared/create", {
+      method: "POST",
+      body: JSON.stringify({ title, creator, tracks }),
+    }),
+
+  joinSharedFolder: (link, member = "", token = "") =>
+    jsonReq("/api/shared/join", {
+      method: "POST",
+      body: JSON.stringify({ link, member, token }),
+    }),
+
+  fetchSharedFolder: (id, token = "") =>
+    jsonReq("/api/shared/fetch", {
+      method: "POST",
+      body: JSON.stringify({ id, token }),
+    }),
+
+  addSharedFolderTrack: (id, track, addedBy = "") =>
+    jsonReq("/api/shared/tracks/add", {
+      method: "POST",
+      body: JSON.stringify({ id, track, addedBy }),
+    }),
+
+  removeSharedFolderTrack: (id, key) =>
+    jsonReq("/api/shared/tracks/remove", {
+      method: "POST",
+      body: JSON.stringify({ id, key }),
+    }),
+
   // Native Desktop Bridges
   openNativeVkLogin: () => jsonReq("/api/desktop/vk-login", { method: "POST", body: "{}" }),
   toggleFullscreen: () => jsonReq("/api/desktop/fullscreen", { method: "POST", body: "{}" }),

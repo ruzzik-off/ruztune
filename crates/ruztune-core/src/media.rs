@@ -196,7 +196,7 @@ async fn bounded(res: reqwest::Response) -> Api<Vec<u8>> {
     Ok(bytes)
 }
 
-fn filename(name: &str) -> String {
+pub fn filename(name: &str) -> String {
     let clean = name.replace(
         [
             '/', '\\', ':', '*', '?', '"', '<', '>', '|', '\0', '\r', '\n',
@@ -281,6 +281,21 @@ pub async fn save(State(a): State<Shared>, Json(src): Json<Source>) -> Api {
         None
     };
     Ok(Json(json!({"ok":true,"filename":name,"track":track})))
+}
+
+pub async fn mobile_download(State(a): State<Shared>, Json(src): Json<Source>) -> Api {
+    let clean_name = filename(&src.name);
+    let download_path = format!(
+        "/api/download?url={}&name={}",
+        library::encode(&src.url),
+        library::encode(&clean_name)
+    );
+    let native = a.bridge.download_track(&download_path, &clean_name);
+    Ok(Json(json!({
+        "ok": true,
+        "native": native,
+        "filename": clean_name
+    })))
 }
 
 #[cfg(test)]
