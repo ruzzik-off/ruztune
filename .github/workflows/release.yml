@@ -147,7 +147,7 @@ jobs:
           if-no-files-found: error
 
   ios:
-    runs-on: macos-15-intel
+    runs-on: macos-15
     env:
       IPHONEOS_DEPLOYMENT_TARGET: '15.0'
     steps:
