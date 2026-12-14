@@ -147,7 +147,7 @@ jobs:
           if-no-files-found: error
 
   ios:
-    runs-on: macos-15
+    runs-on: macos-latest
     env:
       IPHONEOS_DEPLOYMENT_TARGET: '15.0'
     steps:
@@ -216,7 +216,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [linux, windows, android, ios]
+    needs: [linux, windows, android]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -238,7 +238,7 @@ jobs:
           cat > release-notes.md <<EOF
           ## RuzTune $TAG
 
-          Кроссплатформенный музыкальный плеер (локальная библиотека, VK Музыка, интернет-радио) на едином Rust-ядре и Tauri v2.
+          Кроссплатформенный музыкальный плеер (локальная библиотека, VK Музыка, общие папки и интернет-радио) на едином Rust-ядре и Tauri v2.
 
           ### Скачать и запустить
 
@@ -263,3 +263,29 @@ jobs:
           else
             gh release create "$TAG" release-assets/* --title "RuzTune $TAG" --notes-file release-notes.md
           fi
+
+  publish-ios:
+    needs: [ios, publish]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-ios
+          path: ios-dist
+      - name: Upload iOS IPA to GitHub Release and update SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p sums
+          gh release download "$TAG" -p "SHA256SUMS.txt" -D sums || true
+          ipa_sum="$(cd ios-dist && sha256sum RuzTune-ios-unsigned.ipa)"
+          {
+            if [ -f sums/SHA256SUMS.txt ]; then
+              grep -v 'RuzTune-ios-unsigned\.ipa$' sums/SHA256SUMS.txt || true
+            fi
+            echo "$ipa_sum"
+          } | sort -k2 > ios-dist/SHA256SUMS.txt
+          gh release upload "$TAG" ios-dist/RuzTune-ios-unsigned.ipa ios-dist/SHA256SUMS.txt --clobber

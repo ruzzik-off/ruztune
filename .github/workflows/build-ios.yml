@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   device:
-    runs-on: macos-15
+    runs-on: macos-latest
     env:
       IPHONEOS_DEPLOYMENT_TARGET: '15.0'
     steps:
