@@ -12,8 +12,6 @@ import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.media.AudioAttributes
-import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaSession
@@ -61,9 +59,7 @@ class MediaPlaybackService : Service() {
 
     private lateinit var session: MediaSession
     private lateinit var wake: PowerManager.WakeLock
-    private var audioManager: AudioManager? = null
-    private var focusRequest: AudioFocusRequest? = null
-    private var resumeAfterTransientLoss = false
+    private var wakeIndefinite = false
     private val artworkExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var previous: JSONObject? = null
@@ -74,78 +70,16 @@ class MediaPlaybackService : Service() {
     private val becomingNoisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
-                resumeAfterTransientLoss = false
                 send("pause")
-            }
-        }
-    }
-    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { change ->
-        when (change) {
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                val wasPlaying = latest?.optBoolean("playing", false) == true
-                if (wasPlaying) {
-                    resumeAfterTransientLoss = true
-                    send("pause")
-                }
-            }
-            AudioManager.AUDIOFOCUS_GAIN -> {
-                if (resumeAfterTransientLoss) {
-                    resumeAfterTransientLoss = false
-                    send("resume")
-                }
-            }
-            AudioManager.AUDIOFOCUS_LOSS -> {
-                resumeAfterTransientLoss = false
-                if (latest?.optBoolean("playing", false) == true) {
-                    send("pause")
-                }
             }
         }
     }
 
     private external fun playerCommand(message: String)
 
-    private fun requestAudioFocus() {
-        val am = audioManager ?: return
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val req = focusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                    .setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                            .build()
-                    )
-                    .setAcceptsDelayedFocusGain(false)
-                    .setOnAudioFocusChangeListener(audioFocusListener, mainHandler)
-                    .build().also { focusRequest = it }
-                am.requestAudioFocus(req)
-            } else {
-                @Suppress("DEPRECATION")
-                am.requestAudioFocus(
-                    audioFocusListener,
-                    AudioManager.STREAM_MUSIC,
-                    AudioManager.AUDIOFOCUS_GAIN
-                )
-            }
-        } catch (error: Throwable) {
-            Log.w("RuzTune", "Audio focus request failed", error)
-        }
-    }
-
-    private fun abandonAudioFocus() {
-        val am = audioManager ?: return
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                focusRequest?.let { am.abandonAudioFocusRequest(it) }
-            } else {
-                @Suppress("DEPRECATION")
-                am.abandonAudioFocus(audioFocusListener)
-            }
-        } catch (_: Throwable) {
-        }
-    }
+    // Note: Do NOT request Android AudioFocus here! Chromium WebView owns AudioFocus
+    // for HTML <audio> playback; requesting AudioFocus from MediaPlaybackService revokes
+    // focus from WebView (AUDIOFOCUS_LOSS) ~1ms after play starts and immediately pauses audio.
 
     private fun handleMediaKeyIntent(intent: Intent?): Boolean {
         if (intent == null) return false
@@ -156,11 +90,22 @@ class MediaPlaybackService : Service() {
             intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
         }
         if (event == null) return false
+        val handledKey = when (event.keyCode) {
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+            KeyEvent.KEYCODE_HEADSETHOOK,
+            KeyEvent.KEYCODE_MEDIA_PLAY,
+            KeyEvent.KEYCODE_MEDIA_PAUSE,
+            KeyEvent.KEYCODE_MEDIA_STOP,
+            KeyEvent.KEYCODE_MEDIA_NEXT,
+            KeyEvent.KEYCODE_MEDIA_PREVIOUS -> true
+            else -> false
+        }
+        if (!handledKey) return false
         if (event.action != KeyEvent.ACTION_DOWN || event.repeatCount > 0) return true
         return when (event.keyCode) {
             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
             KeyEvent.KEYCODE_HEADSETHOOK -> {
-                // Use real WebView audio state toggle so double-tap on earbuds always pauses AND resumes!
+                // Use real WebView audio state toggle so earbud taps reliably pause AND resume.
                 send("play")
                 true
             }
@@ -187,10 +132,9 @@ class MediaPlaybackService : Service() {
 
     private fun send(cmd: String, position: Long? = null) {
         if (cmd == "play" || cmd == "resume" || cmd == "next" || cmd == "prev") {
-            requestAudioFocus()
             if (!session.isActive) session.isActive = true
             // Hold a brief wake lock so locked-screen headphone unpause never stalls before WebView runs JS.
-            if (!wake.isHeld) {
+            if (!wakeIndefinite) {
                 try {
                     wake.acquire(6_000L)
                 } catch (_: Throwable) {
@@ -209,7 +153,6 @@ class MediaPlaybackService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        audioManager = getSystemService(AudioManager::class.java)
         if (Build.VERSION.SDK_INT >= 26) {
             requireNotNull(getSystemService(NotificationManager::class.java)).createNotificationChannel(
                 NotificationChannel(CHANNEL, "RuzTune", NotificationManager.IMPORTANCE_LOW)
@@ -294,7 +237,6 @@ class MediaPlaybackService : Service() {
 
         // Keep session active even while paused so Bluetooth headphone play/pause toggles always reach RuzTune!
         if (!session.isActive) session.isActive = true
-        if (playing) requestAudioFocus()
 
         session.setPlaybackState(PlaybackState.Builder()
             .setActions(if (seekable) actions or PlaybackState.ACTION_SEEK_TO else actions)
@@ -326,8 +268,12 @@ class MediaPlaybackService : Service() {
         publishMetadataAndNotification(state, art)
 
         if (playing) {
-            if (!wake.isHeld) wake.acquire()
+            if (!wakeIndefinite) {
+                wake.acquire()
+                wakeIndefinite = true
+            }
         } else {
+            wakeIndefinite = false
             if (wake.isHeld) wake.release()
         }
     }
@@ -458,7 +404,6 @@ class MediaPlaybackService : Service() {
         current = null
         latest = null
         loadedArtwork = null
-        abandonAudioFocus()
         if (noisyRegistered) {
             try {
                 unregisterReceiver(becomingNoisyReceiver)
@@ -469,6 +414,7 @@ class MediaPlaybackService : Service() {
         artworkExecutor.shutdownNow()
         session.isActive = false
         session.release()
+        wakeIndefinite = false
         if (wake.isHeld) wake.release()
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
