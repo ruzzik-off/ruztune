@@ -435,10 +435,11 @@ output {
     gap: 4px;
   }
   .platforms {
-    justify-content: space-between;
+    justify-content: center;
+    flex-wrap: wrap;
     width: 100%;
-    max-width: 370px;
-    gap: 3px;
+    max-width: 400px;
+    gap: 8px 14px;
   }
   .platforms button {
     font-size: 12px;

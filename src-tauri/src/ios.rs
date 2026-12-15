@@ -12,6 +12,7 @@ extern "C" {
     fn ruztune_install(view: *mut c_void, send: extern "C" fn(*const c_char) -> i32);
     fn ruztune_sync(json: *const c_char);
     fn ruztune_login();
+    fn ruztune_open_url(url: *const c_char);
     fn ruztune_clear_vk();
     fn ruztune_download(url: *const c_char, filename: *const c_char);
 }
@@ -55,6 +56,14 @@ impl PlatformBridge for Ios {
 
     fn open_vk_login(&self) {
         unsafe { ruztune_login() }
+    }
+
+    fn open_external_url(&self, url: &str) -> bool {
+        let Ok(c_url) = CString::new(url) else {
+            return false;
+        };
+        unsafe { ruztune_open_url(c_url.as_ptr()) }
+        true
     }
 
     fn clear_vk_session(&self) {

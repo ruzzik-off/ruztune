@@ -27,7 +27,7 @@ pub async fn load(dir: &FilePath) -> anyhow::Result<Value> {
           "clickThrough":false,"playlistsCollapsed":false,"volume":0.8,"shuffle":false,"repeat":"off",
           "hotkeys":{"playPause":"Space","nextTrack":"Shift+ArrowRight","prevTrack":"Shift+ArrowLeft","toggleHud":"KeyH+KeyJ"}
         },
-        "customPlaylists":[],"likedIds":[],"likedTracksCache":{},"localTracks":[],"vkToken":"","mixHistory":{"date":"","playedIds":[],"seedNonce":0}});
+        "customPlaylists":[],"likedIds":[],"likedTracksCache":{},"localTracks":[],"vkToken":"","vkExchangeToken":"","vkUserId":0,"vkDeviceId":"","vkAuthKind":"","mixHistory":{"date":"","playedIds":[],"seedNonce":0}});
     match fs::read(dir.join("state.json")).await {
         Ok(bytes) => {
             let stored: serde_json::Map<String, Value> = serde_json::from_slice(&bytes)?;

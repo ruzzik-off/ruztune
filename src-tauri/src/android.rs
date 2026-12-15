@@ -69,6 +69,17 @@ impl PlatformBridge for Android {
         self.dispatch("vk-login".into());
     }
 
+    fn open_external_url(&self, url: &str) -> bool {
+        self.dispatch(
+            serde_json::json!({
+                "type": "open-url",
+                "url": url
+            })
+            .to_string(),
+        );
+        true
+    }
+
     fn clear_vk_session(&self) {
         self.dispatch("vk-logout".into());
     }

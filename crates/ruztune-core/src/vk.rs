@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::HashSet;
-pub const UA: &str = "KateMobileAndroid/56 lite-460 (Android 4.4.2; SDK 19; x86; unknown Android SDK built for x86; en)";
-const ALT: &str = "VKAndroidApp/7.26-12345 (Android 12; SDK 31; arm64-v8a; Pixel 6; ru)";
+pub const UA: &str = vk_auth::MOBILE_UA;
+const ALT: &str = vk_auth::LEGACY_UA;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Token {
@@ -18,15 +18,17 @@ async fn call(a: &App, key: &str, method: &str, args: Value) -> Api<Value> {
     if key.is_empty() {
         return Err(bad("Сначала войдите в аккаунт ВКонтакте"));
     }
+    let mut current_key = key.to_owned();
     let mut agent = UA;
     let mut retries = 0;
+    let mut refreshed = false;
     loop {
         let res = a
             .client
             .get(format!("{}{method}", a.vk_base))
             .header(header::USER_AGENT, agent)
             .query(&args)
-            .query(&[("access_token", key), ("v", "5.131")])
+            .query(&[("access_token", current_key.as_str()), ("v", "5.131")])
             .send()
             .await?
             .error_for_status()?
@@ -36,11 +38,20 @@ async fn call(a: &App, key: &str, method: &str, args: Value) -> Api<Value> {
             return Ok(response.clone());
         }
         let e = &res["error"];
-        if agent == UA && matches!(e["error_code"].as_i64(), Some(15 | 25)) {
+        let code = e["error_code"].as_i64();
+        if !refreshed && code == Some(5) {
+            refreshed = true;
+            if let Some(new_key) = vk_auth::refresh_session(a).await {
+                current_key = new_key;
+                agent = UA;
+                continue;
+            }
+        }
+        if agent == UA && matches!(code, Some(15 | 25)) {
             agent = ALT;
             continue;
         }
-        if method == "audio.get" && e["error_code"] == 6 && retries < 3 {
+        if method == "audio.get" && code == Some(6) && retries < 3 {
             retries += 1;
             tokio::time::sleep(Duration::from_millis(600)).await;
             continue;
@@ -158,19 +169,38 @@ pub async fn connect(State(a): State<Shared>, Json(req): Json<Token>) -> Api {
         "photo": u["photo_100"],
         "screenName": u["screen_name"]
     });
-    let _ = a.update(|s| s["vkToken"] = json!(key)).await?;
+    let uid = u["id"].as_i64().unwrap_or(0);
+    let effective_key = {
+        let s = a.state.lock().await;
+        let saved = s["vkToken"].as_str().unwrap_or("");
+        if !saved.is_empty() && saved != key && s["vkUserId"].as_i64() == Some(uid) && uid > 0 {
+            // Keep freshly auto-refreshed token if call() just rotated it during users.get
+            saved.to_owned()
+        } else {
+            key.to_owned()
+        }
+    };
+    let _ = a
+        .update(|s| {
+            s["vkToken"] = json!(effective_key);
+            if uid > 0 {
+                s["vkUserId"] = json!(uid);
+            }
+        })
+        .await?;
     let (lib_res, lists_res) = tokio::join!(
-        library(&a, key, json!({})),
+        library(&a, &effective_key, json!({})),
         call(
             &a,
-            key,
+            &effective_key,
             "audio.getPlaylists",
             json!({"owner_id":u["id"],"count":100,"offset":0}),
         )
     );
     let (tracks, count, warning) = match lib_res {
         Ok((t, n)) => {
-            *a.vk_lib_cache.lock().await = Some((key.to_string(), Instant::now(), t.clone()));
+            *a.vk_lib_cache.lock().await =
+                Some((effective_key.clone(), Instant::now(), t.clone()));
             (t, n, None)
         }
         Err(e) => (vec![], 0, Some(e.1)),
@@ -178,6 +208,7 @@ pub async fn connect(State(a): State<Shared>, Json(req): Json<Token>) -> Api {
     let lists = lists_res.unwrap_or_default();
     Ok(Json(json!({
         "user": user,
+        "token": effective_key,
         "tracks": tracks,
         "totalCount": count,
         "audio_warning": warning,
@@ -188,9 +219,13 @@ pub async fn connect(State(a): State<Shared>, Json(req): Json<Token>) -> Api {
 pub async fn disconnect(State(a): State<Shared>) -> Api {
     *a.vk_lib_cache.lock().await = None;
     *a.vk_recs_cache.lock().await = None;
+    *a.qr_auth.lock().await = None;
     a.bridge.clear_vk_session();
     a.update(|s| {
         s["vkToken"] = json!("");
+        s["vkExchangeToken"] = json!("");
+        s["vkUserId"] = json!(0);
+        s["vkAuthKind"] = json!("");
         s["mixHistory"] = json!({})
     })
     .await

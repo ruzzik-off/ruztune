@@ -36,6 +36,18 @@ public func clearVkSession() {
     }
 }
 
+@_cdecl("ruztune_open_url")
+public func openExternalVkUrl(_ urlPtr: UnsafePointer<CChar>) {
+    let urlStr = String(cString: urlPtr)
+    DispatchQueue.main.async {
+        guard let url = URL(string: urlStr),
+              url.scheme == "https",
+              let host = url.host?.lowercased(),
+              ["qr.vk.ru", "id.vk.ru", "vk.ru", "qr.vk.com", "id.vk.com", "vk.com"].contains(host) else { return }
+        UIApplication.shared.open(url, options: [:], completionHandler: nil)
+    }
+}
+
 @_cdecl("ruztune_download")
 public func downloadTrack(_ urlPtr: UnsafePointer<CChar>, _ namePtr: UnsafePointer<CChar>) {
     let urlStr = String(cString: urlPtr)

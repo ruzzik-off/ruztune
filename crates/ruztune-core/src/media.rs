@@ -1,7 +1,11 @@
 use super::*;
+use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
 use axum::http::Uri;
 use futures_util::StreamExt;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
+
+type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Source {
@@ -196,6 +200,342 @@ async fn bounded(res: reqwest::Response) -> Api<Vec<u8>> {
     Ok(bytes)
 }
 
+fn parse_m3u8_attrs(line: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Some((_, mut rest)) = line.split_once(':') else {
+        return out;
+    };
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches([',', ' ']);
+        let Some((k, after_eq)) = rest.split_once('=') else {
+            break;
+        };
+        let key = k.trim().to_ascii_uppercase();
+        if let Some(quoted) = after_eq.strip_prefix('"') {
+            if let Some((val, tail)) = quoted.split_once('"') {
+                out.insert(key, val.to_owned());
+                rest = tail;
+            } else {
+                break;
+            }
+        } else if let Some((val, tail)) = after_eq.split_once(',') {
+            out.insert(key, val.trim().to_owned());
+            rest = tail;
+        } else {
+            out.insert(key, after_eq.trim().to_owned());
+            break;
+        }
+    }
+    out
+}
+
+fn parse_hex_iv(raw: &str) -> Option<[u8; 16]> {
+    let hex = raw
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| raw.trim().strip_prefix("0X"))
+        .unwrap_or(raw.trim());
+    if hex.is_empty() || hex.len() > 32 {
+        return None;
+    }
+    let padded = format!("{hex:0>32}");
+    let mut iv = [0u8; 16];
+    for (i, slot) in iv.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&padded[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(iv)
+}
+
+fn decrypt_aes128_cbc(data: &[u8], key: &[u8; 16], iv: &[u8; 16]) -> Api<Vec<u8>> {
+    if data.is_empty() || data.len() % 16 != 0 {
+        return Err(bad("Некорректный зашифрованный аудиосегмент"));
+    }
+    let mut buf = data.to_vec();
+    let plain_len = Aes128CbcDec::new(key.into(), iv.into())
+        .decrypt_padded_mut::<Pkcs7>(&mut buf)
+        .map_err(|_| bad("Ошибка расшифровки HLS-сегмента"))?
+        .len();
+    buf.truncate(plain_len);
+    Ok(buf)
+}
+
+fn demux_mpegts_audio(data: &[u8], audio_pid: &mut Option<u16>, out: &mut Vec<u8>) -> bool {
+    if data.len() < 188 {
+        return false;
+    }
+    let Some(start) = data
+        .windows(189)
+        .position(|w| w[0] == 0x47 && w[188] == 0x47)
+        .or_else(|| (data[0] == 0x47 && data.len() == 188).then_some(0))
+    else {
+        return false;
+    };
+    let mut found_ts = false;
+    let mut pos = start;
+    while pos + 188 <= data.len() {
+        let pkt = &data[pos..pos + 188];
+        if pkt[0] != 0x47 {
+            pos += 1;
+            continue;
+        }
+        found_ts = true;
+        pos += 188;
+        let pusi = (pkt[1] & 0x40) != 0;
+        let pid = (((pkt[1] & 0x1F) as u16) << 8) | (pkt[2] as u16);
+        let afc = (pkt[3] >> 4) & 0x03;
+        if (afc & 0x01) == 0 || pid == 0 || pid == 0x1FFF {
+            continue;
+        }
+        let mut idx = 4usize;
+        if (afc & 0x02) != 0 {
+            let af_len = pkt[4] as usize;
+            idx = 5 + af_len;
+            if idx >= 188 {
+                continue;
+            }
+        }
+        let payload = &pkt[idx..188];
+        if pusi && payload.len() >= 9 && payload[0] == 0 && payload[1] == 0 && payload[2] == 1 {
+            let stream_id = payload[3];
+            if (stream_id & 0xE0) == 0xC0 {
+                *audio_pid = Some(pid);
+                let hdr_len = 9 + (payload[8] as usize);
+                if hdr_len < payload.len() {
+                    out.extend_from_slice(&payload[hdr_len..]);
+                }
+            }
+        } else if Some(pid) == *audio_pid {
+            out.extend_from_slice(payload);
+        }
+    }
+    found_ts
+}
+
+struct HlsSegment {
+    url: Url,
+    byte_range: Option<(u64, u64)>,
+    key_url: Option<Url>,
+    iv: Option<[u8; 16]>,
+}
+
+async fn resolve_hls_segments(
+    initial_body: &str,
+    initial_base: &Url,
+) -> Api<Vec<HlsSegment>> {
+    let mut current_body = initial_body.to_owned();
+    let mut current_base = initial_base.clone();
+    let mut visited = HashSet::new();
+
+    for _ in 0..4 {
+        if !visited.insert(current_base.as_str().to_owned()) {
+            return Err(bad("Циклический HLS-плейлист"));
+        }
+        let mut variants: Vec<(u64, Url)> = Vec::new();
+        let mut segments: Vec<HlsSegment> = Vec::new();
+        let mut pending_bw: Option<u64> = None;
+        let mut media_seq: u64 = 0;
+        let mut key_url: Option<Url> = None;
+        let mut key_iv: Option<[u8; 16]> = None;
+        let mut pending_range: Option<(u64, u64)> = None;
+        let mut range_offsets: HashMap<String, u64> = HashMap::new();
+        let mut init_map: Option<HlsSegment> = None;
+        let mut added_init = false;
+
+        for raw_line in current_body.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with("#EXT-X-MEDIA-SEQUENCE:") {
+                if let Some(v) = line.split_once(':').and_then(|(_, n)| n.trim().parse().ok()) {
+                    media_seq = v;
+                }
+                continue;
+            }
+            if line.starts_with("#EXT-X-KEY:") {
+                let attrs = parse_m3u8_attrs(line);
+                let method = attrs
+                    .get("METHOD")
+                    .map(|s| s.to_ascii_uppercase())
+                    .unwrap_or_else(|| "NONE".into());
+                if method == "NONE" {
+                    key_url = None;
+                    key_iv = None;
+                } else if method == "AES-128" {
+                    let uri = attrs
+                        .get("URI")
+                        .ok_or_else(|| bad("Отсутствует ключ шифрования HLS"))?;
+                    key_url = Some(
+                        current_base
+                            .join(uri)
+                            .map_err(|_| bad("Некорректный адрес ключа HLS"))?,
+                    );
+                    key_iv = attrs.get("IV").and_then(|v| parse_hex_iv(v));
+                }
+                continue;
+            }
+            if line.starts_with("#EXT-X-STREAM-INF:") {
+                let attrs = parse_m3u8_attrs(line);
+                pending_bw = Some(
+                    attrs
+                        .get("BANDWIDTH")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0),
+                );
+                continue;
+            }
+            if line.starts_with("#EXT-X-BYTERANGE:") {
+                if let Some((_, spec)) = line.split_once(':') {
+                    let (len_s, off_s) = spec.trim().split_once('@').map_or((spec.trim(), None), |(a, b)| (a, Some(b)));
+                    if let Ok(len) = len_s.parse::<u64>() {
+                        pending_range = Some((len, off_s.and_then(|o| o.parse().ok()).unwrap_or(u64::MAX)));
+                    }
+                }
+                continue;
+            }
+            if line.starts_with("#EXT-X-MAP:") {
+                let attrs = parse_m3u8_attrs(line);
+                if let Some(uri) = attrs.get("URI") {
+                    if let Ok(u) = current_base.join(uri) {
+                        init_map = Some(HlsSegment {
+                            url: u,
+                            byte_range: None,
+                            key_url: key_url.clone(),
+                            iv: key_iv,
+                        });
+                        added_init = false;
+                    }
+                }
+                continue;
+            }
+            if line.starts_with('#') {
+                continue;
+            }
+            let target = current_base
+                .join(line)
+                .map_err(|_| bad("Некорректный сегмент HLS"))?;
+            if let Some(bw) = pending_bw.take() {
+                variants.push((bw, target));
+                continue;
+            }
+            if let Some(map_seg) = init_map.take() {
+                if !added_init {
+                    segments.push(map_seg);
+                    added_init = true;
+                }
+            }
+            let byte_range = pending_range.take().map(|(len, off_raw)| {
+                let key_s = target.as_str().to_owned();
+                let start = if off_raw == u64::MAX {
+                    *range_offsets.get(&key_s).unwrap_or(&0)
+                } else {
+                    off_raw
+                };
+                range_offsets.insert(key_s, start + len);
+                (start, start + len.saturating_sub(1))
+            });
+            let iv = key_url
+                .as_ref()
+                .map(|_| key_iv.unwrap_or_else(|| (media_seq as u128).to_be_bytes()));
+            segments.push(HlsSegment {
+                url: target,
+                byte_range,
+                key_url: key_url.clone(),
+                iv,
+            });
+            media_seq += 1;
+        }
+
+        if let Some((_, best_url)) = variants.into_iter().max_by_key(|(bw, _)| *bw) {
+            let res = remote(best_url.clone(), &HeaderMap::new()).await?;
+            current_base = res.url().clone();
+            let bytes = bounded(res).await?;
+            current_body = String::from_utf8_lossy(&bytes).into_owned();
+            continue;
+        }
+        return Ok(segments);
+    }
+    Err(bad("Слишком глубокий HLS-плейлист"))
+}
+
+async fn assemble_hls_audio(body: &str, base: &Url) -> Api<Vec<u8>> {
+    let segments = resolve_hls_segments(body, base).await?;
+    if segments.is_empty() {
+        return Err(bad("Пустой аудиопоток HLS"));
+    }
+    let mut keys: HashMap<String, [u8; 16]> = HashMap::new();
+    let mut demuxed = Vec::new();
+    let mut raw_fallback = Vec::new();
+    let mut audio_pid: Option<u16> = None;
+    let mut saw_ts = false;
+
+    for seg in segments {
+        let mut h = HeaderMap::new();
+        if let Some((start, end)) = seg.byte_range {
+            if let Ok(v) = format!("bytes={start}-{end}").parse() {
+                h.insert(header::RANGE, v);
+            }
+        }
+        let res = remote(seg.url, &h).await?;
+        let mut bytes = bounded(res).await?;
+        if let Some(kurl) = seg.key_url {
+            let ks = kurl.as_str().to_owned();
+            let key = if let Some(cached) = keys.get(&ks) {
+                *cached
+            } else {
+                let kres = remote(kurl, &HeaderMap::new()).await?;
+                let kb = bounded(kres).await?;
+                let arr: [u8; 16] = kb
+                    .try_into()
+                    .map_err(|_| bad("Некорректный ключ шифрования HLS"))?;
+                keys.insert(ks, arr);
+                arr
+            };
+            let iv = seg.iv.ok_or_else(|| bad("Отсутствует IV для HLS"))?;
+            bytes = decrypt_aes128_cbc(&bytes, &key, &iv)?;
+        }
+        if demuxed.len() + bytes.len() > library::MAX
+            || raw_fallback.len() + bytes.len() > library::MAX
+        {
+            return Err(bad("Недопустимый размер файла"));
+        }
+        if demux_mpegts_audio(&bytes, &mut audio_pid, &mut demuxed) {
+            saw_ts = true;
+        } else {
+            raw_fallback.extend_from_slice(&bytes);
+        }
+    }
+
+    if saw_ts && !demuxed.is_empty() {
+        Ok(demuxed)
+    } else if !raw_fallback.is_empty() {
+        Ok(raw_fallback)
+    } else {
+        Err(bad("Не удалось извлечь аудио из HLS-потока"))
+    }
+}
+
+async fn fetch_download_bytes(raw_url: &str) -> Api<Vec<u8>> {
+    let res = remote(parse(raw_url)?, &HeaderMap::new()).await?;
+    let mime = res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
+    let final_url = res.url().clone();
+    let bytes = bounded(res).await?;
+    let looks_hls = mime.contains("mpegurl")
+        || final_url.path().ends_with(".m3u8")
+        || bytes.starts_with(b"#EXTM3U");
+    if looks_hls {
+        let text = String::from_utf8_lossy(&bytes);
+        assemble_hls_audio(&text, &final_url).await
+    } else {
+        Ok(bytes)
+    }
+}
+
 pub fn filename(name: &str) -> String {
     let clean = name.replace(
         [
@@ -238,7 +578,39 @@ pub async fn download(
             .unwrap()
             .into_response()
     } else {
-        proxy(&src.url, req.headers(), false).await?
+        let parsed = parse(&src.url)?;
+        if parsed.path().ends_with(".m3u8") {
+            let bytes = fetch_download_bytes(&src.url).await?;
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "audio/mpeg")
+                .header(header::CONTENT_LENGTH, bytes.len())
+                .header("x-content-type-options", "nosniff")
+                .body(Body::from(bytes))
+                .unwrap()
+        } else {
+            let res = remote(parsed, req.headers()).await?;
+            let mime = res
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_lowercase();
+            if mime.contains("mpegurl") || res.url().path().ends_with(".m3u8") {
+                let base = res.url().clone();
+                let raw = bounded(res).await?;
+                let bytes = assemble_hls_audio(&String::from_utf8_lossy(&raw), &base).await?;
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "audio/mpeg")
+                    .header(header::CONTENT_LENGTH, bytes.len())
+                    .header("x-content-type-options", "nosniff")
+                    .body(Body::from(bytes))
+                    .unwrap()
+            } else {
+                relay(res, false).await?
+            }
+        }
     };
     out.headers_mut().insert(
         header::CONTENT_DISPOSITION,
@@ -256,7 +628,7 @@ pub async fn save(State(a): State<Shared>, Json(src): Json<Source>) -> Api {
     let bytes = if src.url.starts_with("/music/") {
         fs::read(local(&a, &src.url).await?).await?
     } else {
-        bounded(remote(parse(&src.url)?, &HeaderMap::new()).await?).await?
+        fetch_download_bytes(&src.url).await?
     };
     if bytes.is_empty() || bytes.len() > library::MAX {
         return Err(bad("Недопустимый размер файла"));
@@ -351,5 +723,36 @@ mod tests {
         ] {
             assert!(!public(s.parse().unwrap()))
         }
+    }
+
+    #[test]
+    fn hls_aes128_and_ts_demux() {
+        use aes::cipher::BlockEncryptMut;
+        type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
+        let key = [0x11u8; 16];
+        let iv = parse_hex_iv("0x00000000000000000000000000000005").unwrap();
+        assert_eq!(iv[15], 5);
+        let msg = b"hello-vk-audio-segment";
+        let mut buf = vec![0u8; 32];
+        buf[..msg.len()].copy_from_slice(msg);
+        let ct = Aes128CbcEnc::new((&key).into(), (&iv).into())
+            .encrypt_padded_mut::<Pkcs7>(&mut buf, msg.len())
+            .unwrap()
+            .to_vec();
+        assert_eq!(decrypt_aes128_cbc(&ct, &key, &iv).unwrap(), msg);
+
+        // Build one valid 188-byte MPEG-TS audio PES packet on PID 0x0101
+        let mut pkt = [0u8; 188];
+        pkt[0] = 0x47;
+        pkt[1] = 0x41; // PUSI=1, PID high=1
+        pkt[2] = 0x01; // PID low=1 -> PID 0x0101
+        pkt[3] = 0x10; // payload only
+        pkt[4..13].copy_from_slice(&[0x00, 0x00, 0x01, 0xC0, 0x00, 0x10, 0x80, 0x00, 0x00]);
+        pkt[13..17].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x64]);
+        let mut pid = None;
+        let mut out = Vec::new();
+        assert!(demux_mpegts_audio(&pkt, &mut pid, &mut out));
+        assert_eq!(pid, Some(0x0101));
+        assert_eq!(&out[..4], &[0xFF, 0xFB, 0x90, 0x64]);
     }
 }

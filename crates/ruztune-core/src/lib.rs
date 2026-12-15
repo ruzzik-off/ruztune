@@ -27,6 +27,7 @@ mod media;
 mod radio;
 mod shared;
 mod vk;
+mod vk_auth;
 
 #[derive(Clone, Debug, Deserialize, Serialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -63,6 +64,9 @@ pub enum PlayerCommand {
 
 pub trait PlatformBridge: Send + Sync + 'static {
     fn open_vk_login(&self) {}
+    fn open_external_url(&self, _url: &str) -> bool {
+        false
+    }
     fn clear_vk_session(&self) {}
     fn download_track(&self, _url: &str, _filename: &str) -> bool {
         false
@@ -115,6 +119,7 @@ struct App {
     vk_base: String,
     vk_lib_cache: Mutex<Option<(String, Instant, Vec<Value>)>>,
     vk_recs_cache: Mutex<Option<(String, Instant, Vec<Value>)>>,
+    qr_auth: Mutex<Option<vk_auth::QrSession>>,
 }
 
 type Shared = Arc<App>;
@@ -162,7 +167,7 @@ pub async fn start_server(
     config: CoreConfig,
     bridge: Arc<dyn PlatformBridge>,
 ) -> anyhow::Result<RunningServer> {
-    serve(config, bridge, "https://api.vk.com/method/".into()).await
+    serve(config, bridge, vk_auth::VK_API_BASE.into()).await
 }
 
 async fn serve(
@@ -195,6 +200,7 @@ async fn serve(
             .build()?,
         vk_lib_cache: Mutex::new(None),
         vk_recs_cache: Mutex::new(None),
+        qr_auth: Mutex::new(None),
     });
     let router = Router::new()
         .route(
@@ -228,6 +234,12 @@ async fn serve(
         .route("/api/radio/stations", get(radio::stations))
         .route("/api/vk/connect", post(vk::connect))
         .route("/api/vk/disconnect", post(vk::disconnect))
+        .route("/api/vk/auth/qr/start", post(vk_auth::qr_start))
+        .route("/api/vk/auth/qr/poll", post(vk_auth::qr_poll))
+        .route("/api/vk/auth/qr/code", post(vk_auth::qr_submit_code))
+        .route("/api/vk/auth/qr/cancel", post(vk_auth::qr_cancel))
+        .route("/api/vk/auth/password", post(vk_auth::password_login))
+        .route("/api/vk/open-url", post(vk_auth::open_url))
         .route("/api/vk/playlist_tracks", post(vk::playlist))
         .route("/api/vk/search", post(vk::search))
         .route("/api/vk/audio/{action}", post(vk::modify))

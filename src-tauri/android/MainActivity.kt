@@ -2,6 +2,7 @@ package app.ruztune.player
 
 import android.app.Dialog
 import android.content.ContentValues
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
@@ -217,10 +218,27 @@ class MainActivity : TauriActivity() {
                     applySystemBars(theme)
                     injectSafeAreaInsets()
                 }
+                "open-url" -> {
+                    val url = obj.optString("url", "")
+                    openExternalVkUrl(url)
+                }
                 else -> MediaPlaybackService.sync(this, obj)
             }
         } catch (error: Throwable) {
             Log.w("RuzTune", "Malformed player message", error)
+        }
+    }
+
+    private fun openExternalVkUrl(urlStr: String) {
+        try {
+            val uri = Uri.parse(urlStr)
+            val host = uri.host?.lowercase() ?: return
+            if (uri.scheme != "https") return
+            if (host !in setOf("qr.vk.ru", "id.vk.ru", "vk.ru", "qr.vk.com", "id.vk.com", "vk.com")) return
+            val intent = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+        } catch (error: Throwable) {
+            Log.w("RuzTune", "Failed to open external VK URL", error)
         }
     }
 

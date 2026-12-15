@@ -1,0 +1,43 @@
+name: Build macOS
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Tauri CLI
+        run: npm install --global @tauri-apps/cli@2.13.0
+      - name: Build Universal macOS app
+        run: |
+          set -euo pipefail
+          tauri build --ci --target universal-apple-darwin --bundles app
+          app="target/universal-apple-darwin/release/bundle/macos/RuzTune.app"
+          codesign --force --deep --sign - "$app"
+          ver="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          mkdir -p out-macos
+          stage="$RUNNER_TEMP/RuzTune-dmg"
+          mkdir -p "$stage"
+          ditto "$app" "$stage/RuzTune.app"
+          ln -s /Applications "$stage/Applications"
+          hdiutil create -volname "RuzTune" -srcfolder "$stage" -ov -format UDZO "out-macos/RuzTune_${ver}_universal.dmg"
+          ditto -c -k --sequesterRsrc --keepParent "$app" "out-macos/RuzTune-macos-universal.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RuzTune-macos-universal
+          if-no-files-found: error
+          path: |
+            out-macos/*.dmg
+            out-macos/RuzTune-macos-universal.zip

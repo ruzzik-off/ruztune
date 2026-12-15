@@ -133,6 +133,16 @@ const state = {
   // Library & Persistent Data
   vkUser: null,
   vkToken: "",
+  vkAuthTab: "qr", // "qr" | "password"
+  vkQrUrl: "",
+  vkQrStatus: "idle", // "idle" | "loading" | "waiting" | "scanned" | "need_code" | "declined" | "expired" | "error"
+  vkQrCodeBusy: false,
+  vkPwdLogin: "",
+  vkPwdDraft: "",
+  vkPwdShow: false,
+  vkPwdBusy: false,
+  vkPwd2fa: null, // { method, mask, sid, canRequestSms }
+  vkPwdShowQrHint: false,
   vkTracks: [],
   vkTotalCount: 0,
   vkPlaylists: [],
@@ -866,8 +876,94 @@ function getDisplayedTracks() {
   return list;
 }
 
-// ===== Audio Engine & Native HUD Sync =====
+// ===== Audio Engine (MP3 + Offline HLS .m3u8) & Native HUD Sync =====
 const audioEl = document.getElementById("audioEngine");
+let activeHls = null;
+let audioLoadSeq = 0;
+
+function detachHls() {
+  if (activeHls) {
+    try { activeHls.destroy(); } catch {}
+    activeHls = null;
+  }
+}
+
+function isHlsStream(url, rawUrl = "") {
+  const s1 = String(url || "");
+  const s2 = String(rawUrl || "");
+  return /\.m3u8(\?|$)/i.test(s2) || /\.m3u8(\?|$)/i.test(s1) || /%2em3u8/i.test(s1);
+}
+
+function canPlayNativeHls() {
+  try {
+    const res = audioEl.canPlayType("application/vnd.apple.mpegurl");
+    return res === "probably" || res === "maybe";
+  } catch {
+    return false;
+  }
+}
+
+function prepareAudioSource(url, rawUrl = "", startAt = 0) {
+  const seq = ++audioLoadSeq;
+  detachHls();
+  if (!url) return Promise.reject(new Error("Empty audio URL"));
+
+  if (isHlsStream(url, rawUrl) && !canPlayNativeHls() && typeof window.Hls === "function" && window.Hls.isSupported()) {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const done = (ok, err) => {
+        if (settled) return;
+        settled = true;
+        if (ok) resolve(seq);
+        else reject(err || new Error("HLS load failed"));
+      };
+      const hls = new window.Hls({
+        enableWorker: false,
+        lowLatencyMode: false,
+        maxBufferLength: 30,
+        maxMaxBufferLength: 60,
+        backBufferLength: 30,
+        startPosition: startAt > 0 ? startAt : -1,
+      });
+      activeHls = hls;
+      const timer = setTimeout(() => done(false, new Error("HLS timeout")), 15000);
+      hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+        clearTimeout(timer);
+        if (seq !== audioLoadSeq) {
+          try { hls.destroy(); } catch {}
+          done(false, new Error("Superseded"));
+          return;
+        }
+        done(true);
+      });
+      hls.on(window.Hls.Events.ERROR, (_, data) => {
+        if (!data?.fatal) return;
+        if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR) {
+          try { hls.recoverMediaError(); return; } catch {}
+        }
+        clearTimeout(timer);
+        if (activeHls === hls) detachHls();
+        done(false, new Error(data.details || "HLS fatal error"));
+      });
+      hls.loadSource(url);
+      hls.attachMedia(audioEl);
+    });
+  }
+
+  audioEl.src = url;
+  if (startAt > 0) {
+    audioEl.addEventListener(
+      "loadedmetadata",
+      () => {
+        if (seq === audioLoadSeq) {
+          try { audioEl.currentTime = startAt; } catch {}
+        }
+      },
+      { once: true }
+    );
+  }
+  return Promise.resolve(seq);
+}
 
 let mediaSessionBound = false;
 let lastMediaSessionKey = "";
@@ -995,11 +1091,6 @@ function playTrack(track, queueList = null, fromMix = false, opts = {}) {
   else if (state.activeQueue.length === 0) state.activeQueue = getDisplayedTracks();
 
   state.currentItem = { ...track, isRadio: false, _fromMix: Boolean(fromMix) };
-  if (!same) {
-    audioEl.src = track.url;
-    state.currentTime = 0;
-    state.duration = track.duration || 0;
-  }
   if (fromMix) {
     api.markMixPlayed(track.id).catch(() => {});
   }
@@ -1009,16 +1100,30 @@ function playTrack(track, queueList = null, fromMix = false, opts = {}) {
   const targetVol = state.muted ? 0 : state.settings.volume;
   const shouldFade = Boolean(state.settings.smoothFade && !document.hidden);
   audioEl.volume = shouldFade ? Math.min(targetVol, 0.15) : targetVol;
-  audioEl.play()
-    .then(() => {
-      state.isPlaying = true;
-      if (shouldFade) fadeAudioVolume(audioEl.volume, targetVol, 220);
-      else audioEl.volume = targetVol;
-      pushNowPlayingToBackend(true);
-      syncDynamicAccentForCurrentItem();
-      updatePlaybackUIOnly();
+
+  const readyPromise = same
+    ? Promise.resolve(audioLoadSeq)
+    : (() => {
+        state.currentTime = 0;
+        state.duration = track.duration || 0;
+        return prepareAudioSource(track.url, track.rawUrl || "", 0);
+      })();
+
+  readyPromise
+    .then((seq) => {
+      if (seq !== audioLoadSeq) return;
+      return audioEl.play().then(() => {
+        if (seq !== audioLoadSeq) return;
+        state.isPlaying = true;
+        if (shouldFade) fadeAudioVolume(audioEl.volume, targetVol, 220);
+        else audioEl.volume = targetVol;
+        pushNowPlayingToBackend(true);
+        syncDynamicAccentForCurrentItem();
+        updatePlaybackUIOnly();
+      });
     })
-    .catch(() => {
+    .catch((err) => {
+      if (err?.message === "Superseded") return;
       state.isPlaying = false;
       audioEl.volume = targetVol;
       pushNowPlayingToBackend(true);
@@ -1047,18 +1152,22 @@ function playRadioStation(station) {
   state.duration = 0;
 
   const tryPlay = (src, fallback = false) => {
-    audioEl.src = src;
-    applyEqSettings();
-    audioEl.playbackRate = 1;
-    audioEl.play()
-      .then(() => {
-        state.isPlaying = true;
-        pushNowPlayingToBackend(true);
-        syncDynamicAccentForCurrentItem();
-        showToast(`В эфире: ${station.name}`);
-        updatePlaybackUIOnly();
+    prepareAudioSource(src, station.url, 0)
+      .then((seq) => {
+        if (seq !== audioLoadSeq) return;
+        applyEqSettings();
+        audioEl.playbackRate = 1;
+        return audioEl.play().then(() => {
+          if (seq !== audioLoadSeq) return;
+          state.isPlaying = true;
+          pushNowPlayingToBackend(true);
+          syncDynamicAccentForCurrentItem();
+          showToast(`В эфире: ${station.name}`);
+          updatePlaybackUIOnly();
+        });
       })
-      .catch(() => {
+      .catch((err) => {
+        if (err?.message === "Superseded") return;
         if (!fallback) tryPlay(`/api/radio/stream?url=${encodeURIComponent(station.url)}`, true);
         else {
           state.isPlaying = false;
@@ -1118,21 +1227,20 @@ function resumePlayback(immediate = false) {
   };
 
   audioEl.play().then(onPlayed).catch(() => {
-    // Recover cleanly if a backgrounded stream closed while paused on mobile
+    // Recover cleanly if a backgrounded stream/HLS closed while paused on mobile
     if (state.currentItem?.url) {
       const savedPos = state.currentItem.isRadio ? 0 : (state.currentTime || 0);
-      audioEl.src = state.currentItem.url;
-      if (savedPos > 0) {
-        audioEl.addEventListener("loadedmetadata", () => {
-          try { audioEl.currentTime = savedPos; } catch {}
-        }, { once: true });
-      }
-      audioEl.play().then(onPlayed).catch(() => {
-        state.isPlaying = false;
-        audioEl.volume = targetVol;
-        pushNowPlayingToBackend(true);
-        updatePlaybackUIOnly();
-      });
+      prepareAudioSource(state.currentItem.url, state.currentItem.rawUrl || "", savedPos)
+        .then((seq) => {
+          if (seq !== audioLoadSeq) return;
+          return audioEl.play().then(onPlayed);
+        })
+        .catch(() => {
+          state.isPlaying = false;
+          audioEl.volume = targetVol;
+          pushNowPlayingToBackend(true);
+          updatePlaybackUIOnly();
+        });
     } else {
       state.isPlaying = false;
       audioEl.volume = targetVol;
@@ -1493,8 +1601,13 @@ async function connectVkWithToken(token, silent = false) {
 
   try {
     const data = await api.connectVk(clean);
-    state.vkToken = clean;
+    stopVkQrPolling(false);
+    state.vkToken = data.token || clean;
     state.vkUser = data.user;
+    state.vkPwdDraft = "";
+    state.vkPwd2fa = null;
+    state.vkPwdBusy = false;
+    state.vkPwdShowQrHint = false;
     state.vkTracks = dedupeTracks(data.tracks || []);
     state.vkTotalCount = data.totalCount || state.vkTracks.length;
     state.vkPlaylists = data.playlists || [];
@@ -1528,9 +1641,14 @@ async function connectVkWithToken(token, silent = false) {
 }
 
 async function disconnectVk(silent = false) {
+  stopVkQrPolling(true);
   await api.disconnectVk().catch(() => {});
   state.vkUser = null;
   state.vkToken = "";
+  state.vkPwdDraft = "";
+  state.vkPwd2fa = null;
+  state.vkPwdBusy = false;
+  state.vkPwdShowQrHint = false;
   state.vkTracks = [];
   state.vkTotalCount = 0;
   state.vkPlaylists = [];
@@ -1542,6 +1660,7 @@ async function disconnectVk(silent = false) {
     state.activePlaylistId = null;
   }
   if (state.currentItem?.source === "vk") {
+    detachHls();
     audioEl.pause(); audioEl.src = ""; state.currentItem = null; state.isPlaying = false;
   }
   state.vkModalOpen = false;
@@ -3534,10 +3653,198 @@ function renderWebFloatingHud() {
   });
 }
 
+// ===== Native VK Auth (QR / VK App Deep-Link + HTTP/2 Login/Password + 2FA) =====
+let vkQrPollTimer = null;
+let vkQrSeq = 0;
+
+function stopVkQrPolling(cancelBackend = false) {
+  vkQrSeq++;
+  clearTimeout(vkQrPollTimer);
+  vkQrPollTimer = null;
+  state.vkQrUrl = "";
+  state.vkQrStatus = "idle";
+  state.vkQrCodeBusy = false;
+  if (cancelBackend) api.vkQrCancel().catch(() => {});
+}
+
+function buildQrSvg(url) {
+  if (!url || typeof window.qrcode !== "function") return "";
+  try {
+    const qr = window.qrcode(0, "M");
+    qr.addData(url);
+    qr.make();
+    return qr.createSvgTag({ scalable: true, margin: 1 });
+  } catch {
+    return "";
+  }
+}
+
+async function startVkQrAuth() {
+  stopVkQrPolling(false);
+  const seq = ++vkQrSeq;
+  state.vkQrStatus = "loading";
+  state.vkError = "";
+  renderVkModal();
+  try {
+    const res = await api.vkQrStart();
+    if (seq !== vkQrSeq || !state.vkModalOpen || state.vkAuthTab !== "qr" || state.vkUser) return;
+    state.vkQrUrl = res.authUrl || "";
+    state.vkQrStatus = "waiting";
+    renderVkModal();
+    scheduleVkQrPoll(seq, 1800);
+  } catch (err) {
+    if (seq !== vkQrSeq) return;
+    state.vkQrStatus = "error";
+    state.vkError = err.message || "Не удалось создать QR-код ВКонтакте";
+    renderVkModal();
+  }
+}
+
+function scheduleVkQrPoll(seq, delayMs = 2200) {
+  clearTimeout(vkQrPollTimer);
+  vkQrPollTimer = setTimeout(() => pollVkQrAuth(seq), delayMs);
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (
+    !document.hidden &&
+    state.vkModalOpen &&
+    state.vkAuthTab === "qr" &&
+    !state.vkUser &&
+    (state.vkQrStatus === "waiting" || state.vkQrStatus === "scanned")
+  ) {
+    scheduleVkQrPoll(vkQrSeq, 150);
+  }
+});
+
+async function pollVkQrAuth(seq) {
+  if (seq !== vkQrSeq || !state.vkModalOpen || state.vkAuthTab !== "qr" || state.vkUser) return;
+  try {
+    const res = await api.vkQrPoll();
+    if (seq !== vkQrSeq || !state.vkModalOpen || state.vkAuthTab !== "qr" || state.vkUser) return;
+    if (res.status === "authorized" && res.token) {
+      stopVkQrPolling(false);
+      connectVkWithToken(res.token, false);
+      return;
+    }
+    if (res.status === "waiting" || res.status === "scanned" || res.status === "need_code") {
+      const changed = state.vkQrStatus !== res.status;
+      state.vkQrStatus = res.status;
+      if (changed) renderVkModal();
+      scheduleVkQrPoll(seq, res.status === "waiting" ? 2300 : 1600);
+      return;
+    }
+    state.vkQrStatus = res.status || "expired";
+    state.vkError = res.message || "QR-код истёк. Нажмите «Обновить QR».";
+    renderVkModal();
+  } catch {
+    if (seq === vkQrSeq && state.vkModalOpen && state.vkAuthTab === "qr" && !state.vkUser) {
+      scheduleVkQrPoll(seq, 3200);
+    }
+  }
+}
+
+function get2faHintText(info) {
+  const mask = info?.mask ? ` (${info.mask})` : "";
+  switch (info?.method) {
+    case "sms":
+      return `Введите код из SMS${mask}.`;
+    case "call":
+      return `Введите последние цифры входящего звонка${mask}.`;
+    case "push":
+      return `Подтвердите вход в приложении ВКонтакте или введите код из уведомления${mask}.`;
+    case "email":
+      return `Введите код из письма на почте${mask}.`;
+    default:
+      return `Введите код из приложения ВКонтакте или генератора кодов (2FA)${mask}.`;
+  }
+}
+
+async function submitVkPasswordLogin(forceSms = false) {
+  const loginEl = document.getElementById("vkLoginInput");
+  const pwdEl = document.getElementById("vkPasswordInput");
+  const codeEl = document.getElementById("vk2faCodeInput");
+  if (loginEl) state.vkPwdLogin = loginEl.value.trim();
+  if (pwdEl) state.vkPwdDraft = pwdEl.value;
+  const code = forceSms ? "" : (codeEl ? codeEl.value.trim() : "");
+
+  if (!state.vkPwdLogin || !state.vkPwdDraft) {
+    state.vkError = "Введите телефон или почту и пароль ВКонтакте";
+    renderVkModal();
+    return;
+  }
+  state.vkPwdBusy = true;
+  state.vkError = "";
+  state.vkPwdShowQrHint = false;
+  renderVkModal();
+
+  try {
+    const res = await api.vkPasswordLogin({
+      login: state.vkPwdLogin,
+      password: state.vkPwdDraft,
+      code,
+      forceSms,
+    });
+    state.vkPwdBusy = false;
+    if (res.status === "authorized" && res.token) {
+      state.vkPwdDraft = "";
+      state.vkPwd2fa = null;
+      connectVkWithToken(res.token, false);
+      return;
+    }
+    if (res.status === "need_2fa") {
+      state.vkPwd2fa = {
+        method: res.method || "app",
+        mask: res.mask || "",
+        sid: res.sid || "",
+        canRequestSms: Boolean(res.canRequestSms),
+      };
+      if (forceSms) showToast("Запрос на отправку SMS-кода отправлен в ВК");
+      renderVkModal();
+      setTimeout(() => document.getElementById("vk2faCodeInput")?.focus(), 40);
+      return;
+    }
+    if (res.status === "invalid_code") {
+      state.vkError = res.message || "Неверный код подтверждения";
+      renderVkModal();
+      setTimeout(() => document.getElementById("vk2faCodeInput")?.focus(), 40);
+      return;
+    }
+    if (res.status === "need_captcha" || res.code === "too_many_attempts" || res.code === "phone_verification") {
+      state.vkPwdShowQrHint = true;
+      state.vkError = res.message || "ВКонтакте запросил проверку. Войдите через приложение ВК / QR.";
+      renderVkModal();
+      return;
+    }
+    state.vkError = res.message || "Не удалось войти в ВКонтакте";
+    renderVkModal();
+  } catch (err) {
+    state.vkPwdBusy = false;
+    state.vkError = err.message || "Ошибка подключения к серверу VK";
+    renderVkModal();
+  }
+}
+
+function openVkLoginModalForSwitch() {
+  state.vkModalOpen = true;
+  state.vkError = "";
+  state.vkTokenTabOpen = false;
+  state.vkPwdDraft = "";
+  state.vkPwd2fa = null;
+  state.vkPwdShowQrHint = false;
+  state.vkAuthTab = "qr";
+  renderVkModal();
+}
+
 // ===== Modals (VK Account Login + Logout/Switch, Playlist/Shared Folder, Share Link, Add-to-Playlist) =====
 function renderVkModal() {
   const wrap = document.getElementById("vkModalBackdrop");
   if (!state.vkModalOpen) {
+    stopVkQrPolling(true);
+    state.vkPwdDraft = "";
+    state.vkPwd2fa = null;
+    state.vkPwdBusy = false;
+    state.vkPwdShowQrHint = false;
     wrap.classList.remove("open");
     wrap.setAttribute("aria-hidden", "true");
     wrap.innerHTML = "";
@@ -3546,9 +3853,31 @@ function renderVkModal() {
   wrap.classList.add("open");
   wrap.setAttribute("aria-hidden", "false");
   const isLoggedIn = Boolean(state.vkUser);
+  const isMobile = Boolean(mobileLayout() || window.__RUZTUNE_PLATFORM__?.mobile);
+
+  if (!isLoggedIn && state.vkAuthTab === "qr" && state.vkQrStatus === "idle") {
+    void startVkQrAuth();
+    return;
+  }
+
+  const qrSvg = state.vkQrUrl ? buildQrSvg(state.vkQrUrl) : "";
+  const qrStatusMeta = {
+    loading: { text: "Создаём безопасный QR-код VK...", active: false },
+    waiting: {
+      text: isMobile
+        ? "Нажмите кнопку выше или отсканируйте QR на другом телефоне"
+        : "Отсканируйте камерой телефона или в приложении ВКонтакте",
+      active: false,
+    },
+    scanned: { text: "Отсканировано — нажмите «Подтвердить» в приложении ВК", active: true },
+    need_code: { text: "Введите 6-значный код с экрана телефона", active: true },
+    declined: { text: "Вход отклонён на телефоне", active: false },
+    expired: { text: "QR-код истёк", active: false },
+    error: { text: "Ошибка получения QR-кода", active: false },
+  }[state.vkQrStatus] || { text: "Подготовка входа...", active: false };
 
   wrap.innerHTML = `
-    <div class="ios-modal" role="dialog" aria-modal="true" aria-label="${isLoggedIn ? "Аккаунт ВКонтакте" : "Вход в ВКонтакте"}">
+    <div class="ios-modal vk-auth-modal" role="dialog" aria-modal="true" aria-label="${isLoggedIn ? "Аккаунт ВКонтакте" : "Вход в ВКонтакте"}">
       <button class="modal-close-btn" id="closeVkModalBtn">${SVG.close}</button>
 
       ${
@@ -3584,23 +3913,128 @@ function renderVkModal() {
             </div>
           `
           : `
-            <img src="/assets/logo.png" alt="RuzTune" style="width:64px;height:64px;object-fit:contain;filter:drop-shadow(0 8px 22px rgba(var(--accent-rgb),0.35))" />
+            <img src="/assets/logo.png" alt="RuzTune" style="width:54px;height:54px;object-fit:contain;filter:drop-shadow(0 8px 22px rgba(var(--accent-rgb),0.35))" />
 
             <div style="text-align:center">
-              <h2 style="font-size:24px;font-weight:800;letter-spacing:-0.03em">Вход в ВКонтакте</h2>
-              <p style="font-size:13px;color:var(--text-secondary);margin-top:6px;line-height:1.45">
-                Войдите через официальный VK ID (Маруся) или по API-токену — RuzTune загрузит всю вашу музыку, плейлисты и Микс дня.
+              <h2 style="font-size:22px;font-weight:800;letter-spacing:-0.03em">Вход в ВКонтакте</h2>
+              <p style="font-size:12.5px;color:var(--text-secondary);margin-top:5px;line-height:1.45">
+                Прямой вход как в официальной VK Музыке — без Маруси и сторонних сайтов.
               </p>
             </div>
 
-            <button class="btn-lime" id="vkDirectLoginBtn" style="width:100%;padding:13px;border-radius:15px;font-size:14.5px">
-              ${state.isDesktop ? "Войти через VK ID (Маруся)" : "Войти через VK ID (Маруся) ↗"}
-            </button>
-
-            <div style="display:flex;align-items:center;gap:7px;font-size:12px;color:var(--text-muted)">
-              <span style="color:var(--accent);display:inline-flex">${SVG.shield}</span>
-              <span>${state.isDesktop ? "Откроется окно VK ID — после входа аккаунт подключится автоматически" : "Данные авторизации хранятся только локально"}</span>
+            <div class="ios-segmented" style="width:100%">
+              <button class="seg-btn ${state.vkAuthTab === "qr" ? "active" : ""}" id="vkTabQrBtn" type="button">Через ВК / QR</button>
+              <button class="seg-btn ${state.vkAuthTab === "password" ? "active" : ""}" id="vkTabPwdBtn" type="button">Логин и пароль</button>
             </div>
+
+            ${
+              state.vkAuthTab === "qr"
+                ? `
+                  <div class="vk-qr-panel">
+                    ${
+                      isMobile && state.vkQrUrl
+                        ? `<button class="btn-lime" id="vkOpenAppBtn" type="button" style="width:100%;padding:13px;border-radius:15px;font-size:14.5px">
+                             Подтвердить в приложении ВК ↗
+                           </button>`
+                        : ""
+                    }
+
+                    ${
+                      state.vkQrStatus === "need_code"
+                        ? `
+                          <div class="vk-2fa-card">
+                            <div class="vk-2fa-title">Код подтверждения из ВК</div>
+                            <div class="vk-2fa-hint">Введите 6 цифр, которые появились на экране телефона в приложении ВКонтакте.</div>
+                            <input class="ios-input vk-code-input" id="vkQrCodeInput" type="text" inputmode="numeric" maxlength="8" autocomplete="one-time-code" placeholder="000 000" />
+                            <button class="btn-lime" id="vkQrCodeSubmitBtn" type="button" style="width:100%;border-radius:13px;padding:11px" ${state.vkQrCodeBusy ? "disabled" : ""}>
+                              ${state.vkQrCodeBusy ? "Проверяем..." : "Подтвердить код"}
+                            </button>
+                          </div>
+                        `
+                        : `
+                          <div class="vk-qr-box" ${isMobile ? 'style="width:176px;height:176px"' : ""}>
+                            ${
+                              qrSvg
+                                ? qrSvg
+                                : `<div class="vk-qr-loading">${
+                                    state.vkQrStatus === "loading"
+                                      ? "Генерация QR..."
+                                      : "Нажмите «Обновить QR»"
+                                  }</div>`
+                            }
+                          </div>
+                        `
+                    }
+
+                    <div class="vk-qr-status ${qrStatusMeta.active ? "is-active" : ""}">
+                      ${state.vkQrStatus === "waiting" || state.vkQrStatus === "scanned" ? '<span class="vk-qr-dot"></span>' : ""}
+                      <span>${escapeHtml(qrStatusMeta.text)}</span>
+                    </div>
+
+                    <div class="vk-qr-actions">
+                      ${
+                        !isMobile && state.vkQrUrl
+                          ? `<button class="btn-glass" id="vkOpenAppBtn" type="button" style="padding:7px 12px;font-size:12px;min-height:34px">Открыть в браузере ↗</button>`
+                          : ""
+                      }
+                      ${
+                        state.vkQrUrl
+                          ? `<button class="btn-glass" id="vkCopyQrLinkBtn" type="button" style="padding:7px 12px;font-size:12px;min-height:34px">${SVG.copy}<span>Ссылка</span></button>`
+                          : ""
+                      }
+                      <button class="btn-glass" id="vkRefreshQrBtn" type="button" style="padding:7px 12px;font-size:12px;min-height:34px">${SVG.refresh}<span>Обновить QR</span></button>
+                    </div>
+                  </div>
+
+                  <div class="vk-safe-note">
+                    <span style="color:var(--accent);display:inline-flex">${SVG.shield}</span>
+                    <span>Вход подтверждается напрямую в вашем приложении ВК — аккаунт не вызывает подозрений о взломе и обновляет сессию автоматически.</span>
+                  </div>
+                `
+                : `
+                  <div class="vk-auth-form">
+                    <input class="ios-input" id="vkLoginInput" type="text" autocomplete="username" placeholder="Телефон (+7...) или почта VK" value="${escapeHtml(state.vkPwdLogin)}" ${state.vkPwdBusy ? "disabled" : ""} />
+                    <div class="vk-pwd-wrap">
+                      <input class="ios-input" id="vkPasswordInput" type="${state.vkPwdShow ? "text" : "password"}" autocomplete="current-password" placeholder="Пароль ВКонтакте" value="${escapeHtml(state.vkPwdDraft)}" ${state.vkPwdBusy ? "disabled" : ""} />
+                      <button class="vk-pwd-eye" id="vkTogglePwdVisBtn" type="button" title="Показать пароль">${state.vkPwdShow ? "🙈" : "👁"}</button>
+                    </div>
+
+                    ${
+                      state.vkPwd2fa
+                        ? `
+                          <div class="vk-2fa-card">
+                            <div class="vk-2fa-title">Двухфакторная проверка (2FA)</div>
+                            <div class="vk-2fa-hint">${escapeHtml(get2faHintText(state.vkPwd2fa))}</div>
+                            <input class="ios-input vk-code-input" id="vk2faCodeInput" type="text" inputmode="numeric" maxlength="10" autocomplete="one-time-code" placeholder="Код подтверждения" ${state.vkPwdBusy ? "disabled" : ""} />
+                            ${
+                              state.vkPwd2fa.canRequestSms
+                                ? `<button class="btn-glass" id="vkRequestSmsBtn" type="button" style="width:100%;border-radius:12px;padding:8px;font-size:12.5px" ${state.vkPwdBusy ? "disabled" : ""}>Прислать код по SMS</button>`
+                                : ""
+                            }
+                          </div>
+                        `
+                        : ""
+                    }
+
+                    <button class="btn-lime" id="vkPwdSubmitBtn" type="button" style="width:100%;padding:13px;border-radius:15px;font-size:14.5px" ${state.vkPwdBusy || state.vkConnecting ? "disabled" : ""}>
+                      ${state.vkPwdBusy || state.vkConnecting ? escapeHtml(state.vkStatusText || "Выполняем вход...") : state.vkPwd2fa ? "Подтвердить вход" : "Войти в ВКонтакте"}
+                    </button>
+
+                    ${
+                      state.vkPwdShowQrHint
+                        ? `<button class="btn-glass" id="vkSwitchToQrHintBtn" type="button" style="width:100%;border-radius:13px;padding:10px;font-size:13px;border-color:var(--accent);color:var(--accent)">
+                             Войти через приложение ВК / QR (без капчи) →
+                           </button>`
+                        : ""
+                    }
+                  </div>
+
+                  <div class="vk-safe-note">
+                    <span style="color:var(--accent);display:inline-flex">${SVG.shield}</span>
+                    <span>Пароль не сохраняется на диске — отправляется напрямую на официальный oauth.vk.ru по HTTP/2.</span>
+                  </div>
+                `
+            }
           `
       }
 
@@ -3618,7 +4052,7 @@ function renderVkModal() {
         ${
           state.vkTokenTabOpen
             ? `
-              <input class="ios-input" id="vkTokenInput" type="password" placeholder="Вставьте access_token или ссылку после входа..." value="${isLoggedIn ? "" : escapeHtml(state.vkToken)}" />
+              <input class="ios-input" id="vkTokenInput" type="password" placeholder="Вставьте access_token ВКонтакте..." value="${isLoggedIn ? "" : escapeHtml(state.vkToken)}" />
               <button class="btn-glass" id="vkTokenSubmitBtn" style="width:100%;border-radius:13px;padding:11px" ${state.vkConnecting ? "disabled" : ""}>
                 ${state.vkConnecting ? escapeHtml(state.vkStatusText || "Подключение...") : "Подключить по токену"}
               </button>
@@ -3649,32 +4083,109 @@ function renderVkModal() {
 
   document.getElementById("modalSwitchVkBtn")?.addEventListener("click", async () => {
     await disconnectVk(true);
-    if (state.isDesktop || window.__RUZTUNE_PLATFORM__?.mobile) {
-      await api.openNativeVkLogin().catch(() => {});
-      showToast("Выберите другой аккаунт в окне VK ID");
-    } else {
-      state.vkModalOpen = true;
-      state.vkTokenTabOpen = false;
-      renderVkModal();
+    openVkLoginModalForSwitch();
+  });
+
+  document.getElementById("vkTabQrBtn")?.addEventListener("click", () => {
+    if (state.vkAuthTab === "qr") return;
+    state.vkAuthTab = "qr";
+    state.vkError = "";
+    state.vkPwdShowQrHint = false;
+    void startVkQrAuth();
+  });
+
+  document.getElementById("vkTabPwdBtn")?.addEventListener("click", () => {
+    if (state.vkAuthTab === "password") return;
+    stopVkQrPolling(true);
+    state.vkAuthTab = "password";
+    state.vkError = "";
+    renderVkModal();
+    setTimeout(() => document.getElementById("vkLoginInput")?.focus(), 40);
+  });
+
+  document.getElementById("vkSwitchToQrHintBtn")?.addEventListener("click", () => {
+    state.vkAuthTab = "qr";
+    state.vkError = "";
+    state.vkPwdShowQrHint = false;
+    void startVkQrAuth();
+  });
+
+  document.getElementById("vkOpenAppBtn")?.addEventListener("click", async () => {
+    if (!state.vkQrUrl) return;
+    try {
+      const res = await api.openVkUrl(state.vkQrUrl);
+      if (!res?.opened) window.open(state.vkQrUrl, "_blank", "noopener,noreferrer");
+      showToast("Подтвердите вход в приложении ВКонтакте и вернитесь в RuzTune", 4200);
+    } catch {
+      window.open(state.vkQrUrl, "_blank", "noopener,noreferrer");
     }
   });
 
-  document.getElementById("vkDirectLoginBtn")?.addEventListener("click", async () => {
-    if (state.isDesktop || window.__RUZTUNE_PLATFORM__?.mobile) {
-      await api.openNativeVkLogin().catch(() => {});
-      showToast("Открыто окно VK ID (Маруся) — войдите в свой аккаунт");
-    } else {
-      window.open(
-        "https://oauth.vk.com/authorize?client_id=6463690&display=page&redirect_uri=https://oauth.vk.com/blank.html&scope=audio,offline&response_type=token&revoke=1&v=5.131",
-        "_blank",
-        "noopener,noreferrer"
-      );
-      state.vkTokenTabOpen = true;
+  document.getElementById("vkCopyQrLinkBtn")?.addEventListener("click", async () => {
+    if (!state.vkQrUrl) return;
+    const ok = await copyTextToClipboard(state.vkQrUrl);
+    showToast(ok ? "Ссылка для подтверждения скопирована" : "Скопируйте ссылку вручную");
+  });
+
+  document.getElementById("vkRefreshQrBtn")?.addEventListener("click", () => {
+    void startVkQrAuth();
+  });
+
+  const submitQrCode = async () => {
+    const code = (document.getElementById("vkQrCodeInput")?.value || "").trim();
+    if (!code) {
+      state.vkError = "Введите 6-значный код с телефона";
+      renderVkModal();
+      return;
+    }
+    state.vkQrCodeBusy = true;
+    state.vkError = "";
+    renderVkModal();
+    try {
+      const res = await api.vkQrSubmitCode(code);
+      state.vkQrCodeBusy = false;
+      if (res.status === "accepted") {
+        showToast("Код принят — завершаем вход...", 2500);
+        renderVkModal();
+        scheduleVkQrPoll(vkQrSeq, 700);
+      } else {
+        state.vkError = res.message || "Неверный код";
+        if (res.status === "expired") state.vkQrStatus = "expired";
+        renderVkModal();
+      }
+    } catch (err) {
+      state.vkQrCodeBusy = false;
+      state.vkError = err.message || "Ошибка проверки кода";
       renderVkModal();
     }
+  };
+  document.getElementById("vkQrCodeSubmitBtn")?.addEventListener("click", submitQrCode);
+  document.getElementById("vkQrCodeInput")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") submitQrCode();
+  });
+
+  document.getElementById("vkTogglePwdVisBtn")?.addEventListener("click", () => {
+    const loginEl = document.getElementById("vkLoginInput");
+    const pwdEl = document.getElementById("vkPasswordInput");
+    if (loginEl) state.vkPwdLogin = loginEl.value;
+    if (pwdEl) state.vkPwdDraft = pwdEl.value;
+    state.vkPwdShow = !state.vkPwdShow;
+    renderVkModal();
+  });
+  document.getElementById("vkPwdSubmitBtn")?.addEventListener("click", () => submitVkPasswordLogin(false));
+  document.getElementById("vkRequestSmsBtn")?.addEventListener("click", () => submitVkPasswordLogin(true));
+  document.getElementById("vkPasswordInput")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") submitVkPasswordLogin(false);
+  });
+  document.getElementById("vk2faCodeInput")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") submitVkPasswordLogin(false);
   });
 
   document.getElementById("vkTokenAccHdr").addEventListener("click", () => {
+    const loginEl = document.getElementById("vkLoginInput");
+    const pwdEl = document.getElementById("vkPasswordInput");
+    if (loginEl) state.vkPwdLogin = loginEl.value;
+    if (pwdEl) state.vkPwdDraft = pwdEl.value;
     state.vkTokenTabOpen = !state.vkTokenTabOpen;
     renderVkModal();
   });
@@ -4861,14 +5372,7 @@ function bindViewEvents(viewSlot) {
   viewSlot.querySelector("#disconnectVkBtn")?.addEventListener("click", () => disconnectVk(false));
   viewSlot.querySelector("#switchVkAccountBtn")?.addEventListener("click", async () => {
     await disconnectVk(true);
-    if (state.isDesktop || window.__RUZTUNE_PLATFORM__?.mobile) {
-      await api.openNativeVkLogin().catch(() => {});
-      showToast("Выберите другой аккаунт в окне VK ID");
-    } else {
-      state.vkModalOpen = true;
-      state.vkTokenTabOpen = false;
-      renderVkModal();
-    }
+    openVkLoginModalForSwitch();
   });
 
   // Shared folder actions inside Library / Playlist View

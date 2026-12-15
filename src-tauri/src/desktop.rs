@@ -192,12 +192,19 @@ impl PlatformBridge for Desktop {
         if let Some(w) = self.app.get_webview_window("main") {
             if let Ok(v) = w.is_fullscreen() {
                 let next = !v;
-                if next {
-                    let _ = w.set_decorations(false);
-                    let _ = w.set_fullscreen(true);
-                } else {
-                    let _ = w.set_fullscreen(false);
-                    let _ = w.set_decorations(true);
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = w.set_fullscreen(next);
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    if next {
+                        let _ = w.set_decorations(false);
+                        let _ = w.set_fullscreen(true);
+                    } else {
+                        let _ = w.set_fullscreen(false);
+                        let _ = w.set_decorations(true);
+                    }
                 }
             }
         }
@@ -215,6 +222,23 @@ impl PlatformBridge for Desktop {
     }
     fn hide_hud(&self) {
         let _ = self.hud(Some(false));
+    }
+    fn open_external_url(&self, url: &str) -> bool {
+        let Ok(parsed) = Url::parse(url) else {
+            return false;
+        };
+        if parsed.scheme() != "https" {
+            return false;
+        }
+        #[cfg(target_os = "windows")]
+        let res = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn();
+        #[cfg(target_os = "macos")]
+        let res = std::process::Command::new("open").arg(url).spawn();
+        #[cfg(target_os = "linux")]
+        let res = std::process::Command::new("xdg-open").arg(url).spawn();
+        res.is_ok()
     }
     fn clear_vk_session(&self) {
         if let Some(w) = self.app.get_webview_window("vk-login") {

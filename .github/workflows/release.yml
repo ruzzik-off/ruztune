@@ -33,6 +33,8 @@ jobs:
             gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
             gstreamer1.0-plugins-bad gstreamer1.0-libav
           npm install --global @tauri-apps/cli@2.13.0
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
       - name: Build AppImage and Debian package
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
@@ -146,6 +148,47 @@ jobs:
           path: RuzTune-android-arm64.apk
           if-no-files-found: error
 
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Tauri CLI
+        run: npm install --global @tauri-apps/cli@2.13.0
+      - name: Build Universal macOS app (Apple Silicon + Intel)
+        run: |
+          set -euo pipefail
+          tauri build --ci --target universal-apple-darwin --bundles app
+          app="target/universal-apple-darwin/release/bundle/macos/RuzTune.app"
+          test -d "$app"
+          lipo -archs "$app/Contents/MacOS/ruztune"
+          codesign --force --deep --sign - "$app"
+          ver="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          mkdir -p out-macos
+          stage="$RUNNER_TEMP/RuzTune-dmg"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          ditto "$app" "$stage/RuzTune.app"
+          ln -s /Applications "$stage/Applications"
+          hdiutil create -volname "RuzTune" -srcfolder "$stage" -ov -format UDZO "out-macos/RuzTune_${ver}_universal.dmg"
+          ditto -c -k --sequesterRsrc --keepParent "$app" "out-macos/RuzTune-macos-universal.zip"
+          ls -lh out-macos/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          if-no-files-found: error
+          path: |
+            out-macos/*.dmg
+            out-macos/RuzTune-macos-universal.zip
+
   ios:
     runs-on: macos-latest
     env:
@@ -245,6 +288,10 @@ jobs:
           - **Windows (x64):**
             - \`RuzTune_*_x64-setup.exe\` / \`.msi\` — стандартный установщик
             - \`RuzTune-windows-x86_64-portable.zip\` — распаковать и сразу запустить \`RuzTune.exe\`
+          - **macOS (Universal — Apple Silicon & Intel):**
+            - \`RuzTune_*_universal.dmg\` — откройте образ и перетащите \`RuzTune.app\` в «Программы»
+            - \`RuzTune-macos-universal.zip\` — портативный архив с \`RuzTune.app\`
+            - Подробнее: \`docs/macos.md\`
           - **Linux (x86_64):**
             - \`RuzTune_*_amd64.AppImage\` — \`chmod +x\` и запуск на любом дистрибутиве
             - \`RuzTune_*_amd64.deb\` — для Debian/Ubuntu (\`sudo apt install ./RuzTune_*.deb\`)
@@ -264,9 +311,41 @@ jobs:
             gh release create "$TAG" release-assets/* --title "RuzTune $TAG" --notes-file release-notes.md
           fi
 
+  publish-macos:
+    needs: [macos, publish]
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-upload-${{ inputs.tag || github.ref_name }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-macos
+          path: macos-dist
+      - name: Upload macOS DMG & ZIP to GitHub Release and update SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p sums
+          gh release download "$TAG" -p "SHA256SUMS.txt" -D sums || true
+          mac_sums="$(cd macos-dist && sha256sum *.dmg RuzTune-macos-universal.zip)"
+          {
+            if [ -f sums/SHA256SUMS.txt ]; then
+              grep -Ev '(_universal\.dmg|RuzTune-macos-universal\.zip)$' sums/SHA256SUMS.txt || true
+            fi
+            printf '%s\n' "$mac_sums"
+          } | sort -k2 > macos-dist/SHA256SUMS.txt
+          gh release upload "$TAG" macos-dist/*.dmg macos-dist/RuzTune-macos-universal.zip macos-dist/SHA256SUMS.txt --clobber
+
   publish-ios:
     needs: [ios, publish]
     runs-on: ubuntu-latest
+    concurrency:
+      group: release-upload-${{ inputs.tag || github.ref_name }}
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4

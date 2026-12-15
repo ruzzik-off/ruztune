@@ -48,6 +48,17 @@ export const api = {
 
   disconnectVk: () => jsonReq("/api/vk/disconnect", { method: "POST", body: "{}" }),
 
+  // Native VK ID Auth (QR / VK App & HTTP/2 Login + Password + 2FA — no Marusya)
+  vkQrStart: () => jsonReq("/api/vk/auth/qr/start", { method: "POST", body: "{}" }),
+  vkQrPoll: () => jsonReq("/api/vk/auth/qr/poll", { method: "POST", body: "{}" }),
+  vkQrSubmitCode: (code) =>
+    jsonReq("/api/vk/auth/qr/code", { method: "POST", body: JSON.stringify({ code }) }),
+  vkQrCancel: () => jsonReq("/api/vk/auth/qr/cancel", { method: "POST", body: "{}" }),
+  vkPasswordLogin: (payload) =>
+    jsonReq("/api/vk/auth/password", { method: "POST", body: JSON.stringify(payload) }),
+  openVkUrl: (url) =>
+    jsonReq("/api/vk/open-url", { method: "POST", body: JSON.stringify({ url }) }),
+
   getVkPlaylistTracks: (token, ownerId, playlistId, accessKey = "") =>
     jsonReq("/api/vk/playlist_tracks", {
       method: "POST",
