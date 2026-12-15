@@ -26,7 +26,6 @@ const MAX_TOKEN_LEN: usize = 4096;
 pub struct QrSession {
     pub anonymous_token: String,
     pub auth_hash: String,
-    pub auth_url: String,
     pub expires_at: Instant,
 }
 
@@ -287,7 +286,6 @@ pub async fn qr_start(State(a): State<Shared>) -> Api {
     *a.qr_auth.lock().await = Some(QrSession {
         anonymous_token,
         auth_hash,
-        auth_url: auth_url.clone(),
         expires_at: Instant::now() + Duration::from_secs(expires_in),
     });
 

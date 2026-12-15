@@ -11,15 +11,12 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = "2"
 
 [dependencies]
-tauri = "2"
+tauri = { version = "2", features = ["macos-private-api"] }
 ruztune-core = { path = "../crates/ruztune-core" }
 serde_json = "1"
 url = "2"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
-tauri = { version = "2", features = ["tray-icon"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
 tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
