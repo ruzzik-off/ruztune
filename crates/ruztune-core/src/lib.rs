@@ -288,6 +288,8 @@ async fn serve(
         .route("/api/vk/audio/{action}", post(vk::modify))
         .route("/api/vk/mixes", post(vk::mixes))
         .route("/api/vk/discover", post(vk::discover))
+        .route("/api/mixes", post(vk::mixes))
+        .route("/api/discover", post(vk::discover))
         .route("/api/mix/played", post(vk::played))
         .route("/api/player/state", get(player))
         .route("/api/player/sync", post(sync))

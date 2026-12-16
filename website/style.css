@@ -571,8 +571,9 @@ output {
 .service button:first-child {
   flex: 1;
   border-radius: 14px;
-  padding: 16px 12px;
+  padding: 14px 14px;
   justify-content: start;
+  gap: 12px;
   background: var(--base);
   border: 1px solid transparent;
 }
@@ -587,28 +588,13 @@ output {
 .service button:first-child[aria-pressed="true"] svg {
   visibility: visible;
 }
-.service button:first-child:before {
-  content: "";
-  width: 19px;
-  height: 19px;
-  border-radius: 50%;
-  background: var(--fg);
-  opacity: 0.85;
-}
-.service:first-child button:first-child:before {
-  background: repeating-conic-gradient(
-    var(--fg) 0 13deg,
-    transparent 13deg 24deg
-  );
-  opacity: 0.72;
-}
-.service:last-child button:first-child:before {
-  background: repeating-linear-gradient(
-    90deg,
-    var(--fg) 0 3px,
-    transparent 3px 4px
-  );
-  opacity: 0.65;
+.service-logo {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  object-fit: contain;
+  flex-shrink: 0;
+  display: block;
 }
 .service button:last-child[aria-pressed="true"] svg {
   fill: currentColor;

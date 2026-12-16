@@ -2,6 +2,7 @@ use super::super::*;
 use axum::response::Html;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use sha2::{Digest as Sha2Digest, Sha256};
+use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const SP_API: &str = "https://api.spotify.com/v1";
@@ -329,6 +330,57 @@ fn normalize_track(t: &Value) -> Option<Value> {
     }))
 }
 
+static SP_LIB_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(String, Instant, Vec<Value>)>>> =
+    std::sync::OnceLock::new();
+
+fn sp_lib_cache() -> &'static std::sync::Mutex<Option<(String, Instant, Vec<Value>)>> {
+    SP_LIB_CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+pub async fn is_connected(a: &App) -> bool {
+    let s = a.state.lock().await;
+    let sp = &s["providers"]["spotify"];
+    !sp["refreshToken"].as_str().unwrap_or("").is_empty()
+        || !sp["accessToken"].as_str().unwrap_or("").is_empty()
+}
+
+pub async fn library_cached(a: &App) -> Vec<Value> {
+    let Ok((tok, _)) = get_valid_access_token(a).await else {
+        return vec![];
+    };
+    if let Ok(guard) = sp_lib_cache().lock() {
+        if let Some((cached_tok, ts, list)) = guard.as_ref() {
+            if cached_tok == &tok && ts.elapsed() < Duration::from_secs(300) {
+                return list.clone();
+            }
+        }
+    }
+    let mut tracks = Vec::new();
+    let mut next_url = format!("{SP_API}/me/tracks?limit=50&offset=0");
+    for _ in 0..6 {
+        let Ok(page) = sp_get(a, &tok, &next_url, &[]).await else {
+            break;
+        };
+        if let Some(items) = page["items"].as_array() {
+            for item in items {
+                if let Some(t) = item.get("track").and_then(normalize_track) {
+                    tracks.push(t);
+                }
+            }
+        }
+        match page["next"].as_str().filter(|s| !s.is_empty()) {
+            Some(n) => next_url = n.to_owned(),
+            None => break,
+        }
+    }
+    if !tracks.is_empty() {
+        if let Ok(mut guard) = sp_lib_cache().lock() {
+            *guard = Some((tok, Instant::now(), tracks.clone()));
+        }
+    }
+    tracks
+}
+
 pub async fn connect(State(a): State<Shared>) -> Api {
     let (tok, _) = get_valid_access_token(&a).await?;
     let me = sp_get(&a, &tok, "/me", &[]).await?;
@@ -350,9 +402,11 @@ pub async fn connect(State(a): State<Shared>) -> Api {
 
     let user = json!({
         "id": uid,
+        "name": display_name,
         "displayName": display_name,
         "avatar": avatar,
-        "product": product
+        "product": product,
+        "isPremium": product == "premium"
     });
 
     let _ = a
@@ -373,7 +427,7 @@ pub async fn connect(State(a): State<Shared>) -> Api {
     let mut tracks = Vec::new();
     let mut total_count = 0u64;
     let mut next_url = format!("{SP_API}/me/tracks?limit=50&offset=0");
-    for _ in 0..8 {
+    for _ in 0..20 {
         let Ok(page) = sp_get(&a, &tok, &next_url, &[]).await else {
             break;
         };
@@ -392,33 +446,47 @@ pub async fn connect(State(a): State<Shared>) -> Api {
             None => break,
         }
     }
+    if !tracks.is_empty() {
+        if let Ok(mut guard) = sp_lib_cache().lock() {
+            *guard = Some((tok.clone(), Instant::now(), tracks.clone()));
+        }
+    }
 
-    let playlists: Vec<Value> = sp_get(&a, &tok, "/me/playlists", &[("limit", "50".into())])
-        .await
-        .ok()
-        .and_then(|v| v["items"].as_array().cloned())
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|p| {
-            let pid = p["id"].as_str()?.to_owned();
-            let title = p["name"].as_str().unwrap_or("Плейлист").to_owned();
-            let count = p["tracks"]["total"].as_u64().unwrap_or(0);
-            let cover = p["images"]
-                .as_array()
-                .and_then(|imgs| imgs.first())
-                .and_then(|i| i["url"].as_str())
-                .map(Value::from)
-                .unwrap_or(Value::Null);
-            Some(json!({
-                "id": format!("sppl_{pid}"),
-                "source": "spotify",
-                "spPlaylistId": pid,
-                "title": title,
-                "count": count,
-                "cover": cover
-            }))
-        })
-        .collect();
+    let mut playlists: Vec<Value> = Vec::new();
+    let mut pl_next = format!("{SP_API}/me/playlists?limit=50&offset=0");
+    for _ in 0..2 {
+        let Ok(page) = sp_get(&a, &tok, &pl_next, &[]).await else {
+            break;
+        };
+        if let Some(items) = page["items"].as_array() {
+            for p in items {
+                let Some(pid) = p["id"].as_str() else {
+                    continue;
+                };
+                let title = p["name"].as_str().unwrap_or("Плейлист").to_owned();
+                let count = p["tracks"]["total"].as_u64().unwrap_or(0);
+                let cover = p["images"]
+                    .as_array()
+                    .and_then(|imgs| imgs.first())
+                    .and_then(|i| i["url"].as_str())
+                    .map(Value::from)
+                    .unwrap_or(Value::Null);
+                playlists.push(json!({
+                    "id": format!("sppl_{pid}"),
+                    "source": "spotify",
+                    "nativeId": pid,
+                    "spPlaylistId": pid,
+                    "title": title,
+                    "count": count,
+                    "cover": cover
+                }));
+            }
+        }
+        match page["next"].as_str().filter(|s| !s.is_empty()) {
+            Some(n) => pl_next = n.to_owned(),
+            None => break,
+        }
+    }
 
     *a.sp_auth.lock().await = None;
     Ok(Json(json!({
@@ -432,6 +500,9 @@ pub async fn connect(State(a): State<Shared>) -> Api {
 
 pub async fn disconnect(State(a): State<Shared>) -> Api {
     *a.sp_auth.lock().await = None;
+    if let Ok(mut guard) = sp_lib_cache().lock() {
+        *guard = None;
+    }
     if let Some(sess) = a.sp_session.lock().await.take() {
         sess.shutdown();
     }
@@ -452,22 +523,158 @@ pub struct SpPlReq {
 
 pub async fn playlist_tracks(State(a): State<Shared>, Json(req): Json<SpPlReq>) -> Api {
     let (tok, _) = get_valid_access_token(&a).await?;
-    let res = sp_get(
-        &a,
-        &tok,
-        &format!("/playlists/{}/tracks", req.playlist_id.trim()),
-        &[("limit", "100".into())],
-    )
-    .await?;
-    let tracks: Vec<Value> = res["items"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| item.get("track").and_then(normalize_track))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut tracks: Vec<Value> = Vec::new();
+    let mut next_url = format!("{SP_API}/playlists/{}/tracks?limit=100", req.playlist_id.trim());
+    for _ in 0..5 {
+        let Ok(res) = sp_get(&a, &tok, &next_url, &[]).await else {
+            break;
+        };
+        if let Some(arr) = res["items"].as_array() {
+            for item in arr {
+                if let Some(t) = item.get("track").and_then(normalize_track) {
+                    tracks.push(t);
+                }
+            }
+        }
+        match res["next"].as_str().filter(|s| !s.is_empty()) {
+            Some(n) => next_url = n.to_owned(),
+            None => break,
+        }
+    }
     Ok(Json(json!({ "ok": true, "tracks": tracks })))
+}
+
+async fn search_offset(a: &App, tok: &str, query: &str, limit: usize, offset: usize) -> Vec<Value> {
+    let Ok(res) = sp_get(
+        a,
+        tok,
+        "/search",
+        &[
+            ("q", query.to_owned()),
+            ("type", "track".into()),
+            ("limit", limit.min(50).to_string()),
+            ("offset", offset.to_string()),
+        ],
+    )
+    .await
+    else {
+        return vec![];
+    };
+    res["tracks"]["items"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(normalize_track).collect())
+        .unwrap_or_default()
+}
+
+pub fn sp_genre_query(id: &str) -> &'static str {
+    match id {
+        "pop" => "genre:pop",
+        "hiphop" => "genre:hip-hop",
+        "rap" => "genre:russian-hip-hop OR genre:rap",
+        "rock" => "genre:rock",
+        "electronic" => "genre:electronic OR genre:edm",
+        "indie" => "genre:indie",
+        "lofi" => "genre:lo-fi OR genre:chillhop",
+        "metal" => "genre:metal",
+        "workout" => "genre:workout OR genre:edm",
+        "road" => "genre:synth-pop OR genre:indie-rock",
+        "focus" => "genre:ambient OR genre:piano",
+        "evening" => "genre:chill OR genre:soul",
+        "drive" => "genre:phonk OR genre:trap",
+        "night" => "genre:synthwave OR genre:darkwave",
+        _ => "genre:pop",
+    }
+}
+
+pub async fn mix_pools_internal(a: &App, nonce: usize) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+    let Ok((tok, _)) = get_valid_access_token(a).await else {
+        return (vec![], vec![], vec![]);
+    };
+    let lib = library_cached(a).await;
+    let off = (nonce * 20) % 80;
+    let seed_artist_1 = lib
+        .get((nonce * 3) % lib.len().max(1))
+        .and_then(|t| t["artist"].as_str())
+        .and_then(|s| s.split([',', '&']).next())
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+    let seed_artist_2 = lib
+        .get((nonce * 3 + 5) % lib.len().max(1))
+        .and_then(|t| t["artist"].as_str())
+        .and_then(|s| s.split([',', '&']).next())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.eq_ignore_ascii_case(&seed_artist_1))
+        .unwrap_or_default();
+
+    let (new_res, fresh_a, fresh_b, fresh_c) = tokio::join!(
+        search_offset(a, &tok, "tag:new", 50, off),
+        async {
+            if !seed_artist_1.is_empty() {
+                search_offset(a, &tok, &seed_artist_1, 50, (nonce * 10) % 40).await
+            } else {
+                search_offset(a, &tok, "genre:pop", 50, off).await
+            }
+        },
+        async {
+            if !seed_artist_2.is_empty() {
+                search_offset(a, &tok, &seed_artist_2, 50, (nonce * 15) % 40).await
+            } else {
+                search_offset(a, &tok, "genre:hip-hop", 50, (off + 20) % 80).await
+            }
+        },
+        search_offset(a, &tok, "year:2025-2026", 50, off)
+    );
+
+    let mut recs = Vec::new();
+    let mut seen = HashSet::new();
+    for t in fresh_a
+        .into_iter()
+        .chain(fresh_b.into_iter())
+        .chain(fresh_c.iter().cloned())
+    {
+        if seen.insert(t["id"].clone()) {
+            recs.push(t);
+        }
+    }
+    let mut popular = Vec::new();
+    let mut pseen = HashSet::new();
+    for t in new_res.into_iter().chain(fresh_c.into_iter()) {
+        if pseen.insert(t["id"].clone()) {
+            popular.push(t);
+        }
+    }
+    (recs, lib, popular)
+}
+
+pub async fn discover_internal(
+    a: &App,
+    kind: &str,
+    id: &str,
+    query: &str,
+    nonce: usize,
+) -> Vec<Value> {
+    let Ok((tok, _)) = get_valid_access_token(a).await else {
+        return vec![];
+    };
+    let off1 = (nonce * 20) % 80;
+    let off2 = (off1 + 40) % 100;
+    let q = if kind == "similar" && !query.trim().is_empty() {
+        query.trim().to_owned()
+    } else {
+        sp_genre_query(id).to_owned()
+    };
+    let (p1, p2) = tokio::join!(
+        search_offset(a, &tok, &q, 50, off1),
+        search_offset(a, &tok, &q, 50, off2)
+    );
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for t in p1.into_iter().chain(p2.into_iter()) {
+        if seen.insert(t["id"].clone()) {
+            out.push(t);
+        }
+    }
+    out
 }
 
 pub async fn search_internal(a: &App, query: &str, limit: usize) -> Vec<Value> {

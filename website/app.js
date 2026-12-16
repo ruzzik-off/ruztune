@@ -17,7 +17,12 @@ $("nav").onclick = () => {
   $("nav").classList.remove("open");
   $("#menu").setAttribute("aria-expanded", false);
 };
-const services = ["Яндекс Музыка", "Spotify", "SoundCloud"];
+const services = [
+  { name: "VK Музыка", logo: "assets/providers/vk.png" },
+  { name: "Яндекс Музыка", logo: "assets/providers/yandex.png" },
+  { name: "Spotify", logo: "assets/providers/spotify.png" },
+  { name: "SoundCloud", logo: "assets/providers/soundcloud.png" },
+];
 const likes = new Set();
 let selected = 0;
 function refreshServices() {
@@ -26,10 +31,10 @@ function refreshServices() {
     row.lastElementChild.setAttribute("aria-pressed", likes.has(i));
   });
 }
-services.forEach((name, i) => {
+services.forEach(({ name, logo }, i) => {
   const row = document.createElement("div");
   row.className = "service";
-  row.innerHTML = `<button>${name}${icon("check")}</button><button aria-label="Нравится в ${name}">${icon("heart")}</button>`;
+  row.innerHTML = `<button><img class="service-logo" src="${logo}" alt="" width="24" height="24" /><span>${name}</span>${icon("check")}</button><button aria-label="Нравится в ${name}">${icon("heart")}</button>`;
   row.firstElementChild.onclick = () => {
     selected = i;
     refreshServices();
@@ -95,7 +100,7 @@ async function loadReleaseData() {
       const rel = await res.json();
       if (Array.isArray(rel.assets) && rel.assets.length > 0) {
         return {
-          tagName: rel.tag_name || "v0.2.0",
+          tagName: rel.tag_name || "v0.2.1",
           url: rel.html_url || RELEASES_PAGE,
           assets: rel.assets.map((a) => ({
             name: a.name,
@@ -148,7 +153,7 @@ function select(id) {
       .map((ext) => {
         const a = asset(ext);
         if (!a) {
-          return `<div class="file"><div>${types[extensions.indexOf(ext)]}<small>Собирается в релизе ${releaseData.tagName || "v0.2.0"}...</small></div><a class="primary" href="${RELEASES_PAGE}">${icon("download")}Релизы</a></div>`;
+          return `<div class="file"><div>${types[extensions.indexOf(ext)]}<small>Собирается в релизе ${releaseData.tagName || "v0.2.1"}...</small></div><a class="primary" href="${RELEASES_PAGE}">${icon("download")}Релизы</a></div>`;
         }
         const sizeLabel = a.size ? ` · ${(a.size / 1e6).toFixed(1).replace(".", ",")} МБ` : "";
         return `<div class="file"><div>${types[extensions.indexOf(ext)]}${sizeLabel}<small>${a.name}</small></div><a class="primary" aria-label="Скачать ${a.name}" href="${a.url}">${icon("download")}Скачать</a></div>`;

@@ -2282,47 +2282,89 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { outline: non
   .ftab span { display: none; }
 }
 
-/* ===== v0.2.0 Multi-Source Badges, Music Services Hub & Unified Search ===== */
-.src-badge {
+/* ===== v0.2.1 Multi-Source Real Service Logos, Hub & Unified Search ===== */
+.prov-logo {
+  display: inline-block;
+  object-fit: contain;
+  border-radius: 50%;
+  flex-shrink: 0;
+  vertical-align: middle;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+.prov-logo-card {
+  border-radius: 11px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
+}
+.prov-logo-hero {
+  border-radius: 15px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
+}
+.sb-prov-logo {
+  border-radius: 5px;
+}
+.src-logo-badge {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   margin-left: 6px;
-  padding: 1px 6px;
-  border-radius: 6px;
-  font-size: 9.5px;
-  font-weight: 800;
-  letter-spacing: 0.04em;
-  line-height: 1.45;
   vertical-align: middle;
   flex-shrink: 0;
-  text-transform: uppercase;
-  border: 1px solid transparent;
+  line-height: 1;
 }
-.src-badge.src-vk {
-  background: rgba(0, 119, 255, 0.16);
-  color: #60a5fa;
-  border-color: rgba(96, 165, 250, 0.25);
+.provider-icon-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
 }
-.src-badge.src-yandex {
-  background: rgba(251, 191, 36, 0.16);
-  color: #fbbf24;
-  border-color: rgba(251, 191, 36, 0.28);
+.sb-connected-logos {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 2px;
 }
-.src-badge.src-soundcloud {
-  background: rgba(255, 85, 0, 0.16);
-  color: #fb923c;
-  border-color: rgba(251, 146, 60, 0.28);
+.sb-connected-logos.muted {
+  opacity: 0.72;
 }
-.src-badge.src-spotify {
-  background: rgba(30, 215, 96, 0.16);
-  color: #4ade80;
-  border-color: rgba(74, 222, 128, 0.28);
+.chip-with-logo {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
-[data-theme="light"] .src-badge.src-vk { background: rgba(0, 119, 255, 0.12); color: #0066dc; }
-[data-theme="light"] .src-badge.src-yandex { background: rgba(217, 119, 6, 0.12); color: #b45309; }
-[data-theme="light"] .src-badge.src-soundcloud { background: rgba(234, 88, 12, 0.12); color: #c2410c; }
-[data-theme="light"] .src-badge.src-spotify { background: rgba(22, 163, 74, 0.12); color: #15803d; }
+.mix-sources-strip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.26);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(10px);
+}
+[data-theme="light"] .mix-sources-strip {
+  background: rgba(255, 255, 255, 0.72);
+  border-color: rgba(15, 23, 42, 0.12);
+}
+.track-quick-discover-row {
+  width: 100%;
+  display: flex;
+  gap: 8px;
+}
+.pl-badge.logo-pill {
+  padding: 4px;
+  border-radius: 999px;
+  background: rgba(10, 12, 16, 0.74);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  backdrop-filter: blur(10px);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+[data-theme="light"] .pl-badge.logo-pill {
+  background: rgba(255, 255, 255, 0.9);
+  border-color: rgba(15, 23, 42, 0.12);
+}
 
 .providers-modal {
   max-width: 500px !important;

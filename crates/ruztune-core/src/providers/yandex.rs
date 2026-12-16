@@ -5,7 +5,7 @@ use futures_util::StreamExt;
 use hmac::{Hmac, Mac};
 use md5::{Digest as Md5Digest, Md5};
 use sha2::Sha256;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -382,22 +382,85 @@ pub struct YandexConnectReq {
     pub token: String,
 }
 
+static YM_LIB_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(String, Instant, Vec<Value>)>>> =
+    std::sync::OnceLock::new();
+
+fn ym_lib_cache() -> &'static std::sync::Mutex<Option<(String, Instant, Vec<Value>)>> {
+    YM_LIB_CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+pub async fn is_connected(a: &App) -> bool {
+    !get_saved_token(a).await.0.is_empty()
+}
+
+pub async fn library_cached(a: &App) -> Vec<Value> {
+    let (tok, uid, _) = get_saved_token(a).await;
+    if tok.is_empty() || uid <= 0 {
+        return vec![];
+    }
+    if let Ok(guard) = ym_lib_cache().lock() {
+        if let Some((cached_tok, ts, list)) = guard.as_ref() {
+            if cached_tok == &tok && ts.elapsed() < Duration::from_secs(300) {
+                return list.clone();
+            }
+        }
+    }
+    let Ok(likes_res) = ym_get(a, &tok, &format!("/users/{uid}/likes/tracks"), &[]).await else {
+        return vec![];
+    };
+    let track_ids: Vec<String> = likes_res["library"]["tracks"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .take(400)
+        .filter_map(|t| {
+            let id = t["id"]
+                .as_str()
+                .map(String::from)
+                .or_else(|| t["id"].as_i64().map(|n| n.to_string()))?;
+            let alb = t["albumId"]
+                .as_str()
+                .map(String::from)
+                .or_else(|| t["albumId"].as_i64().map(|n| n.to_string()));
+            Some(match alb {
+                Some(a_id) if !a_id.is_empty() => format!("{id}:{a_id}"),
+                _ => id,
+            })
+        })
+        .collect();
+    let list = fetch_tracks_by_ids(a, &tok, &track_ids).await;
+    if !list.is_empty() {
+        if let Ok(mut guard) = ym_lib_cache().lock() {
+            *guard = Some((tok, Instant::now(), list.clone()));
+        }
+    }
+    list
+}
+
 async fn fetch_tracks_by_ids(a: &App, token: &str, ids: &[String]) -> Vec<Value> {
-    let mut out = Vec::with_capacity(ids.len());
-    for chunk in ids.chunks(180) {
-        let joined = chunk.join(",");
-        if let Ok(res) = ym_post_form(
-            a,
-            token,
-            "/tracks",
-            &[("track-ids", joined), ("with-positions", "false".into())],
-        )
-        .await
-        {
-            if let Some(arr) = res.as_array() {
-                for item in arr {
-                    if let Some(norm) = normalize_track(item) {
-                        out.push(norm);
+    let chunks: Vec<String> = ids.chunks(180).take(12).map(|c| c.join(",")).collect();
+    let mut out = Vec::with_capacity(ids.len().min(2160));
+    for group in chunks.chunks(4) {
+        let futs = group.iter().map(|joined| {
+            let j = joined.clone();
+            async move {
+                ym_post_form(
+                    a,
+                    token,
+                    "/tracks",
+                    &[("track-ids", j), ("with-positions", "false".into())],
+                )
+                .await
+            }
+        });
+        for res in futures_util::future::join_all(futs).await {
+            if let Ok(val) = res {
+                if let Some(arr) = val.as_array() {
+                    for item in arr {
+                        if let Some(norm) = normalize_track(item) {
+                            out.push(norm);
+                        }
                     }
                 }
             }
@@ -437,6 +500,7 @@ pub async fn connect(State(a): State<Shared>, Json(req): Json<YandexConnectReq>)
     let user = json!({
         "uid": uid,
         "login": login,
+        "name": display_name,
         "displayName": display_name,
         "hasPlus": has_plus,
         "avatar": Value::Null
@@ -491,6 +555,11 @@ pub async fn connect(State(a): State<Shared>, Json(req): Json<YandexConnectReq>)
         .collect();
     let total_count = track_ids.len();
     let tracks = fetch_tracks_by_ids(&a, &tok, &track_ids).await;
+    if !tracks.is_empty() {
+        if let Ok(mut guard) = ym_lib_cache().lock() {
+            *guard = Some((tok.clone(), Instant::now(), tracks.clone()));
+        }
+    }
 
     let playlists: Vec<Value> = pls_res
         .ok()
@@ -511,6 +580,8 @@ pub async fn connect(State(a): State<Shared>, Json(req): Json<YandexConnectReq>)
             Some(json!({
                 "id": format!("ympl_{owner_uid}_{kind}"),
                 "source": "yandex",
+                "ownerUid": owner_uid,
+                "kind": kind,
                 "ymOwnerUid": owner_uid,
                 "ymKind": kind,
                 "title": title,
@@ -531,6 +602,9 @@ pub async fn connect(State(a): State<Shared>, Json(req): Json<YandexConnectReq>)
 
 pub async fn disconnect(State(a): State<Shared>) -> Api {
     *a.ym_auth.lock().await = None;
+    if let Ok(mut guard) = ym_lib_cache().lock() {
+        *guard = None;
+    }
     a.bridge.clear_provider_session("yandex");
     a.update(|s| {
         if let Some(obj) = s["providers"].as_object_mut() {
@@ -651,29 +725,217 @@ pub async fn modify_like(
     Ok(ok())
 }
 
+pub async fn rotor_tracks_internal(
+    a: &App,
+    station: &str,
+    rounds: usize,
+    seed_offset: usize,
+) -> Vec<Value> {
+    let (tok, _, _) = get_saved_token(a).await;
+    if tok.is_empty() {
+        return vec![];
+    }
+    let path = format!("/rotor/station/{station}/tracks");
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut queue_arg = String::new();
+    for round in 0..rounds.clamp(1, 6) {
+        let mut params = vec![("settings2", "true".to_owned())];
+        if !queue_arg.is_empty() {
+            params.push(("queue", queue_arg.clone()));
+        } else if seed_offset > 0 && round == 0 {
+            params.push(("queue", format!("{}", 50_000_000 + (seed_offset % 997))));
+        }
+        let Ok(res) = ym_get(a, &tok, &path, &params).await else {
+            break;
+        };
+        let mut last_tid = String::new();
+        let mut added_round = 0usize;
+        if let Some(arr) = res["sequence"].as_array() {
+            for item in arr {
+                if let Some(t) = item.get("track").and_then(normalize_track) {
+                    if let Some(nid) = t["nativeId"].as_str() {
+                        last_tid = nid.to_owned();
+                    }
+                    if seen.insert(t["id"].clone()) {
+                        out.push(t);
+                        added_round += 1;
+                    }
+                }
+            }
+        }
+        if added_round == 0 || last_tid.is_empty() {
+            break;
+        }
+        queue_arg = last_tid;
+    }
+    out
+}
+
+pub async fn new_releases_and_chart_internal(a: &App) -> Vec<Value> {
+    let (tok, _, _) = get_saved_token(a).await;
+    if tok.is_empty() {
+        return vec![];
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let (chart_res, land_res) = tokio::join!(
+        ym_get(a, &tok, "/landing3/chart", &[]),
+        ym_get(
+            a,
+            &tok,
+            "/landing3",
+            &[("blocks", "chart,new-releases,personal-playlists".into())]
+        )
+    );
+    if let Ok(ch) = chart_res {
+        if let Some(arr) = ch["chart"]["tracks"].as_array() {
+            for item in arr {
+                if let Some(t) = item.get("track").and_then(normalize_track) {
+                    if seen.insert(t["id"].clone()) {
+                        out.push(t);
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(land) = land_res {
+        if let Some(blocks) = land["blocks"].as_array() {
+            let mut album_ids = Vec::new();
+            for blk in blocks {
+                if let Some(entities) = blk["entities"].as_array() {
+                    for ent in entities {
+                        if let Some(t) = ent.pointer("/data/track").and_then(normalize_track) {
+                            if seen.insert(t["id"].clone()) {
+                                out.push(t);
+                            }
+                        }
+                        if blk["type"].as_str() == Some("new-releases") {
+                            if let Some(aid) = ent.pointer("/data/id").and_then(Value::as_i64) {
+                                album_ids.push(aid);
+                            }
+                        }
+                    }
+                }
+            }
+            let tok_ref = tok.as_str();
+            let futs = album_ids.into_iter().take(6).map(|aid| async move {
+                ym_get(a, tok_ref, &format!("/albums/{aid}/with-tracks"), &[]).await
+            });
+            for alb_res in futures_util::future::join_all(futs).await {
+                if let Ok(alb) = alb_res {
+                    if let Some(vols) = alb["volumes"].as_array() {
+                        for vol in vols {
+                            if let Some(items) = vol.as_array() {
+                                for item in items.iter().take(4) {
+                                    if let Some(t) = normalize_track(item) {
+                                        if seen.insert(t["id"].clone()) {
+                                            out.push(t);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn discover_station_for(id: &str) -> &'static str {
+    match id {
+        "pop" => "genre:pop",
+        "hiphop" => "genre:foreignrap",
+        "rap" => "genre:rusrap",
+        "rock" => "genre:rock",
+        "electronic" => "genre:electronics",
+        "indie" => "genre:indie",
+        "lofi" => "genre:lofi",
+        "metal" => "genre:metal",
+        "workout" => "activity:workout",
+        "road" => "activity:driving",
+        "focus" => "activity:work",
+        "evening" => "mood:relax",
+        "drive" => "genre:phonk",
+        "night" => "mood:night",
+        _ => "user:onyourwave",
+    }
+}
+
+pub fn mood_station_for(mood: &str) -> Option<&'static str> {
+    match mood {
+        "happy" => Some("mood:happy"),
+        "sad" => Some("mood:sad"),
+        "active" => Some("mood:energetic"),
+        "calm" => Some("mood:calm"),
+        _ => None,
+    }
+}
+
+pub async fn discover_internal(
+    a: &App,
+    kind: &str,
+    id: &str,
+    query: &str,
+    seed_offset: usize,
+) -> Vec<Value> {
+    let (tok, _, _) = get_saved_token(a).await;
+    if tok.is_empty() {
+        return vec![];
+    }
+    if kind == "similar" {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        if let Some(first) = search_internal(a, query, 3).await.into_iter().next() {
+            if let Some(nid) = first["nativeId"].as_str() {
+                let (sim_res, rot_res) = tokio::join!(
+                    ym_get(a, &tok, &format!("/tracks/{nid}/similar"), &[]),
+                    rotor_tracks_internal(a, &format!("track:{nid}"), 3, seed_offset)
+                );
+                if let Ok(sim) = sim_res {
+                    if let Some(arr) = sim["similarTracks"].as_array() {
+                        for item in arr {
+                            if let Some(t) = normalize_track(item) {
+                                if seen.insert(t["id"].clone()) {
+                                    out.push(t);
+                                }
+                            }
+                        }
+                    }
+                }
+                for t in rot_res {
+                    if seen.insert(t["id"].clone()) {
+                        out.push(t);
+                    }
+                }
+            }
+        }
+        return out;
+    }
+    let station = discover_station_for(id);
+    let mut tracks = rotor_tracks_internal(a, station, 4, seed_offset).await;
+    if tracks.len() < 30 {
+        let fallback = rotor_tracks_internal(a, "user:onyourwave", 2, seed_offset + 1).await;
+        let mut seen: HashSet<Value> = tracks.iter().map(|t| t["id"].clone()).collect();
+        for t in fallback {
+            if seen.insert(t["id"].clone()) {
+                tracks.push(t);
+            }
+        }
+    }
+    tracks
+}
+
 pub async fn wave(State(a): State<Shared>) -> Api {
     let (tok, _, _) = get_saved_token(&a).await;
     if tok.is_empty() {
         return Ok(Json(json!({ "ok": true, "tracks": [] })));
     }
-    let res = ym_get(
-        &a,
-        &tok,
-        "/rotor/station/user:onyourwave/tracks",
-        &[("settings2", "true".into())],
-    )
-    .await?;
-    let tracks: Vec<Value> = res["sequence"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| item.get("track").and_then(normalize_track))
-                .collect()
-        })
-        .unwrap_or_default();
+    let tracks = rotor_tracks_internal(&a, "user:onyourwave", 3, 0).await;
     Ok(Json(json!({
         "ok": true,
-        "batchId": res["batchId"],
         "tracks": tracks
     })))
 }

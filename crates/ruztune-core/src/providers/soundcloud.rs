@@ -1,5 +1,5 @@
 use super::super::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const SC_API: &str = "https://api-v2.soundcloud.com";
 pub const SC_WEB: &str = "https://soundcloud.com";
@@ -213,6 +213,47 @@ pub struct ScConnectReq {
     pub oauth_token: String,
 }
 
+static SC_LIB_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(String, Instant, Vec<Value>)>>> =
+    std::sync::OnceLock::new();
+
+fn sc_lib_cache() -> &'static std::sync::Mutex<Option<(String, Instant, Vec<Value>)>> {
+    SC_LIB_CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+pub async fn is_connected(a: &App) -> bool {
+    !get_saved_oauth(a).await.0.is_empty()
+}
+
+pub async fn library_cached(a: &App) -> Vec<Value> {
+    let (tok, uid) = get_saved_oauth(a).await;
+    if tok.is_empty() || uid <= 0 {
+        return vec![];
+    }
+    if let Ok(guard) = sc_lib_cache().lock() {
+        if let Some((cached_tok, ts, list)) = guard.as_ref() {
+            if cached_tok == &tok && ts.elapsed() < Duration::from_secs(300) {
+                return list.clone();
+            }
+        }
+    }
+    let path = format!("/users/{uid}/track_likes");
+    let q = [("limit", "200".to_owned())];
+    let list: Vec<Value> = sc_get(a, &path, &q, Some(&tok))
+        .await
+        .ok()
+        .and_then(|v| v["collection"].as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|item| item.get("track").and_then(normalize_track))
+        .collect();
+    if !list.is_empty() {
+        if let Ok(mut guard) = sc_lib_cache().lock() {
+            *guard = Some((tok, Instant::now(), list.clone()));
+        }
+    }
+    list
+}
+
 pub async fn connect(State(a): State<Shared>, Json(req): Json<ScConnectReq>) -> Api {
     let saved = get_saved_oauth(&a).await.0;
     let tok = if !req.oauth_token.trim().is_empty() {
@@ -238,6 +279,7 @@ pub async fn connect(State(a): State<Shared>, Json(req): Json<ScConnectReq>) -> 
 
     let user = json!({
         "id": uid,
+        "name": username,
         "username": username,
         "avatar": avatar
     });
@@ -265,13 +307,75 @@ pub async fn connect(State(a): State<Shared>, Json(req): Json<ScConnectReq>) -> 
         sc_get(&a, &pls_path, &pls_q, Some(&tok))
     );
 
-    let tracks: Vec<Value> = likes_res
-        .ok()
-        .and_then(|v| v["collection"].as_array().cloned())
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|item| item.get("track").and_then(normalize_track))
-        .collect();
+    let mut tracks: Vec<Value> = Vec::new();
+    let mut seen_t = HashSet::new();
+    let mut next_href: Option<String> = None;
+    if let Ok(first_page) = likes_res {
+        if let Some(arr) = first_page["collection"].as_array() {
+            for item in arr {
+                if let Some(t) = item.get("track").and_then(normalize_track) {
+                    if seen_t.insert(t["id"].clone()) {
+                        tracks.push(t);
+                    }
+                }
+            }
+        }
+        next_href = first_page["next_href"]
+            .as_str()
+            .filter(|s| s.starts_with(SC_API))
+            .map(str::to_owned);
+    }
+    // Follow SoundCloud cursor pagination up to 5 pages (up to ~1,000 liked tracks)
+    if let Ok(cid) = get_client_id(&a, false).await {
+        for _ in 0..4 {
+            let Some(href) = next_href.take() else {
+                break;
+            };
+            let url_with_cid = if href.contains("client_id=") {
+                href
+            } else if href.contains('?') {
+                format!("{href}&client_id={cid}")
+            } else {
+                format!("{href}?client_id={cid}")
+            };
+            let Ok(res) = a
+                .client
+                .get(&url_with_cid)
+                .header(header::USER_AGENT, SC_UA)
+                .header(header::AUTHORIZATION, format!("OAuth {tok}"))
+                .send()
+                .await
+            else {
+                break;
+            };
+            let Ok(page) = res.json::<Value>().await else {
+                break;
+            };
+            let mut added = 0usize;
+            if let Some(arr) = page["collection"].as_array() {
+                for item in arr {
+                    if let Some(t) = item.get("track").and_then(normalize_track) {
+                        if seen_t.insert(t["id"].clone()) {
+                            tracks.push(t);
+                            added += 1;
+                        }
+                    }
+                }
+            }
+            if added == 0 {
+                break;
+            }
+            next_href = page["next_href"]
+                .as_str()
+                .filter(|s| s.starts_with(SC_API))
+                .map(str::to_owned);
+        }
+    }
+    if !tracks.is_empty() {
+        if let Ok(mut guard) = sc_lib_cache().lock() {
+            *guard = Some((tok.clone(), Instant::now(), tracks.clone()));
+        }
+    }
 
     let playlists: Vec<Value> = pls_res
         .ok()
@@ -286,6 +390,7 @@ pub async fn connect(State(a): State<Shared>, Json(req): Json<ScConnectReq>) -> 
             Some(json!({
                 "id": format!("scpl_{pid}"),
                 "source": "soundcloud",
+                "nativeId": pid.to_string(),
                 "scPlaylistId": pid,
                 "title": title,
                 "count": count,
@@ -304,6 +409,9 @@ pub async fn connect(State(a): State<Shared>, Json(req): Json<ScConnectReq>) -> 
 }
 
 pub async fn disconnect(State(a): State<Shared>) -> Api {
+    if let Ok(mut guard) = sc_lib_cache().lock() {
+        *guard = None;
+    }
     a.bridge.clear_provider_session("soundcloud");
     a.update(|s| {
         if let Some(obj) = s["providers"].as_object_mut() {
@@ -316,14 +424,19 @@ pub async fn disconnect(State(a): State<Shared>) -> Api {
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ScPlReq {
-    pub playlist_id: i64,
+    pub playlist_id: Value,
 }
 
 pub async fn playlist_tracks(State(a): State<Shared>, Json(req): Json<ScPlReq>) -> Api {
+    let pid = req
+        .playlist_id
+        .as_i64()
+        .or_else(|| req.playlist_id.as_str()?.trim().parse().ok())
+        .ok_or_else(|| bad("Некорректный ID плейлиста SoundCloud"))?;
     let (tok, _) = get_saved_oauth(&a).await;
     let pl = sc_get(
         &a,
-        &format!("/playlists/{}", req.playlist_id),
+        &format!("/playlists/{pid}"),
         &[],
         if tok.is_empty() { None } else { Some(&tok) },
     )
@@ -384,34 +497,168 @@ pub async fn search_internal(a: &App, query: &str, limit: usize) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-pub async fn charts(State(a): State<Shared>) -> Api {
-    let (tok, _) = get_saved_oauth(&a).await;
+pub fn sc_genre_urn(id: &str) -> &'static str {
+    match id {
+        "pop" => "soundcloud:genres:pop",
+        "hiphop" | "rap" => "soundcloud:genres:hiphoprap",
+        "rock" => "soundcloud:genres:rock",
+        "electronic" | "workout" => "soundcloud:genres:electronic",
+        "indie" => "soundcloud:genres:indie",
+        "lofi" | "focus" | "evening" => "soundcloud:genres:ambient",
+        "metal" => "soundcloud:genres:metal",
+        "drive" => "soundcloud:genres:trap",
+        "night" => "soundcloud:genres:danceedm",
+        "road" => "soundcloud:genres:alternativerock",
+        _ => "soundcloud:genres:all-music",
+    }
+}
+
+pub async fn charts_internal(a: &App, kind: &str, genre: &str, limit: usize) -> Vec<Value> {
+    let (tok, _) = get_saved_oauth(a).await;
     let auth = if tok.is_empty() { None } else { Some(tok.as_str()) };
-    if let Ok(res) = sc_get(
-        &a,
+    let Ok(res) = sc_get(
+        a,
         "/charts",
         &[
-            ("kind", "trending".into()),
-            ("genre", "soundcloud:genres:all-music".into()),
-            ("limit", "30".into()),
+            ("kind", kind.to_owned()),
+            ("genre", genre.to_owned()),
+            ("limit", limit.min(80).to_string()),
         ],
         auth,
     )
     .await
-    {
-        let tracks: Vec<Value> = res["collection"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|item| item.get("track").and_then(normalize_track))
-                    .collect()
+    else {
+        return vec![];
+    };
+    res["collection"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("track").and_then(normalize_track))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub async fn related_internal(a: &App, track_id: &str, limit: usize) -> Vec<Value> {
+    let clean = track_id.trim();
+    if clean.is_empty() {
+        return vec![];
+    }
+    let (tok, _) = get_saved_oauth(a).await;
+    let auth = if tok.is_empty() { None } else { Some(tok.as_str()) };
+    let Ok(res) = sc_get(
+        a,
+        &format!("/tracks/{clean}/related"),
+        &[("limit", limit.min(50).to_string())],
+        auth,
+    )
+    .await
+    else {
+        return vec![];
+    };
+    res["collection"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(normalize_track).take(limit).collect())
+        .unwrap_or_default()
+}
+
+pub async fn mix_pools_internal(a: &App, nonce: usize) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+    let lib = library_cached(a).await;
+    let (trend, top) = tokio::join!(
+        charts_internal(a, "trending", "soundcloud:genres:all-music", 60),
+        charts_internal(a, "top", "soundcloud:genres:all-music", 60)
+    );
+    let mut recs = Vec::new();
+    let mut seen = HashSet::new();
+    if !lib.is_empty() {
+        let len = lib.len();
+        let seeds: Vec<String> = [0usize, 3, 7]
+            .into_iter()
+            .filter_map(|off| {
+                lib[(nonce * 2 + off) % len]["nativeId"]
+                    .as_str()
+                    .map(str::to_owned)
             })
-            .unwrap_or_default();
-        if !tracks.is_empty() {
-            return Ok(Json(json!({ "ok": true, "tracks": tracks })));
+            .collect();
+        let futs = seeds.iter().map(|sid| related_internal(a, sid, 40));
+        for rel in futures_util::future::join_all(futs).await {
+            for t in rel {
+                if seen.insert(t["id"].clone()) {
+                    recs.push(t);
+                }
+            }
         }
     }
-    let fallback = search_internal(&a, "phonk electronic remix 2026", 25).await;
+    let mut popular = Vec::new();
+    let mut pseen = HashSet::new();
+    for t in trend.into_iter().chain(top.into_iter()) {
+        if pseen.insert(t["id"].clone()) {
+            popular.push(t);
+        }
+    }
+    (recs, lib, popular)
+}
+
+pub async fn discover_internal(
+    a: &App,
+    kind: &str,
+    id: &str,
+    query: &str,
+    nonce: usize,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if kind == "similar" {
+        if let Some(first) = search_internal(a, query, 3).await.into_iter().next() {
+            if let Some(nid) = first["nativeId"].as_str() {
+                for t in related_internal(a, nid, 50).await {
+                    if seen.insert(t["id"].clone()) {
+                        out.push(t);
+                    }
+                }
+            }
+        }
+        return out;
+    }
+    let urn = sc_genre_urn(id);
+    let (tr, tp) = tokio::join!(
+        charts_internal(a, "trending", urn, 50),
+        charts_internal(a, "top", urn, 50)
+    );
+    for t in tr.into_iter().chain(tp.into_iter()) {
+        if seen.insert(t["id"].clone()) {
+            out.push(t);
+        }
+    }
+    // Expand 1 rotated track from the genre chart through SoundCloud's related graph for even deeper freshness
+    if let Some(seed_id) = out
+        .get(nonce % out.len().max(1))
+        .and_then(|t| t["nativeId"].as_str())
+        .map(str::to_owned)
+    {
+        for t in related_internal(a, &seed_id, 40).await {
+            if seen.insert(t["id"].clone()) {
+                out.push(t);
+            }
+        }
+    }
+    if out.len() < 20 && !query.trim().is_empty() {
+        for t in search_internal(a, query, 35).await {
+            if seen.insert(t["id"].clone()) {
+                out.push(t);
+            }
+        }
+    }
+    out
+}
+
+pub async fn charts(State(a): State<Shared>) -> Api {
+    let tracks = charts_internal(&a, "trending", "soundcloud:genres:all-music", 40).await;
+    if !tracks.is_empty() {
+        return Ok(Json(json!({ "ok": true, "tracks": tracks })));
+    }
+    let fallback = search_internal(&a, "phonk electronic remix 2026", 30).await;
     Ok(Json(json!({ "ok": true, "tracks": fallback })))
 }
 

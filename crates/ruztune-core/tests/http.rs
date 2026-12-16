@@ -1,4 +1,4 @@
-use reqwest::{Client, StatusCode};
+use reqwest::{header, Client, StatusCode};
 use ruztune_core::*;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -463,4 +463,26 @@ async fn multi_source_endpoints_and_oauth_loopback() {
     assert_eq!(f.post("/api/yandex/disconnect", json!({})).await["ok"], true);
     assert_eq!(f.post("/api/soundcloud/disconnect", json!({})).await["ok"], true);
     assert_eq!(f.post("/api/spotify/disconnect", json!({})).await["ok"], true);
+
+    // Multi-source alias & embedded service logos
+    let m = f.post("/api/mixes", json!({})).await;
+    assert!(m["mixes"]["hero"].is_object());
+    assert!(m["mixes"]["activeSources"].is_array());
+    for logo in ["vk", "yandex", "soundcloud", "spotify"] {
+        let resp = f
+            .client
+            .get(f.url(&format!("/assets/providers/{logo}.png")))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "Missing provider logo {logo}");
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("image/png")
+        );
+        let bytes = resp.bytes().await.unwrap();
+        assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G']), "Invalid PNG {logo}");
+    }
 }
