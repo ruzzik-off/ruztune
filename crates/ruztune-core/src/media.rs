@@ -35,6 +35,157 @@ static STREAM_CLIENTS: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<(String, SocketAddr), reqwest::Client>>,
 > = std::sync::OnceLock::new();
 
+static DNS_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<(String, u16), (SocketAddr, Instant)>>,
+> = std::sync::OnceLock::new();
+const DNS_TTL: Duration = Duration::from_secs(300);
+
+struct CachedEntry {
+    content_type: String,
+    bytes: Vec<u8>,
+    expires_at: Instant,
+    last_used: Instant,
+}
+
+struct PrefetchStore {
+    entries: HashMap<String, CachedEntry>,
+    total_bytes: usize,
+}
+
+static PREFETCH_CACHE: std::sync::OnceLock<std::sync::Mutex<PrefetchStore>> =
+    std::sync::OnceLock::new();
+static PREFETCH_INFLIGHT: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Instant>>> =
+    std::sync::OnceLock::new();
+const PREFETCH_MAX_BYTES: usize = 16 * 1024 * 1024;
+const PREFETCH_MAX_ENTRY: usize = 4 * 1024 * 1024;
+const PREFETCH_MEDIA_TTL: Duration = Duration::from_secs(90);
+const PREFETCH_COVER_TTL: Duration = Duration::from_secs(600);
+
+fn prefetch_store() -> &'static std::sync::Mutex<PrefetchStore> {
+    PREFETCH_CACHE.get_or_init(|| {
+        std::sync::Mutex::new(PrefetchStore {
+            entries: HashMap::new(),
+            total_bytes: 0,
+        })
+    })
+}
+
+fn prefetch_get(key: &str) -> Option<(String, Vec<u8>)> {
+    let now = Instant::now();
+    let mut store = prefetch_store().lock().ok()?;
+    let expired = store
+        .entries
+        .get(key)
+        .map(|e| now >= e.expires_at)
+        .unwrap_or(false);
+    if expired {
+        if let Some(old) = store.entries.remove(key) {
+            store.total_bytes = store.total_bytes.saturating_sub(old.bytes.len());
+        }
+        return None;
+    }
+    let entry = store.entries.get_mut(key)?;
+    entry.last_used = now;
+    Some((entry.content_type.clone(), entry.bytes.clone()))
+}
+
+fn prefetch_put(key: String, content_type: String, bytes: Vec<u8>, ttl: Duration) {
+    if bytes.is_empty() || bytes.len() > PREFETCH_MAX_ENTRY {
+        return;
+    }
+    let now = Instant::now();
+    let Ok(mut store) = prefetch_store().lock() else {
+        return;
+    };
+    let expired_keys: Vec<String> = store
+        .entries
+        .iter()
+        .filter(|(_, e)| now >= e.expires_at)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in expired_keys {
+        if let Some(old) = store.entries.remove(&k) {
+            store.total_bytes = store.total_bytes.saturating_sub(old.bytes.len());
+        }
+    }
+    if let Some(old) = store.entries.remove(&key) {
+        store.total_bytes = store.total_bytes.saturating_sub(old.bytes.len());
+    }
+    while store.total_bytes + bytes.len() > PREFETCH_MAX_BYTES {
+        let Some(oldest_key) = store
+            .entries
+            .iter()
+            .min_by_key(|(_, e)| e.last_used)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        if let Some(old) = store.entries.remove(&oldest_key) {
+            store.total_bytes = store.total_bytes.saturating_sub(old.bytes.len());
+        }
+    }
+    store.total_bytes += bytes.len();
+    store.entries.insert(
+        key,
+        CachedEntry {
+            content_type,
+            bytes,
+            expires_at: now + ttl,
+            last_used: now,
+        },
+    );
+}
+
+fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some("image/png");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.len() >= 12
+        && &bytes[4..8] == b"ftyp"
+        && (&bytes[8..12] == b"avif" || &bytes[8..12] == b"avis")
+    {
+        return Some("image/avif");
+    }
+    None
+}
+
+async fn resolve_public(host: &str, port: u16) -> Api<SocketAddr> {
+    let clean_host = host.trim_matches(['[', ']']);
+    let key = (clean_host.to_ascii_lowercase(), port);
+    let now = Instant::now();
+    let cache = DNS_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some((addr, ts)) = map.get(&key) {
+            if now.duration_since(*ts) < DNS_TTL && public(addr.ip()) {
+                return Ok(*addr);
+            }
+        }
+    }
+    let addr = tokio::net::lookup_host((clean_host, port))
+        .await?
+        .find(|v| public(v.ip()))
+        .ok_or_else(|| bad("Invalid stream URL"))?;
+    if let Ok(mut map) = cache.lock() {
+        if map.len() >= 64 {
+            map.retain(|_, (_, ts)| now.duration_since(*ts) < DNS_TTL);
+            if map.len() >= 64 {
+                map.clear();
+            }
+        }
+        map.insert(key, (addr, now));
+    }
+    Ok(addr)
+}
+
 fn pinned_client(host: &str, addr: SocketAddr) -> Api<reqwest::Client> {
     let lock = STREAM_CLIENTS
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
@@ -50,11 +201,11 @@ fn pinned_client(host: &str, addr: SocketAddr) -> Api<reqwest::Client> {
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(30))
-        .pool_max_idle_per_host(8)
+        .pool_max_idle_per_host(12)
         .tcp_nodelay(true)
         .build()?;
     if let Ok(mut map) = lock.lock() {
-        if map.len() >= 32 {
+        if map.len() >= 48 {
             map.clear();
         }
         map.insert(key, client.clone());
@@ -72,13 +223,8 @@ async fn remote(mut url: Url, h: &HeaderMap) -> Api<reqwest::Response> {
             return Err(bad("Invalid stream URL"));
         }
         let host = url.host_str().ok_or_else(|| bad("Invalid stream URL"))?;
-        let addr = tokio::net::lookup_host((
-            host.trim_matches(['[', ']']),
-            url.port_or_known_default().unwrap(),
-        ))
-        .await?
-        .find(|v| public(v.ip()))
-        .ok_or_else(|| bad("Invalid stream URL"))?;
+        let port = url.port_or_known_default().unwrap();
+        let addr = resolve_public(host, port).await?;
         let client = pinned_client(host, addr)?;
         let mut req = client.get(url.clone()).header(header::USER_AGENT, vk::UA);
         if let Some(range) = h.get(header::RANGE) {
@@ -98,11 +244,14 @@ async fn remote(mut url: Url, h: &HeaderMap) -> Api<reqwest::Response> {
 }
 
 fn parse(raw: &str) -> Api<Url> {
-    let inner = raw.strip_prefix("/api/vk/stream?").and_then(|q| {
-        url::form_urlencoded::parse(q.as_bytes())
-            .find(|(k, _)| k == "url")
-            .map(|v| v.1.into_owned())
-    });
+    let inner = raw
+        .strip_prefix("/api/vk/stream?")
+        .or_else(|| raw.strip_prefix("/api/cover-proxy?"))
+        .and_then(|q| {
+            url::form_urlencoded::parse(q.as_bytes())
+                .find(|(k, _)| k == "url")
+                .map(|v| v.1.into_owned())
+        });
     Url::parse(inner.as_deref().unwrap_or(raw)).map_err(|_| bad("Invalid stream URL"))
 }
 
@@ -130,9 +279,70 @@ fn playlist(body: &str, base: &Url) -> String {
         + "\n"
 }
 
+fn cached_response(content_type: String, bytes: Vec<u8>, image: bool) -> Response {
+    let mut out = Response::builder()
+        .status(StatusCode::OK)
+        .header("x-content-type-options", "nosniff")
+        .header(header::CONTENT_LENGTH, bytes.len())
+        .header(header::CONTENT_TYPE, content_type);
+    if image {
+        out = out.header(header::CACHE_CONTROL, "public, max-age=86400");
+    } else {
+        out = out.header(header::ACCEPT_RANGES, "bytes");
+    }
+    out.body(Body::from(bytes)).unwrap()
+}
+
 async fn proxy(raw: &str, h: &HeaderMap, image: bool) -> Api<Response> {
-    let res = remote(parse(raw)?, h).await?;
-    relay(res, image).await
+    let parsed = parse(raw)?;
+    let cache_key = format!(
+        "{}:{}",
+        if image { "cover" } else { "media" },
+        parsed.as_str()
+    );
+    if (image || !h.contains_key(header::RANGE)) && !cache_key.is_empty() {
+        if let Some((ct, bytes)) = prefetch_get(&cache_key) {
+            return Ok(cached_response(ct, bytes, image));
+        }
+    }
+    let res = remote(parsed.clone(), h).await?;
+    if image {
+        let mime = res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_lowercase();
+        let status = res.status();
+        if !status.is_success() {
+            return Err(bad("Not an image"));
+        }
+        let bytes = bounded_limit(res, PREFETCH_MAX_ENTRY).await?;
+        let final_mime = if mime.starts_with("image/") && !mime.contains("svg") {
+            mime
+        } else if let Some(detected) = detect_image_mime(&bytes) {
+            detected.to_owned()
+        } else {
+            return Err(bad("Not an image"));
+        };
+        prefetch_put(cache_key, final_mime.clone(), bytes.clone(), PREFETCH_COVER_TTL);
+        return Ok(cached_response(final_mime, bytes, true));
+    }
+    let mime = res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
+    if mime.contains("mpegurl") || res.url().path().ends_with(".m3u8") {
+        let base = res.url().clone();
+        let body = bounded(res).await?;
+        let rewritten = playlist(&String::from_utf8_lossy(&body), &base);
+        let ct = "application/vnd.apple.mpegurl".to_owned();
+        prefetch_put(cache_key, ct.clone(), rewritten.as_bytes().to_vec(), PREFETCH_MEDIA_TTL);
+        return Ok(cached_response(ct, rewritten.into_bytes(), false));
+    }
+    relay(res, false).await
 }
 
 async fn relay(res: reqwest::Response, image: bool) -> Api<Response> {
@@ -142,7 +352,11 @@ async fn relay(res: reqwest::Response, image: bool) -> Api<Response> {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_lowercase();
-    if image && !mime.starts_with("image/") {
+    if image && (!mime.starts_with("image/") || mime.contains("svg")) {
+        let bytes = bounded_limit(res, PREFETCH_MAX_ENTRY).await?;
+        if let Some(detected) = detect_image_mime(&bytes) {
+            return Ok(cached_response(detected.to_owned(), bytes, true));
+        }
         return Err(bad("Not an image"));
     }
     if !image && (mime.contains("mpegurl") || res.url().path().ends_with(".m3u8")) {
@@ -187,17 +401,258 @@ pub async fn stream(uri: Uri, headers: HeaderMap, Query(src): Query<Source>) -> 
     proxy(&src.url, &headers, uri.path() == "/api/cover-proxy").await
 }
 
-async fn bounded(res: reqwest::Response) -> Api<Vec<u8>> {
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrefetchReq {
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    cover: String,
+}
+
+async fn prefetch_cover_once(raw: String) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || (trimmed.starts_with('/') && !trimmed.starts_with("/api/cover-proxy?"))
+    {
+        return;
+    }
+    let Ok(parsed) = parse(trimmed) else { return };
+    let key = format!("cover:{}", parsed.as_str());
+    if prefetch_get(&key).is_some() {
+        return;
+    }
+    let Ok(res) = remote(parsed, &HeaderMap::new()).await else {
+        return;
+    };
+    if !res.status().is_success() {
+        return;
+    }
+    let mime = res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
+    let Ok(bytes) = bounded_limit(res, 2 * 1024 * 1024).await else {
+        return;
+    };
+    let final_mime = if mime.starts_with("image/") && !mime.contains("svg") {
+        mime
+    } else if let Some(detected) = detect_image_mime(&bytes) {
+        detected.to_owned()
+    } else {
+        return;
+    };
+    prefetch_put(key, final_mime, bytes, PREFETCH_COVER_TTL);
+}
+
+async fn prefetch_one_media_url(url: Url, max_bytes: usize) {
+    let key = format!("media:{}", url.as_str());
+    if prefetch_get(&key).is_some() {
+        return;
+    }
+    let Ok(res) = remote(url, &HeaderMap::new()).await else {
+        return;
+    };
+    if !res.status().is_success() {
+        return;
+    }
+    let mime = res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_lowercase();
+    let ct = if mime.starts_with("audio/") || mime.starts_with("video/") {
+        mime
+    } else {
+        "application/octet-stream".to_owned()
+    };
+    if let Ok(bytes) = bounded_limit(res, max_bytes).await {
+        prefetch_put(key, ct, bytes, PREFETCH_MEDIA_TTL);
+    }
+}
+
+async fn prefetch_audio_once(raw: String) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with("/music/") {
+        return;
+    }
+    let Ok(parsed) = parse(trimmed) else { return };
+    let key = format!("media:{}", parsed.as_str());
+    if prefetch_get(&key).is_some() {
+        return;
+    }
+    let is_likely_hls = parsed.path().ends_with(".m3u8");
+    let mut headers = HeaderMap::new();
+    if !is_likely_hls {
+        headers.insert(header::RANGE, "bytes=0-131071".parse().unwrap());
+    }
+    let Ok(res) = remote(parsed.clone(), &headers).await else {
+        return;
+    };
+    if !res.status().is_success() {
+        return;
+    }
+    let mime = res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
+    let final_url = res.url().clone();
+    if !(mime.contains("mpegurl") || final_url.path().ends_with(".m3u8")) {
+        // Consume tiny initial range to keep TLS/TCP connection pooled & DNS warm.
+        let _ = bounded_limit(res, 256 * 1024).await;
+        return;
+    }
+    let Ok(raw_body) = bounded_limit(res, 512 * 1024).await else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&raw_body).into_owned();
+    let rewritten = playlist(&text, &final_url);
+    let m3u8_ct = "application/vnd.apple.mpegurl".to_owned();
+    prefetch_put(key, m3u8_ct.clone(), rewritten.as_bytes().to_vec(), PREFETCH_MEDIA_TTL);
+    if final_url.as_str() != parsed.as_str() {
+        prefetch_put(
+            format!("media:{}", final_url.as_str()),
+            m3u8_ct.clone(),
+            rewritten.as_bytes().to_vec(),
+            PREFETCH_MEDIA_TTL,
+        );
+    }
+
+    // If master playlist, follow the best variant playlist and cache it too.
+    let mut active_text = text;
+    let mut active_base = final_url;
+    let mut variants: Vec<(u64, Url)> = Vec::new();
+    let mut pending_bw: Option<u64> = None;
+    for raw_line in active_text.lines() {
+        let line = raw_line.trim();
+        if line.starts_with("#EXT-X-STREAM-INF:") {
+            let attrs = parse_m3u8_attrs(line);
+            pending_bw = Some(attrs.get("BANDWIDTH").and_then(|v| v.parse().ok()).unwrap_or(0));
+            continue;
+        }
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(bw) = pending_bw.take() {
+            if let Ok(u) = active_base.join(line) {
+                variants.push((bw, u));
+            }
+        }
+    }
+    if let Some((_, best_url)) = variants.into_iter().max_by_key(|(bw, _)| *bw) {
+        if let Ok(vres) = remote(best_url.clone(), &HeaderMap::new()).await {
+            if vres.status().is_success() {
+                let vbase = vres.url().clone();
+                if let Ok(vbytes) = bounded_limit(vres, 512 * 1024).await {
+                    let vtext = String::from_utf8_lossy(&vbytes).into_owned();
+                    let vrewritten = playlist(&vtext, &vbase);
+                    prefetch_put(
+                        format!("media:{}", best_url.as_str()),
+                        m3u8_ct,
+                        vrewritten.as_bytes().to_vec(),
+                        PREFETCH_MEDIA_TTL,
+                    );
+                    active_text = vtext;
+                    active_base = vbase;
+                }
+            }
+        }
+    }
+
+    // Extract AES-128 key URI + first 2 audio segments and warm them in parallel!
+    let mut key_url: Option<Url> = None;
+    let mut seg_urls: Vec<Url> = Vec::new();
+    for raw_line in active_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if key_url.is_none() && line.starts_with("#EXT-X-KEY:") {
+            let attrs = parse_m3u8_attrs(line);
+            if let Some(uri) = attrs.get("URI") {
+                if let Ok(u) = active_base.join(uri) {
+                    key_url = Some(u);
+                }
+            }
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Ok(u) = active_base.join(line) {
+            seg_urls.push(u);
+            if seg_urls.len() >= 2 {
+                break;
+            }
+        }
+    }
+    let key_fut = async {
+        if let Some(ku) = key_url {
+            prefetch_one_media_url(ku, 4096).await;
+        }
+    };
+    let seg0_fut = async {
+        if let Some(u) = seg_urls.first().cloned() {
+            prefetch_one_media_url(u, 1_500_000).await;
+        }
+    };
+    let seg1_fut = async {
+        if let Some(u) = seg_urls.get(1).cloned() {
+            prefetch_one_media_url(u, 1_500_000).await;
+        }
+    };
+    tokio::join!(key_fut, seg0_fut, seg1_fut);
+}
+
+pub async fn prefetch(Json(req): Json<PrefetchReq>) -> Api {
+    let dedup_key = format!("{}|{}", req.url.trim(), req.cover.trim());
+    if dedup_key == "|" {
+        return Ok(Json(json!({ "ok": true })));
+    }
+    let inflight = PREFETCH_INFLIGHT.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let now = Instant::now();
+    let should_spawn = if let Ok(mut map) = inflight.lock() {
+        map.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(12));
+        if map.contains_key(&dedup_key) {
+            false
+        } else {
+            map.insert(dedup_key, now);
+            true
+        }
+    } else {
+        true
+    };
+    if should_spawn {
+        tokio::spawn(async move {
+            tokio::join!(
+                prefetch_audio_once(req.url),
+                prefetch_cover_once(req.cover)
+            );
+        });
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn bounded_limit(res: reqwest::Response, max_bytes: usize) -> Api<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut stream = res.error_for_status()?.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
-        if bytes.len() + chunk.len() > library::MAX {
+        if bytes.len() + chunk.len() > max_bytes {
             return Err(bad("Недопустимый размер файла"));
         }
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
+}
+
+async fn bounded(res: reqwest::Response) -> Api<Vec<u8>> {
+    bounded_limit(res, library::MAX).await
 }
 
 fn parse_m3u8_attrs(line: &str) -> HashMap<String, String> {
@@ -754,5 +1209,26 @@ mod tests {
         assert!(demux_mpegts_audio(&pkt, &mut pid, &mut out));
         assert_eq!(pid, Some(0x0101));
         assert_eq!(&out[..4], &[0xFF, 0xFB, 0x90, 0x64]);
+    }
+
+    #[test]
+    fn image_magic_and_prefetch_cache() {
+        assert_eq!(detect_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
+        assert_eq!(
+            detect_image_mime(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+            Some("image/png")
+        );
+        assert_eq!(detect_image_mime(b"RIFF1234WEBP"), Some("image/webp"));
+        assert_eq!(detect_image_mime(b"<html>nope</html>"), None);
+
+        prefetch_put(
+            "test:key".into(),
+            "image/jpeg".into(),
+            vec![0xFF, 0xD8, 0xFF, 0xE0],
+            Duration::from_secs(30),
+        );
+        let hit = prefetch_get("test:key").unwrap();
+        assert_eq!(hit.0, "image/jpeg");
+        assert_eq!(hit.1, vec![0xFF, 0xD8, 0xFF, 0xE0]);
     }
 }

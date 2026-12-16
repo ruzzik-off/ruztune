@@ -72,6 +72,8 @@ private final class Player {
     private var resumeAfterInterruption = false
     private var artworkURL: URL?
     private var artworkTask: URLSessionDataTask?
+    private var artworkCache = [URL: UIImage]()
+    private var artworkCacheOrder = [URL]()
     private var info = [String: Any]()
 
     func install(_ view: WKWebView, _ send: @escaping SendCommand) {
@@ -249,12 +251,35 @@ private final class Player {
         artworkTask?.cancel()
         info[MPMediaItemPropertyArtwork] = nil
         guard let url = url else { return }
+        if let cached = artworkCache[url] {
+            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: cached.size) { _ in cached }
+            return
+        }
+        fetchArtwork(url, attempt: 0)
+    }
+
+    private func fetchArtwork(_ url: URL, attempt: Int) {
         artworkTask = URLSession.shared.dataTask(with: url) { [self] data, _, _ in
-            guard let data = data, let image = UIImage(data: data) else { return }
-            DispatchQueue.main.async { [self] in
-                guard url == self.artworkURL else { return }
-                self.info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
-                MPNowPlayingInfoCenter.default().nowPlayingInfo = self.info
+            if let data = data, let image = UIImage(data: data) {
+                DispatchQueue.main.async { [self] in
+                    self.artworkCache[url] = image
+                    self.artworkCacheOrder.removeAll { $0 == url }
+                    self.artworkCacheOrder.append(url)
+                    if self.artworkCacheOrder.count > 12 {
+                        let evicted = self.artworkCacheOrder.removeFirst()
+                        self.artworkCache.removeValue(forKey: evicted)
+                    }
+                    guard url == self.artworkURL else { return }
+                    self.info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+                    MPNowPlayingInfoCenter.default().nowPlayingInfo = self.info
+                }
+                return
+            }
+            if attempt < 2 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + (attempt == 0 ? 0.45 : 1.0)) { [self] in
+                    guard url == self.artworkURL else { return }
+                    self.fetchArtwork(url, attempt: attempt + 1)
+                }
             }
         }
         artworkTask?.resume()

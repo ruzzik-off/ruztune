@@ -5,7 +5,7 @@ Extract the GitHub Actions artifact and choose one format.
 
 - **Debian / Ubuntu** — run `sudo apt install ./RuzTune*.deb`, then open RuzTune from the application menu.
 - **AppImage** — run `chmod +x RuzTune*.AppImage`, then `./RuzTune*.AppImage`. If FUSE 2 is unavailable, try `./RuzTune*.AppImage --appimage-extract-and-run`.
-- **Portable archive** — run `tar -xzf RuzTune-linux-x86_64.tar.gz`, then `./RuzTune/run.sh`. Keep the folder writable. The launcher stores music, settings and the plaintext VK token in its own `data/` directory. Keep that directory private.
+- **Portable archive** — run `tar -xzf RuzTune-linux-x86_64.tar.gz`, then `./RuzTune/run.sh`. Keep the folder writable. The launcher stores music, settings and local session data in its own `data/` directory. Keep that directory private.
 
 The archive uses system GTK 3, WebKitGTK 4.1, Ayatana AppIndicator and GStreamer. On Ubuntu 22.04 install them with
 

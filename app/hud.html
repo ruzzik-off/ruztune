@@ -12,7 +12,7 @@
       --hud-alpha: 0.92;
       --ease-ios: cubic-bezier(0.22, 1, 0.36, 1);
     }
-    * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-user-drag: none; }
+    * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-user-select: none; -webkit-user-drag: none; -webkit-tap-highlight-color: transparent; outline: none; }
     html, body {
       width: 100%; height: 100%; overflow: hidden;
       background: transparent !important;
@@ -307,7 +307,7 @@
               <div class="meta">
                 <div class="title" id="hudTitle">RuzTune</div>
                 <div class="artist" id="hudArtist">Ожидание трека</div>
-                <div class="album" id="hudAlbum">Зажмите H + J (1 сек), чтобы скрыть</div>
+                <div class="album" id="hudAlbum">RuzTune</div>
               </div>
               <div class="top-actions">
                 <button class="vk-add-btn" id="btnVkToggle" title="Добавить в Мою музыку ВК">${SVG.plus}</button>
@@ -378,7 +378,7 @@
         if (albumEl) {
           albumEl.textContent = np.isRadio
             ? "Прямой эфир • Радио"
-            : (np.album || (np.id ? "RuzTune" : "Зажмите H + J (1 сек), чтобы скрыть"));
+            : (np.album || "RuzTune");
         }
 
         const coverKey = np.cover || "";
@@ -444,7 +444,7 @@
     refreshHud().then(() => {
       requestAnimationFrame(() => document.getElementById("hudStage").classList.add("visible"));
     });
-    setInterval(refreshHud, 500);
+    setInterval(refreshHud, 350);
 
     // Allow 1-second hold H + J inside HUD window too (e.g. Linux desktop focus)
     const hudHeld = new Set();

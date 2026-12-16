@@ -34,7 +34,7 @@ update in place. Deleting the app can erase imported tracks and settings.
 For free developer signing, trust your developer profile under Settings →
 General → VPN & Device Management. On iOS 16+ enable Developer Mode under
 Privacy & Security when prompted, restart and confirm. Use only trusted
-builds. RuzTune stores the VK token in the app's local state in plaintext.
+builds. RuzTune stores session data in the app's local state.
 
 ## Building and checking
 

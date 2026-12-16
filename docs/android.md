@@ -39,6 +39,4 @@ For local testing add `--debug` to the build command for a debug-signed APK.
 
 Start a track, go Home, then lock the screen. Check title, artist, pause,
 resume, previous, next and seek. Radio has no seek. The WebView owns the audio,
-so removing the task or killing the process ends playback. Test VK login and
-cancel in the separate dialog. A successful redirect returns to the player.
-The existing core stores the VK token in plaintext in app-private data.
+so removing the task or killing the process ends playback. Test VK sign-in via the VK app or QR code. Local session data is stored in app-private storage.

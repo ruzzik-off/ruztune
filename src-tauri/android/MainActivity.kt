@@ -13,6 +13,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.util.Log
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -36,10 +37,11 @@ class MainActivity : TauriActivity() {
     companion object {
         @Volatile
         private var activeWebView: WebView? = null
+        private val mainLooperHandler = Handler(Looper.getMainLooper())
 
         fun dispatchCommand(json: String): Boolean {
             val wv = activeWebView ?: return false
-            wv.post {
+            mainLooperHandler.post {
                 try {
                     wv.onResume()
                     wv.resumeTimers()
@@ -183,6 +185,27 @@ class MainActivity : TauriActivity() {
         player?.resumeTimers()
     }
 
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val cmd = when (event.keyCode) {
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+            KeyEvent.KEYCODE_HEADSETHOOK -> "play"
+            KeyEvent.KEYCODE_MEDIA_PLAY -> "resume"
+            KeyEvent.KEYCODE_MEDIA_PAUSE,
+            KeyEvent.KEYCODE_MEDIA_STOP -> "pause"
+            KeyEvent.KEYCODE_MEDIA_NEXT -> "next"
+            KeyEvent.KEYCODE_MEDIA_PREVIOUS -> "prev"
+            else -> null
+        }
+        if (cmd != null) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                val payload = JSONObject().put("cmd", cmd).toString()
+                dispatchCommand(payload)
+            }
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun onDestroy() {
         login?.dismiss()
         if (activeWebView === player) activeWebView = null
@@ -269,7 +292,7 @@ class MainActivity : TauriActivity() {
             .put("filename", filename)
             .put("location", location)
             .put("error", error)
-        wv.post {
+        mainHandler.post {
             try {
                 wv.evaluateJavascript(
                     "window.dispatchEvent(new CustomEvent('ruztune-download-done',{detail:$detail}));",

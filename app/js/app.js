@@ -4,6 +4,30 @@ import { getContrastOnAccent, hexToRgb, mountColorWheel } from "./colorWheel.js"
 
 window.__RUZTUNE_PLATFORM__ ??= { os: "web", mobile: false };
 const mobileLayout = () => window.__RUZTUNE_PLATFORM__.mobile || matchMedia("(max-width: 768px)").matches;
+function isMacPlatform() {
+  const os = window.__RUZTUNE_PLATFORM__?.os;
+  if (os === "macos") return true;
+  if (os && os !== "web") return false;
+  return /Mac|Macintosh|MacIntel/i.test(navigator.platform || navigator.userAgent || "");
+}
+function getDefaultHotkeys() {
+  if (isMacPlatform()) {
+    return {
+      playPause: "Space",
+      nextTrack: "Alt+ArrowRight",
+      prevTrack: "Alt+ArrowLeft",
+      toggleHud: "Alt+KeyH",
+      fullscreen: "Meta+Ctrl+KeyF",
+    };
+  }
+  return {
+    playPause: "Space",
+    nextTrack: "Shift+ArrowRight",
+    prevTrack: "Shift+ArrowLeft",
+    toggleHud: "KeyH+KeyJ",
+    fullscreen: "Alt+Enter",
+  };
+}
 
 const DEFAULT_SETTINGS = {
   theme: "dark", // "dark" | "amoled" | "light"
@@ -32,12 +56,7 @@ const DEFAULT_SETTINGS = {
     familiarity: "",
     language: "",
   },
-  hotkeys: {
-    playPause: "Space",
-    nextTrack: "Shift+ArrowRight",
-    prevTrack: "Shift+ArrowLeft",
-    toggleHud: "KeyH+KeyJ",
-  },
+  hotkeys: getDefaultHotkeys(),
 };
 
 const PRESET_SWATCHES = ["#A3E635", "#38BDF8", "#A78BFA", "#FB7185", "#FBBF24", "#34D399"];
@@ -112,7 +131,6 @@ const state = {
 
   // Modals
   vkModalOpen: false,
-  vkTokenTabOpen: false,
   vkConnecting: false,
   vkStatusText: "",
   vkError: "",
@@ -133,16 +151,9 @@ const state = {
   // Library & Persistent Data
   vkUser: null,
   vkToken: "",
-  vkAuthTab: "qr", // "qr" | "password"
   vkQrUrl: "",
-  vkQrStatus: "idle", // "idle" | "loading" | "waiting" | "scanned" | "need_code" | "declined" | "expired" | "error"
+  vkQrStatus: "idle", // "idle" | "loading" | "waiting" | "scanned" | "need_code" | "confirming" | "declined" | "expired" | "error"
   vkQrCodeBusy: false,
-  vkPwdLogin: "",
-  vkPwdDraft: "",
-  vkPwdShow: false,
-  vkPwdBusy: false,
-  vkPwd2fa: null, // { method, mask, sid, canRequestSms }
-  vkPwdShowQrHint: false,
   vkTracks: [],
   vkTotalCount: 0,
   vkPlaylists: [],
@@ -326,10 +337,26 @@ function formatTime(sec) {
 }
 
 function formatHotkeyLabel(combo) {
-  return String(combo || "")
-    .replace("ArrowRight", "→").replace("ArrowLeft", "←")
-    .replace("ArrowUp", "↑").replace("ArrowDown", "↓")
-    .replace(/Key/g, "").replace(/\+/g, " + ");
+  const mac = isMacPlatform();
+  const parts = String(combo || "")
+    .split("+")
+    .filter(Boolean)
+    .map((p) => {
+      if (p === "Meta") return mac ? "⌘" : "Win";
+      if (p === "Alt") return mac ? "⌥" : "Alt";
+      if (p === "Ctrl") return mac ? "⌃" : "Ctrl";
+      if (p === "Shift") return mac ? "⇧" : "Shift";
+      if (p === "Space") return "Пробел";
+      if (p === "Enter" || p === "NumpadEnter") return mac ? "↵" : "Enter";
+      if (p === "Backspace") return mac ? "⌫" : "Backspace";
+      if (p === "Escape") return mac ? "⎋" : "Esc";
+      if (p === "ArrowRight") return "→";
+      if (p === "ArrowLeft") return "←";
+      if (p === "ArrowUp") return "↑";
+      if (p === "ArrowDown") return "↓";
+      return p.replace(/^Key/, "").replace(/^Digit/, "");
+    });
+  return mac ? parts.join(" ") : parts.join(" + ");
 }
 
 function showToast(msg, duration = 3200) {
@@ -781,8 +808,40 @@ function persistSettings(immediate = false) {
   else settingsSaveTimer = setTimeout(save, 180);
 }
 
-// ===== Library & Track Lookup =====
+// ===== Library & Track Lookup (Memoized O(1) Caches) =====
+let _allTracksCache = null;
+let _allTracksFp = "";
+let _likedRevision = 0;
+let _likedNormCache = null;
+let _likedNormRev = -1;
+let _likedNormMapFp = "";
+
+function _computeTracksFp() {
+  const vkPlKeys = Object.keys(state.vkPlaylistTracks);
+  const shKeys = Object.keys(state.sharedFolderTracks);
+  const likedCacheKeys = Object.keys(state.likedTracksCache);
+  return [
+    state.localTracks.length,
+    state.localTracks[0]?.id || "",
+    state.vkTracks.length,
+    state.vkTracks[0]?.id || "",
+    state.vkTracks[state.vkTracks.length - 1]?.id || "",
+    state.vkSearchResults.length,
+    state.vkSearchResults[0]?.id || "",
+    vkPlKeys.length,
+    vkPlKeys.reduce((s, k) => s + (state.vkPlaylistTracks[k]?.length || 0), 0),
+    shKeys.length,
+    shKeys.reduce((s, k) => s + (state.sharedFolderTracks[k]?.length || 0), 0),
+    state.mixes?.date || "",
+    state.mixes?.sections?.length || 0,
+    state.mixes?.hero?.tracks?.length || 0,
+    likedCacheKeys.length,
+  ].join("|");
+}
+
 function getAllTracksMap() {
+  const fp = _computeTracksFp();
+  if (_allTracksCache && _allTracksFp === fp) return _allTracksCache;
   const map = new Map();
   for (const t of state.localTracks) map.set(t.id, t);
   for (const t of state.vkTracks) map.set(t.id, t);
@@ -803,7 +862,42 @@ function getAllTracksMap() {
   for (const [id, meta] of Object.entries(state.likedTracksCache)) {
     if (!map.has(id)) map.set(id, meta);
   }
+  _allTracksCache = map;
+  _allTracksFp = fp;
   return map;
+}
+
+function getLikedNormIndex() {
+  const map = getAllTracksMap();
+  if (_likedNormCache && _likedNormRev === _likedRevision && _likedNormMapFp === _allTracksFp) {
+    return _likedNormCache;
+  }
+  const byNorm = new Map();
+  let dedupCount = 0;
+  const seenKeys = new Set();
+  for (const id of state.likedIds) {
+    const other = map.get(id);
+    if (!other) continue;
+    const nk = trackNormKey(other);
+    if (nk) {
+      let arr = byNorm.get(nk);
+      if (!arr) {
+        arr = [];
+        byNorm.set(nk, arr);
+      }
+      arr.push(id);
+      if (!seenKeys.has(nk)) {
+        seenKeys.add(nk);
+        dedupCount++;
+      }
+    } else {
+      dedupCount++;
+    }
+  }
+  _likedNormCache = { byNorm, dedupCount };
+  _likedNormRev = _likedRevision;
+  _likedNormMapFp = _allTracksFp;
+  return _likedNormCache;
 }
 
 function getAllPlaylists() {
@@ -816,22 +910,26 @@ function getLikedMatchIds(track) {
   if (state.likedIds.has(track.id)) matches.push(track.id);
   const nk = trackNormKey(track);
   if (!nk) return matches;
-  const map = getAllTracksMap();
-  for (const id of state.likedIds) {
-    if (id === track.id) continue;
-    const other = map.get(id);
-    if (other && trackNormKey(other) === nk) matches.push(id);
+  const { byNorm } = getLikedNormIndex();
+  const group = byNorm.get(nk);
+  if (group) {
+    for (const id of group) {
+      if (id !== track.id) matches.push(id);
+    }
   }
   return matches;
 }
 
 function isTrackLiked(track) {
-  return getLikedMatchIds(track).length > 0;
+  if (!track) return false;
+  if (state.likedIds.has(track.id)) return true;
+  const nk = trackNormKey(track);
+  if (!nk) return false;
+  return getLikedNormIndex().byNorm.has(nk);
 }
 
 function getDeduplicatedLikedCount() {
-  const map = getAllTracksMap();
-  return dedupeTracks([...state.likedIds].map((id) => map.get(id)).filter(Boolean)).length;
+  return getLikedNormIndex().dedupCount;
 }
 
 function getDisplayedTracks() {
@@ -880,6 +978,64 @@ function getDisplayedTracks() {
 const audioEl = document.getElementById("audioEngine");
 let activeHls = null;
 let audioLoadSeq = 0;
+let isTransitioningTrack = false;
+let upcomingShuffleTrackId = null;
+let lastPrefetchedTrackId = "";
+let resumeWatchdogTimer = null;
+const preloadedCoverUrls = new Set();
+
+function preloadCoverImage(url) {
+  if (!url || preloadedCoverUrls.has(url)) return;
+  if (preloadedCoverUrls.size > 60) preloadedCoverUrls.clear();
+  preloadedCoverUrls.add(url);
+  const img = new Image();
+  img.referrerPolicy = "no-referrer";
+  img.src = url;
+}
+
+function peekNextTrack(listArg = null) {
+  const list = listArg || (state.activeQueue.length > 0 ? state.activeQueue : getDisplayedTracks());
+  if (!list || list.length === 0) return null;
+  if (state.playForwardStack.length > 0) {
+    const top = state.playForwardStack[state.playForwardStack.length - 1];
+    if (top?.track) return top.track;
+  }
+  const curIdx = list.findIndex((t) => t.id === state.currentItem?.id);
+  if (state.settings.shuffle && list.length > 1) {
+    if (upcomingShuffleTrackId) {
+      const existing = list.find((t) => t.id === upcomingShuffleTrackId && t.id !== state.currentItem?.id);
+      if (existing) return existing;
+    }
+    const recentIds = new Set(state.playHistory.slice(-Math.min(10, list.length - 1)).map((h) => h.track.id));
+    if (state.currentItem?.id) recentIds.add(state.currentItem.id);
+    const candidates = [];
+    for (let i = 0; i < list.length; i++) {
+      if (i !== curIdx && !recentIds.has(list[i].id)) candidates.push(list[i]);
+    }
+    const pool = candidates.length > 0 ? candidates : list.filter((_, i) => i !== curIdx);
+    const chosen = pool[Math.floor(Math.random() * pool.length)] || null;
+    upcomingShuffleTrackId = chosen?.id || null;
+    return chosen;
+  }
+  upcomingShuffleTrackId = null;
+  const nextIdx = curIdx + 1;
+  if (nextIdx >= list.length) {
+    return list[0] || null;
+  }
+  return list[nextIdx] || null;
+}
+
+function prefetchUpcomingTracks(force = false) {
+  const cur = state.currentItem;
+  if (!cur || cur.isRadio) return;
+  const next = peekNextTrack();
+  if (!next || !next.url || next.id === cur.id) return;
+  const key = `${next.id}|${next.url}`;
+  if (!force && lastPrefetchedTrackId === key) return;
+  lastPrefetchedTrackId = key;
+  api.prefetchTrack(next.url, next.cover || "").catch(() => {});
+  if (next.cover) preloadCoverImage(next.cover);
+}
 
 function detachHls() {
   if (activeHls) {
@@ -920,6 +1076,7 @@ function prepareAudioSource(url, rawUrl = "", startAt = 0) {
       const hls = new window.Hls({
         enableWorker: false,
         lowLatencyMode: false,
+        startFragPrefetch: true,
         maxBufferLength: 30,
         maxMaxBufferLength: 60,
         backBufferLength: 30,
@@ -945,8 +1102,8 @@ function prepareAudioSource(url, rawUrl = "", startAt = 0) {
         if (activeHls === hls) detachHls();
         done(false, new Error(data.details || "HLS fatal error"));
       });
-      hls.loadSource(url);
       hls.attachMedia(audioEl);
+      hls.loadSource(url);
     });
   }
 
@@ -1058,6 +1215,7 @@ function playTrack(track, queueList = null, fromMix = false, opts = {}) {
     showToast("У этого трека нет доступного аудиопотока");
     return;
   }
+  clearTimeout(resumeWatchdogTimer);
   const nav = opts.nav || "normal";
   const prevItem = state.currentItem;
   const prevQueue = state.activeQueue;
@@ -1090,7 +1248,17 @@ function playTrack(track, queueList = null, fromMix = false, opts = {}) {
   if (Array.isArray(queueList) && queueList.length > 0) state.activeQueue = queueList;
   else if (state.activeQueue.length === 0) state.activeQueue = getDisplayedTracks();
 
+  if (upcomingShuffleTrackId === track.id || nav === "normal") {
+    upcomingShuffleTrackId = null;
+  }
+  lastPrefetchedTrackId = "";
+
   state.currentItem = { ...track, isRadio: false, _fromMix: Boolean(fromMix) };
+  state.isPlaying = true;
+  if (!same) {
+    state.currentTime = 0;
+    state.duration = track.duration || 0;
+  }
   if (fromMix) {
     api.markMixPlayed(track.id).catch(() => {});
   }
@@ -1098,32 +1266,35 @@ function playTrack(track, queueList = null, fromMix = false, opts = {}) {
   applyPlaybackRate();
   cancelVolumeFade();
   const targetVol = state.muted ? 0 : state.settings.volume;
-  const shouldFade = Boolean(state.settings.smoothFade && !document.hidden);
-  audioEl.volume = shouldFade ? Math.min(targetVol, 0.15) : targetVol;
+  audioEl.volume = targetVol;
 
+  // Update UI, OS widget & cover immediately at 0ms — zero lag and zero pause flash!
+  isTransitioningTrack = !same;
+  pushNowPlayingToBackend(true);
+  syncDynamicAccentForCurrentItem();
+  updatePlaybackUIOnly({ skipFullPlayer: Boolean(opts.deferFullPlayerRender) });
+
+  const mySeq = audioLoadSeq + (same ? 0 : 1);
   const readyPromise = same
     ? Promise.resolve(audioLoadSeq)
-    : (() => {
-        state.currentTime = 0;
-        state.duration = track.duration || 0;
-        return prepareAudioSource(track.url, track.rawUrl || "", 0);
-      })();
+    : prepareAudioSource(track.url, track.rawUrl || "", 0);
 
   readyPromise
     .then((seq) => {
       if (seq !== audioLoadSeq) return;
       return audioEl.play().then(() => {
         if (seq !== audioLoadSeq) return;
+        isTransitioningTrack = false;
         state.isPlaying = true;
-        if (shouldFade) fadeAudioVolume(audioEl.volume, targetVol, 220);
-        else audioEl.volume = targetVol;
+        audioEl.volume = targetVol;
         pushNowPlayingToBackend(true);
-        syncDynamicAccentForCurrentItem();
-        updatePlaybackUIOnly();
+        // Immediately warm the next track & cover into Rust RAM for instant zero-gap transitions
+        prefetchUpcomingTracks(true);
       });
     })
     .catch((err) => {
-      if (err?.message === "Superseded") return;
+      if (err?.message === "Superseded" || mySeq !== audioLoadSeq) return;
+      isTransitioningTrack = false;
       state.isPlaying = false;
       audioEl.volume = targetVol;
       pushNowPlayingToBackend(true);
@@ -1134,6 +1305,7 @@ function playTrack(track, queueList = null, fromMix = false, opts = {}) {
 
 function playRadioStation(station) {
   if (!station || !station.url) return;
+  clearTimeout(resumeWatchdogTimer);
   const same = state.currentItem?.isRadio && state.currentItem.id === station.id;
   if (same && !audioEl.paused) {
     pausePlayback(true);
@@ -1150,6 +1322,11 @@ function playRadioStation(station) {
   };
   state.currentTime = 0;
   state.duration = 0;
+  state.isPlaying = true;
+  isTransitioningTrack = true;
+  pushNowPlayingToBackend(true);
+  syncDynamicAccentForCurrentItem();
+  updatePlaybackUIOnly();
 
   const tryPlay = (src, fallback = false) => {
     prepareAudioSource(src, station.url, 0)
@@ -1159,9 +1336,9 @@ function playRadioStation(station) {
         audioEl.playbackRate = 1;
         return audioEl.play().then(() => {
           if (seq !== audioLoadSeq) return;
+          isTransitioningTrack = false;
           state.isPlaying = true;
           pushNowPlayingToBackend(true);
-          syncDynamicAccentForCurrentItem();
           showToast(`В эфире: ${station.name}`);
           updatePlaybackUIOnly();
         });
@@ -1170,6 +1347,7 @@ function playRadioStation(station) {
         if (err?.message === "Superseded") return;
         if (!fallback) tryPlay(`/api/radio/stream?url=${encodeURIComponent(station.url)}`, true);
         else {
+          isTransitioningTrack = false;
           state.isPlaying = false;
           pushNowPlayingToBackend(true);
           showToast(`Станция «${station.name}» недоступна`);
@@ -1183,6 +1361,8 @@ function playRadioStation(station) {
 }
 
 function pausePlayback(immediate = false) {
+  clearTimeout(resumeWatchdogTimer);
+  isTransitioningTrack = false;
   cancelVolumeFade();
   const targetVol = state.muted ? 0 : state.settings.volume;
   state.isPlaying = false;
@@ -1193,7 +1373,7 @@ function pausePlayback(immediate = false) {
     updatePlaybackUIOnly();
     return;
   }
-  fadeAudioVolume(audioEl.volume, 0, 170, () => {
+  fadeAudioVolume(audioEl.volume, 0, 150, () => {
     audioEl.pause();
     audioEl.volume = targetVol;
     pushNowPlayingToBackend(true);
@@ -1208,6 +1388,7 @@ function resumePlayback(immediate = false) {
     else showToast("Выберите трек, микс или радиостанцию");
     return;
   }
+  clearTimeout(resumeWatchdogTimer);
   cancelVolumeFade();
   const targetVol = state.muted ? 0 : state.settings.volume;
   if (eqAudioCtx && eqAudioCtx.state === "suspended") {
@@ -1216,38 +1397,64 @@ function resumePlayback(immediate = false) {
   applyEqSettings();
   applyPlaybackRate();
   const shouldFade = Boolean(!immediate && state.settings.smoothFade && !document.hidden);
-  audioEl.volume = shouldFade ? Math.min(targetVol, 0.12) : targetVol;
+  audioEl.volume = shouldFade ? Math.min(targetVol, 0.15) : targetVol;
+  state.isPlaying = true;
+  updatePlaybackUIOnly();
 
   const onPlayed = () => {
+    isTransitioningTrack = false;
     state.isPlaying = true;
-    if (shouldFade) fadeAudioVolume(audioEl.volume, targetVol, 220);
+    if (shouldFade) fadeAudioVolume(audioEl.volume, targetVol, 180);
     else audioEl.volume = targetVol;
     pushNowPlayingToBackend(true);
     updatePlaybackUIOnly();
+    prefetchUpcomingTracks(false);
   };
 
-  audioEl.play().then(onPlayed).catch(() => {
-    // Recover cleanly if a backgrounded stream/HLS closed while paused on mobile
-    if (state.currentItem?.url) {
-      const savedPos = state.currentItem.isRadio ? 0 : (state.currentTime || 0);
-      prepareAudioSource(state.currentItem.url, state.currentItem.rawUrl || "", savedPos)
-        .then((seq) => {
-          if (seq !== audioLoadSeq) return;
-          return audioEl.play().then(onPlayed);
-        })
-        .catch(() => {
-          state.isPlaying = false;
-          audioEl.volume = targetVol;
-          pushNowPlayingToBackend(true);
-          updatePlaybackUIOnly();
-        });
-    } else {
+  const recoverStream = () => {
+    if (!state.currentItem?.url) {
+      isTransitioningTrack = false;
       state.isPlaying = false;
       audioEl.volume = targetVol;
       pushNowPlayingToBackend(true);
       updatePlaybackUIOnly();
+      return;
     }
-  });
+    const savedPos = state.currentItem.isRadio ? 0 : (state.currentTime || 0);
+    isTransitioningTrack = true;
+    prepareAudioSource(state.currentItem.url, state.currentItem.rawUrl || "", savedPos)
+      .then((seq) => {
+        if (seq !== audioLoadSeq) return;
+        audioEl.volume = targetVol;
+        return audioEl.play().then(onPlayed);
+      })
+      .catch(() => {
+        isTransitioningTrack = false;
+        state.isPlaying = false;
+        audioEl.volume = targetVol;
+        pushNowPlayingToBackend(true);
+        updatePlaybackUIOnly();
+      });
+  };
+
+  const hasValidSrc = Boolean(audioEl.src || activeHls);
+  if (!hasValidSrc) {
+    recoverStream();
+    return;
+  }
+
+  audioEl.play().then(onPlayed).catch(recoverStream);
+
+  // Screen-off headphone resume watchdog: if OS/WebView silently stalled audio after Doze,
+  // re-attach the stream at savedPos so Bluetooth play buttons NEVER drop unpause!
+  if (immediate || document.hidden) {
+    const resumeItemId = state.currentItem.id;
+    resumeWatchdogTimer = setTimeout(() => {
+      if (state.isPlaying && state.currentItem?.id === resumeItemId && audioEl.paused) {
+        recoverStream();
+      }
+    }, 360);
+  }
 }
 
 function seekToPosition(position) {
@@ -1269,7 +1476,7 @@ function togglePlayPause(immediate = false) {
   else pausePlayback(immediate);
 }
 
-function playNext(auto = false) {
+function playNext(auto = false, opts = {}) {
   if (state.currentItem?.isRadio) {
     const idx = state.radioStations.findIndex((s) => s.id === state.currentItem.id);
     if (state.radioStations.length > 0) playRadioStation(state.radioStations[(idx + 1) % state.radioStations.length]);
@@ -1283,42 +1490,27 @@ function playNext(auto = false) {
   if (state.playForwardStack.length > 0) {
     const nextEntry = state.playForwardStack.pop();
     if (nextEntry?.track) {
-      playTrack(nextEntry.track, nextEntry.queue?.length ? nextEntry.queue : null, nextEntry.fromMix, { nav: "forward" });
+      playTrack(nextEntry.track, nextEntry.queue?.length ? nextEntry.queue : null, nextEntry.fromMix, { ...opts, nav: "forward" });
       return;
     }
   }
   const list = state.activeQueue.length > 0 ? state.activeQueue : getDisplayedTracks();
   if (list.length === 0) return;
   const curIdx = list.findIndex((t) => t.id === state.currentItem?.id);
-  let nextIdx;
-  if (state.settings.shuffle && list.length > 1) {
-    const recentIds = new Set(state.playHistory.slice(-Math.min(10, list.length - 1)).map((h) => h.track.id));
-    if (state.currentItem?.id) recentIds.add(state.currentItem.id);
-    const candidates = [];
-    for (let i = 0; i < list.length; i++) {
-      if (i !== curIdx && !recentIds.has(list[i].id)) candidates.push(i);
-    }
-    if (candidates.length > 0) {
-      nextIdx = candidates[Math.floor(Math.random() * candidates.length)];
-    } else {
-      do { nextIdx = Math.floor(Math.random() * list.length); } while (nextIdx === curIdx);
-    }
-  } else {
-    nextIdx = curIdx + 1;
-    if (nextIdx >= list.length) {
-      if (auto && state.settings.repeat === "off") {
-        state.isPlaying = false;
-        pushNowPlayingToBackend(true);
-        renderApp(false);
-        return;
-      }
-      nextIdx = 0;
-    }
+  if (!state.settings.shuffle && curIdx + 1 >= list.length && auto && state.settings.repeat === "off") {
+    isTransitioningTrack = false;
+    state.isPlaying = false;
+    pushNowPlayingToBackend(true);
+    updatePlaybackUIOnly();
+    return;
   }
-  playTrack(list[nextIdx], list, Boolean(state.activeMixView));
+  const nextTrack = peekNextTrack(list);
+  upcomingShuffleTrackId = null;
+  if (!nextTrack) return;
+  playTrack(nextTrack, list, Boolean(state.activeMixView), { ...opts, nav: "next" });
 }
 
-function playPrev(forcePrev = false) {
+function playPrev(forcePrev = false, opts = {}) {
   if (state.currentItem?.isRadio) {
     const idx = state.radioStations.findIndex((s) => s.id === state.currentItem.id);
     if (state.radioStations.length > 0) playRadioStation(state.radioStations[(idx - 1 + state.radioStations.length) % state.radioStations.length]);
@@ -1328,7 +1520,7 @@ function playPrev(forcePrev = false) {
   if (state.playHistory.length > 0) {
     const prevEntry = state.playHistory.pop();
     if (prevEntry?.track) {
-      playTrack(prevEntry.track, prevEntry.queue?.length ? prevEntry.queue : null, prevEntry.fromMix, { nav: "prev" });
+      playTrack(prevEntry.track, prevEntry.queue?.length ? prevEntry.queue : null, prevEntry.fromMix, { ...opts, nav: "prev" });
       return;
     }
   }
@@ -1340,7 +1532,7 @@ function playPrev(forcePrev = false) {
   }
   const curIdx = list.findIndex((t) => t.id === state.currentItem?.id);
   const prevIdx = curIdx <= 0 ? list.length - 1 : curIdx - 1;
-  playTrack(list[prevIdx], list, Boolean(state.activeMixView), { nav: "prev" });
+  playTrack(list[prevIdx], list, Boolean(state.activeMixView), { ...opts, nav: "prev" });
 }
 
 audioEl.addEventListener("play", () => {
@@ -1352,6 +1544,8 @@ audioEl.addEventListener("play", () => {
 });
 
 audioEl.addEventListener("pause", () => {
+  // Never emit a bogus pause flash or drop Android WakeLock mid-track transition!
+  if (isTransitioningTrack) return;
   if (!audioEl.ended && state.isPlaying) {
     state.isPlaying = false;
     pushNowPlayingToBackend(true);
@@ -1388,6 +1582,10 @@ audioEl.addEventListener("timeupdate", () => {
   }
   const hudProg = document.getElementById("hudProgressFill");
   if (hudProg && state.duration > 0) hudProg.style.width = `${pct}%`;
+  // Pre-warm track N+1 & its cover ~18 seconds before end for instant mobile transition!
+  if (state.duration > 10 && state.duration - state.currentTime <= 18) {
+    prefetchUpcomingTracks(false);
+  }
   pushNowPlayingToBackend(false);
 });
 
@@ -1467,6 +1665,7 @@ async function toggleFavorite(track) {
   if (nowLiked) {
     state.likedIds.add(track.id);
     state.likedTracksCache[track.id] = track;
+    _likedRevision++;
     if (state.filter === "liked") renderApp(false);
     else updatePlaybackUIOnly();
     try {
@@ -1480,6 +1679,7 @@ async function toggleFavorite(track) {
       state.likedIds.delete(id);
       delete state.likedTracksCache[id];
     }
+    _likedRevision++;
     if (state.filter === "liked") renderApp(false);
     else updatePlaybackUIOnly();
     try {
@@ -1566,6 +1766,7 @@ async function handleDeleteTrack(track) {
     state.localTracks = state.localTracks.filter((t) => t.id !== track.id);
     state.likedIds.delete(track.id);
     delete state.likedTracksCache[track.id];
+    _likedRevision++;
     for (const pl of state.customPlaylists) pl.trackIds = (pl.trackIds || []).filter((id) => id !== track.id);
     if (state.currentItem?.id === track.id) {
       audioEl.pause(); audioEl.src = ""; state.currentItem = null; state.isPlaying = false;
@@ -1591,7 +1792,7 @@ async function handleDeleteTrack(track) {
 async function connectVkWithToken(token, silent = false) {
   const clean = (token || "").trim();
   if (!clean) {
-    if (!silent) { state.vkError = "Введите access_token ВКонтакте"; renderVkModal(); }
+    if (!silent) { state.vkError = "Сначала подтвердите вход в аккаунт ВКонтакте"; renderVkModal(); }
     return;
   }
   state.vkConnecting = true;
@@ -1604,10 +1805,6 @@ async function connectVkWithToken(token, silent = false) {
     stopVkQrPolling(false);
     state.vkToken = data.token || clean;
     state.vkUser = data.user;
-    state.vkPwdDraft = "";
-    state.vkPwd2fa = null;
-    state.vkPwdBusy = false;
-    state.vkPwdShowQrHint = false;
     state.vkTracks = dedupeTracks(data.tracks || []);
     state.vkTotalCount = data.totalCount || state.vkTracks.length;
     state.vkPlaylists = data.playlists || [];
@@ -1617,7 +1814,7 @@ async function connectVkWithToken(token, silent = false) {
     renderVkModal();
     renderApp(false);
 
-    // Refresh any open shared folder now that we have a fresh VK token
+    // Refresh any open shared folder now that we have a fresh VK session
     const openShared = state.customPlaylists.find((p) => p.id === state.activePlaylistId && p.source === "shared");
     if (openShared) syncSharedFolder(openShared, true);
 
@@ -1645,10 +1842,6 @@ async function disconnectVk(silent = false) {
   await api.disconnectVk().catch(() => {});
   state.vkUser = null;
   state.vkToken = "";
-  state.vkPwdDraft = "";
-  state.vkPwd2fa = null;
-  state.vkPwdBusy = false;
-  state.vkPwdShowQrHint = false;
   state.vkTracks = [];
   state.vkTotalCount = 0;
   state.vkPlaylists = [];
@@ -2264,7 +2457,7 @@ function renderRightNowPlayingPane(listForQueue) {
   const isRadio = Boolean(cur?.isRadio);
 
   return `
-    <aside class="np-pane">
+    <aside class="np-pane" data-np-id="${escapeHtml(cur?.id || "")}">
       <div style="display:flex;align-items:center;justify-content:space-between">
         <span class="ios-eyebrow" style="margin:0">${isRadio ? "ПРЯМОЙ ЭФИР" : "СЕЙЧАС ИГРАЕТ"}</span>
         <span style="font-size:11px;font-weight:600;color:${isRadio ? "var(--accent)" : "var(--text-muted)"};display:inline-flex;align-items:center;gap:6px">
@@ -2721,7 +2914,11 @@ function renderSettingsView(animate = true) {
     { key: "nextTrack", label: "Следующий трек" },
     { key: "prevTrack", label: "Предыдущий трек" },
     { key: "toggleHud", label: "Показать / скрыть HUD (поверх окон)" },
+    { key: "fullscreen", label: "Полноэкранный режим" },
   ];
+  const isMac = isMacPlatform();
+  const hudToggleLabel = formatHotkeyLabel(s.hotkeys.toggleHud || getDefaultHotkeys().toggleHud);
+  const fullScreenLabel = formatHotkeyLabel(s.hotkeys.fullscreen || getDefaultHotkeys().fullscreen);
 
   return `
     <section class="glass-panel ${animate ? "view-animate" : ""}">
@@ -2899,7 +3096,11 @@ function renderSettingsView(animate = true) {
           <div class="cc-tile desktop-only">
             <div>
               <div class="cc-title">Мини-плеер поверх всех окон (HUD)</div>
-              <div class="cc-sub">Зажмите H + J на 1 секунду, чтобы открыть или скрыть поверх окон. Закрывается по ✕ или удержанием H + J</div>
+              <div class="cc-sub">${
+                isMac
+                  ? `Открывайте и скрывайте поверх окон сочетанием ${escapeHtml(hudToggleLabel)} или по кнопке ✕`
+                  : `Зажмите H + J на 1 секунду или используйте ${escapeHtml(hudToggleLabel)}, чтобы открыть или скрыть поверх окон`
+              }</div>
             </div>
             <div class="ios-toggle-row">
               <span>Показать HUD сейчас</span>
@@ -2928,21 +3129,25 @@ function renderSettingsView(animate = true) {
           </div>
 
           <div class="cc-tile desktop-only">
-            <div>
-              <div class="cc-title">Горячие клавиши</div>
-              <div class="cc-sub">Нажмите на строку для переназначения. HUD — удержание H + J (1 сек), полный экран — Alt + Enter</div>
+            <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px">
+              <div>
+                <div class="cc-title">Горячие клавиши${isMac ? " (macOS)" : ""}</div>
+                <div class="cc-sub">${
+                  isMac
+                    ? `Нажмите на строку для переназначения (поддерживаются ⌘, ⌥, ⌃, ⇧). Полный экран — ${escapeHtml(fullScreenLabel)}`
+                    : `Нажмите на строку для переназначения. HUD — удержание H + J (1 сек), полный экран — ${escapeHtml(fullScreenLabel)}`
+                }</div>
+              </div>
+              <button class="btn-glass" id="resetHotkeysBtn" type="button" style="padding:6px 11px;font-size:11.5px;min-height:30px;flex-shrink:0">Сбросить</button>
             </div>
             <div style="display:flex;flex-direction:column;gap:8px">
               ${hkDefs
                 .map(({ key, label }) => {
                   const isRec = state.recordingHotkey === key;
-                  return `<div class="hotkey-row ${isRec ? "recording" : ""}" data-record-hk="${key}"><span>${label}</span><span class="hotkey-kbd">${isRec ? "Нажмите клавишу..." : escapeHtml(formatHotkeyLabel(s.hotkeys[key]))}</span></div>`;
+                  const val = s.hotkeys[key] || getDefaultHotkeys()[key];
+                  return `<div class="hotkey-row ${isRec ? "recording" : ""}" data-record-hk="${key}"><span>${label}</span><span class="hotkey-kbd">${isRec ? "Нажмите клавишу..." : escapeHtml(formatHotkeyLabel(val))}</span></div>`;
                 })
                 .join("")}
-              <div class="hotkey-row" style="cursor:default;opacity:0.88">
-                <span>Полноэкранный режим</span>
-                <span class="hotkey-kbd">Right Alt + Enter</span>
-              </div>
             </div>
           </div>
         </div>
@@ -2960,15 +3165,15 @@ function renderPlayerDock() {
   const isInMyVk = Boolean(isVkTrack && findMyVkTrack(cur));
 
   return `
-    <footer class="player-island" id="playerIslandDock">
+    <footer class="player-island" id="playerIslandDock" data-dock-mode="${!cur ? "empty" : isRadio ? "radio" : isVkTrack ? "vk" : "local"}" data-dock-cover="${escapeHtml(cur?.cover || "")}">
       <div class="pi-inner">
         <div class="pi-left">
-          <div class="pi-art" style="${isRadio && cur.accent ? `background:${cur.accent}` : ""}">
+          <div class="pi-art" id="dockArtBox" style="${isRadio && cur.accent ? `background:${cur.accent}` : ""}">
             ${cur && cur.cover ? renderCoverImg(cur.cover) : isRadio ? SVG.radio : SVG.music}
           </div>
           <div class="tr-meta" style="flex:1">
-            <span class="tr-title">${cur ? escapeHtml(cur.title) : "RuzTune"}</span>
-            <span class="tr-artist">${cur ? escapeHtml(cur.artist) : "Выберите трек или радио"}</span>
+            <span class="tr-title" id="dockTitle">${cur ? escapeHtml(cur.title) : "RuzTune"}</span>
+            <span class="tr-artist" id="dockArtist">${cur ? escapeHtml(cur.artist) : "Выберите трек или радио"}</span>
           </div>
           ${
             cur && !isRadio
@@ -3065,9 +3270,14 @@ function getNeighborItems() {
   if (list.length <= 1) return { prevItem: null, nextItem: null, queueList: list };
   const idx = list.findIndex((t) => t.id === cur?.id);
   const safeIdx = idx < 0 ? 0 : idx;
+  const prevItem =
+    state.playHistory.length > 0
+      ? state.playHistory[state.playHistory.length - 1]?.track
+      : list[(safeIdx - 1 + list.length) % list.length];
+  const nextItem = peekNextTrack(list) || list[(safeIdx + 1) % list.length];
   return {
-    prevItem: list[(safeIdx - 1 + list.length) % list.length],
-    nextItem: list[(safeIdx + 1) % list.length],
+    prevItem,
+    nextItem,
     queueList: list,
   };
 }
@@ -3118,32 +3328,34 @@ function animateFullPlayerSkip(direction) {
   const stageEl = document.getElementById("mfpCoverStage");
   const curSlide = document.getElementById("mfpSlideCur");
   const targetSlide = direction < 0 ? document.getElementById("mfpSlideNext") : document.getElementById("mfpSlidePrev");
-  const triggerSwitch = () => {
-    mfpSkipLock = false;
+  if (!trackEl || !stageEl) {
     if (direction < 0) playNext(false);
     else playPrev(true);
-    if (state.fullPlayerOpen) renderMobileFullPlayer();
-  };
-  if (!trackEl || !stageEl) {
-    triggerSwitch();
     return;
   }
   const slideDist = (curSlide?.offsetWidth || (stageEl.clientWidth * 0.84) || 320) * 1.08;
   mfpSkipLock = true;
+  // Start switching audio IMMEDIATELY at 0ms while the cover slides (zero dead wait!)
+  if (direction < 0) playNext(false, { deferFullPlayerRender: true });
+  else playPrev(true, { deferFullPlayerRender: true });
+
   trackEl.classList.remove("swiping");
-  trackEl.style.transition = "transform 0.26s cubic-bezier(0.22, 1, 0.36, 1)";
+  trackEl.style.transition = "transform 0.21s cubic-bezier(0.22, 1, 0.36, 1)";
   trackEl.style.transform = `translate3d(${direction * slideDist}px, 0, 0)`;
   if (curSlide) {
-    curSlide.style.transition = "transform 0.26s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.22s ease";
+    curSlide.style.transition = "transform 0.21s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.19s ease";
     curSlide.style.transform = "translate3d(0, 0, 0) scale(0.88)";
     curSlide.style.opacity = "0.4";
   }
   if (targetSlide) {
-    targetSlide.style.transition = "transform 0.26s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.22s ease";
+    targetSlide.style.transition = "transform 0.21s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.19s ease";
     targetSlide.style.transform = `translate3d(${direction < 0 ? "108%" : "-108%"}, 0, 0) scale(1)`;
     targetSlide.style.opacity = "1";
   }
-  setTimeout(triggerSwitch, 255);
+  setTimeout(() => {
+    mfpSkipLock = false;
+    if (state.fullPlayerOpen) renderMobileFullPlayer();
+  }, 215);
 }
 
 function renderMobileFullPlayer() {
@@ -3168,6 +3380,8 @@ function renderMobileFullPlayer() {
   const bgCover = cur?.cover ? `background-image:url('${escapeHtml(cur.cover.replace(/'/g, "\\'"))}')` : "";
   const repeatLabel = state.settings.repeat === "one" ? "Повтор 1" : state.settings.repeat === "all" ? "Повтор все" : "Повтор";
 
+  el.setAttribute("data-mfp-item-id", cur?.id || "");
+  el.setAttribute("data-mfp-radio", isRadio ? "1" : "0");
   el.innerHTML = `
     <div class="mfp-bg-art" style="${bgCover}"></div>
     <div class="mfp-bg-scrim"></div>
@@ -3302,7 +3516,7 @@ function bindMobileFullPlayerEvents(sheetEl, hasMultiple, isRadio) {
   sheetEl.querySelector("#mfpCloseBtn")?.addEventListener("click", closeMobileFullPlayer);
   sheetEl.querySelector("#mfpPlayBtn")?.addEventListener("click", togglePlayPause);
   sheetEl.querySelector("#mfpPrevBtn")?.addEventListener("click", () => {
-    if (!isRadio && audioEl.currentTime > 3) {
+    if (!isRadio && state.playHistory.length === 0 && audioEl.currentTime > 3) {
       audioEl.currentTime = 0;
       return;
     }
@@ -3324,16 +3538,18 @@ function bindMobileFullPlayerEvents(sheetEl, hasMultiple, isRadio) {
   });
   sheetEl.querySelector("#mfpShuffleBtn")?.addEventListener("click", () => {
     state.settings.shuffle = !state.settings.shuffle;
+    upcomingShuffleTrackId = null;
     persistSettings(true);
     pushNowPlayingToBackend(true);
-    renderApp(false);
+    updatePlaybackUIOnly();
+    prefetchUpcomingTracks(true);
   });
   sheetEl.querySelector("#mfpRepeatBtn")?.addEventListener("click", () => {
     const order = ["off", "all", "one"];
     state.settings.repeat = order[(order.indexOf(state.settings.repeat) + 1) % order.length];
     persistSettings(true);
     pushNowPlayingToBackend(true);
-    renderApp(false);
+    updatePlaybackUIOnly();
     showToast(state.settings.repeat === "off" ? "Повтор выключен" : state.settings.repeat === "all" ? "Повтор списка" : "Повтор одного трека");
   });
   sheetEl.querySelector("#mfpDownloadBtn")?.addEventListener("click", () => {
@@ -3506,25 +3722,27 @@ function bindMobileFullPlayerEvents(sheetEl, hasMultiple, isRadio) {
           const slideDist = (curSlide?.offsetWidth || w * 0.84) * 1.08;
           const incomingSlide = dir < 0 ? nextSlide : prevSlide;
           mfpSkipLock = true;
+          // Start loading next/prev track immediately while the cover slides!
+          if (dir < 0) playNext(false, { deferFullPlayerRender: true });
+          else playPrev(true, { deferFullPlayerRender: true });
+
           track.classList.remove("swiping");
-          track.style.transition = "transform 0.25s cubic-bezier(0.22, 1, 0.36, 1)";
+          track.style.transition = "transform 0.21s cubic-bezier(0.22, 1, 0.36, 1)";
           track.style.transform = `translate3d(${dir * slideDist}px, 0, 0)`;
           if (curSlide) {
-            curSlide.style.transition = "transform 0.25s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.22s ease";
+            curSlide.style.transition = "transform 0.21s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.19s ease";
             curSlide.style.transform = "translate3d(0, 0, 0) scale(0.86)";
             curSlide.style.opacity = "0.35";
           }
           if (incomingSlide) {
-            incomingSlide.style.transition = "transform 0.25s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.22s ease";
+            incomingSlide.style.transition = "transform 0.21s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.19s ease";
             incomingSlide.style.transform = `translate3d(${dir < 0 ? "108%" : "-108%"}, 0, 0) scale(1)`;
             incomingSlide.style.opacity = "1";
           }
           setTimeout(() => {
             mfpSkipLock = false;
-            if (dir < 0) playNext(false);
-            else playPrev(true);
             if (state.fullPlayerOpen) renderMobileFullPlayer();
-          }, 245);
+          }, 215);
         } else {
           resetCoverTransforms(true);
         }
@@ -3607,7 +3825,7 @@ function renderWebFloatingHud() {
           <div class="pi-art" style="width:38px;height:38px;border-radius:999px">${cur?.cover ? `<img src="${escapeHtml(cur.cover)}" alt="" />` : SVG.music}</div>
           <div class="tr-meta" style="max-width:150px">
             <span class="tr-title" style="font-size:13px">${cur ? escapeHtml(cur.title) : "RuzTune"}</span>
-            <span class="tr-artist" style="font-size:11px">${cur ? escapeHtml(cur.artist) : "H + J — скрыть"}</span>
+            <span class="tr-artist" style="font-size:11px">${cur ? escapeHtml(cur.artist) : "Ожидание трека"}</span>
           </div>
           <button class="pi-icon-btn primary" data-hud-act="prev">${SVG.prev}</button>
           <button class="pi-play-btn" style="width:32px;height:32px" data-hud-act="play">${state.isPlaying ? SVG.pause : SVG.play}</button>
@@ -3620,9 +3838,9 @@ function renderWebFloatingHud() {
           <div style="display:flex;align-items:center;gap:12px">
             <div class="pi-art" style="width:52px;height:52px;border-radius:14px">${cur?.cover ? `<img src="${escapeHtml(cur.cover)}" alt="" />` : SVG.music}</div>
             <div class="tr-meta" style="flex:1">
-              <span style="font-size:10px;font-weight:700;letter-spacing:0.08em;color:var(--accent)">RUZTUNE HUD • H+J</span>
+              <span style="font-size:10px;font-weight:700;letter-spacing:0.08em;color:var(--accent)">RUZTUNE</span>
               <span class="tr-title">${cur ? escapeHtml(cur.title) : "Ничего не играет"}</span>
-              <span class="tr-artist">${cur ? escapeHtml(cur.artist) : "Закройте по ✕ или H+J"}</span>
+              <span class="tr-artist">${cur ? escapeHtml(cur.artist) : "Выберите трек"}</span>
             </div>
             <button class="modal-close-btn" style="position:static" data-hud-act="close" title="Закрыть HUD">${SVG.close}</button>
           </div>
@@ -3653,7 +3871,7 @@ function renderWebFloatingHud() {
   });
 }
 
-// ===== Native VK Auth (QR / VK App Deep-Link + HTTP/2 Login/Password + 2FA) =====
+// ===== Native VK Auth (QR / VK App Confirmation Only) =====
 let vkQrPollTimer = null;
 let vkQrSeq = 0;
 
@@ -3687,11 +3905,11 @@ async function startVkQrAuth() {
   renderVkModal();
   try {
     const res = await api.vkQrStart();
-    if (seq !== vkQrSeq || !state.vkModalOpen || state.vkAuthTab !== "qr" || state.vkUser) return;
+    if (seq !== vkQrSeq || !state.vkModalOpen || state.vkUser) return;
     state.vkQrUrl = res.authUrl || "";
     state.vkQrStatus = "waiting";
     renderVkModal();
-    scheduleVkQrPoll(seq, 1800);
+    scheduleVkQrPoll(seq, 1400);
   } catch (err) {
     if (seq !== vkQrSeq) return;
     state.vkQrStatus = "error";
@@ -3700,7 +3918,7 @@ async function startVkQrAuth() {
   }
 }
 
-function scheduleVkQrPoll(seq, delayMs = 2200) {
+function scheduleVkQrPoll(seq, delayMs = 1600) {
   clearTimeout(vkQrPollTimer);
   vkQrPollTimer = setTimeout(() => pollVkQrAuth(seq), delayMs);
 }
@@ -3709,130 +3927,53 @@ document.addEventListener("visibilitychange", () => {
   if (
     !document.hidden &&
     state.vkModalOpen &&
-    state.vkAuthTab === "qr" &&
     !state.vkUser &&
-    (state.vkQrStatus === "waiting" || state.vkQrStatus === "scanned")
+    (state.vkQrStatus === "waiting" || state.vkQrStatus === "scanned" || state.vkQrStatus === "confirming")
   ) {
-    scheduleVkQrPoll(vkQrSeq, 150);
+    scheduleVkQrPoll(vkQrSeq, 80);
   }
 });
 
 async function pollVkQrAuth(seq) {
-  if (seq !== vkQrSeq || !state.vkModalOpen || state.vkAuthTab !== "qr" || state.vkUser) return;
+  if (seq !== vkQrSeq || !state.vkModalOpen || state.vkUser) return;
   try {
     const res = await api.vkQrPoll();
-    if (seq !== vkQrSeq || !state.vkModalOpen || state.vkAuthTab !== "qr" || state.vkUser) return;
+    if (seq !== vkQrSeq || !state.vkModalOpen || state.vkUser) return;
     if (res.status === "authorized" && res.token) {
       stopVkQrPolling(false);
       connectVkWithToken(res.token, false);
       return;
     }
     if (res.status === "waiting" || res.status === "scanned" || res.status === "need_code") {
+      // Never snap back from "confirming" (right after user entered the 6-digit code) to the QR screen!
+      if (state.vkQrStatus === "confirming") {
+        scheduleVkQrPoll(seq, 600);
+        return;
+      }
       const changed = state.vkQrStatus !== res.status;
       state.vkQrStatus = res.status;
-      if (changed) renderVkModal();
-      scheduleVkQrPoll(seq, res.status === "waiting" ? 2300 : 1600);
+      if (changed) {
+        renderVkModal();
+        if (res.status === "need_code") {
+          setTimeout(() => document.getElementById("vkQrCodeInput")?.focus(), 40);
+        }
+      }
+      scheduleVkQrPoll(seq, res.status === "waiting" ? 1800 : 1100);
       return;
     }
     state.vkQrStatus = res.status || "expired";
     state.vkError = res.message || "QR-код истёк. Нажмите «Обновить QR».";
     renderVkModal();
   } catch {
-    if (seq === vkQrSeq && state.vkModalOpen && state.vkAuthTab === "qr" && !state.vkUser) {
-      scheduleVkQrPoll(seq, 3200);
+    if (seq === vkQrSeq && state.vkModalOpen && !state.vkUser) {
+      scheduleVkQrPoll(seq, state.vkQrStatus === "confirming" ? 900 : 2500);
     }
-  }
-}
-
-function get2faHintText(info) {
-  const mask = info?.mask ? ` (${info.mask})` : "";
-  switch (info?.method) {
-    case "sms":
-      return `Введите код из SMS${mask}.`;
-    case "call":
-      return `Введите последние цифры входящего звонка${mask}.`;
-    case "push":
-      return `Подтвердите вход в приложении ВКонтакте или введите код из уведомления${mask}.`;
-    case "email":
-      return `Введите код из письма на почте${mask}.`;
-    default:
-      return `Введите код из приложения ВКонтакте или генератора кодов (2FA)${mask}.`;
-  }
-}
-
-async function submitVkPasswordLogin(forceSms = false) {
-  const loginEl = document.getElementById("vkLoginInput");
-  const pwdEl = document.getElementById("vkPasswordInput");
-  const codeEl = document.getElementById("vk2faCodeInput");
-  if (loginEl) state.vkPwdLogin = loginEl.value.trim();
-  if (pwdEl) state.vkPwdDraft = pwdEl.value;
-  const code = forceSms ? "" : (codeEl ? codeEl.value.trim() : "");
-
-  if (!state.vkPwdLogin || !state.vkPwdDraft) {
-    state.vkError = "Введите телефон или почту и пароль ВКонтакте";
-    renderVkModal();
-    return;
-  }
-  state.vkPwdBusy = true;
-  state.vkError = "";
-  state.vkPwdShowQrHint = false;
-  renderVkModal();
-
-  try {
-    const res = await api.vkPasswordLogin({
-      login: state.vkPwdLogin,
-      password: state.vkPwdDraft,
-      code,
-      forceSms,
-    });
-    state.vkPwdBusy = false;
-    if (res.status === "authorized" && res.token) {
-      state.vkPwdDraft = "";
-      state.vkPwd2fa = null;
-      connectVkWithToken(res.token, false);
-      return;
-    }
-    if (res.status === "need_2fa") {
-      state.vkPwd2fa = {
-        method: res.method || "app",
-        mask: res.mask || "",
-        sid: res.sid || "",
-        canRequestSms: Boolean(res.canRequestSms),
-      };
-      if (forceSms) showToast("Запрос на отправку SMS-кода отправлен в ВК");
-      renderVkModal();
-      setTimeout(() => document.getElementById("vk2faCodeInput")?.focus(), 40);
-      return;
-    }
-    if (res.status === "invalid_code") {
-      state.vkError = res.message || "Неверный код подтверждения";
-      renderVkModal();
-      setTimeout(() => document.getElementById("vk2faCodeInput")?.focus(), 40);
-      return;
-    }
-    if (res.status === "need_captcha" || res.code === "too_many_attempts" || res.code === "phone_verification") {
-      state.vkPwdShowQrHint = true;
-      state.vkError = res.message || "ВКонтакте запросил проверку. Войдите через приложение ВК / QR.";
-      renderVkModal();
-      return;
-    }
-    state.vkError = res.message || "Не удалось войти в ВКонтакте";
-    renderVkModal();
-  } catch (err) {
-    state.vkPwdBusy = false;
-    state.vkError = err.message || "Ошибка подключения к серверу VK";
-    renderVkModal();
   }
 }
 
 function openVkLoginModalForSwitch() {
   state.vkModalOpen = true;
   state.vkError = "";
-  state.vkTokenTabOpen = false;
-  state.vkPwdDraft = "";
-  state.vkPwd2fa = null;
-  state.vkPwdShowQrHint = false;
-  state.vkAuthTab = "qr";
   renderVkModal();
 }
 
@@ -3841,10 +3982,6 @@ function renderVkModal() {
   const wrap = document.getElementById("vkModalBackdrop");
   if (!state.vkModalOpen) {
     stopVkQrPolling(true);
-    state.vkPwdDraft = "";
-    state.vkPwd2fa = null;
-    state.vkPwdBusy = false;
-    state.vkPwdShowQrHint = false;
     wrap.classList.remove("open");
     wrap.setAttribute("aria-hidden", "true");
     wrap.innerHTML = "";
@@ -3855,7 +3992,7 @@ function renderVkModal() {
   const isLoggedIn = Boolean(state.vkUser);
   const isMobile = Boolean(mobileLayout() || window.__RUZTUNE_PLATFORM__?.mobile);
 
-  if (!isLoggedIn && state.vkAuthTab === "qr" && state.vkQrStatus === "idle") {
+  if (!isLoggedIn && state.vkQrStatus === "idle") {
     void startVkQrAuth();
     return;
   }
@@ -3865,12 +4002,13 @@ function renderVkModal() {
     loading: { text: "Создаём безопасный QR-код VK...", active: false },
     waiting: {
       text: isMobile
-        ? "Нажмите кнопку выше или отсканируйте QR на другом телефоне"
+        ? "Нажмите «Подтвердить в приложении ВК» или отсканируйте QR"
         : "Отсканируйте камерой телефона или в приложении ВКонтакте",
       active: false,
     },
     scanned: { text: "Отсканировано — нажмите «Подтвердить» в приложении ВК", active: true },
     need_code: { text: "Введите 6-значный код с экрана телефона", active: true },
+    confirming: { text: "Код принят — завершаем вход в ВКонтакте...", active: true },
     declined: { text: "Вход отклонён на телефоне", active: false },
     expired: { text: "QR-код истёк", active: false },
     error: { text: "Ошибка получения QR-кода", active: false },
@@ -3918,63 +4056,65 @@ function renderVkModal() {
             <div style="text-align:center">
               <h2 style="font-size:22px;font-weight:800;letter-spacing:-0.03em">Вход в ВКонтакте</h2>
               <p style="font-size:12.5px;color:var(--text-secondary);margin-top:5px;line-height:1.45">
-                Прямой вход как в официальной VK Музыке — без Маруси и сторонних сайтов.
+                Подтвердите вход в приложении ВКонтакте или отсканируйте QR-код.
               </p>
             </div>
 
-            <div class="ios-segmented" style="width:100%">
-              <button class="seg-btn ${state.vkAuthTab === "qr" ? "active" : ""}" id="vkTabQrBtn" type="button">Через ВК / QR</button>
-              <button class="seg-btn ${state.vkAuthTab === "password" ? "active" : ""}" id="vkTabPwdBtn" type="button">Логин и пароль</button>
-            </div>
+            <div class="vk-qr-panel">
+              ${
+                isMobile && state.vkQrUrl && state.vkQrStatus !== "need_code" && state.vkQrStatus !== "confirming"
+                  ? `<button class="btn-lime" id="vkOpenAppBtn" type="button" style="width:100%;padding:13px;border-radius:15px;font-size:14.5px">
+                       Подтвердить в приложении ВК ↗
+                     </button>`
+                  : ""
+              }
 
-            ${
-              state.vkAuthTab === "qr"
-                ? `
-                  <div class="vk-qr-panel">
-                    ${
-                      isMobile && state.vkQrUrl
-                        ? `<button class="btn-lime" id="vkOpenAppBtn" type="button" style="width:100%;padding:13px;border-radius:15px;font-size:14.5px">
-                             Подтвердить в приложении ВК ↗
-                           </button>`
-                        : ""
-                    }
-
-                    ${
-                      state.vkQrStatus === "need_code"
-                        ? `
-                          <div class="vk-2fa-card">
-                            <div class="vk-2fa-title">Код подтверждения из ВК</div>
-                            <div class="vk-2fa-hint">Введите 6 цифр, которые появились на экране телефона в приложении ВКонтакте.</div>
-                            <input class="ios-input vk-code-input" id="vkQrCodeInput" type="text" inputmode="numeric" maxlength="8" autocomplete="one-time-code" placeholder="000 000" />
-                            <button class="btn-lime" id="vkQrCodeSubmitBtn" type="button" style="width:100%;border-radius:13px;padding:11px" ${state.vkQrCodeBusy ? "disabled" : ""}>
-                              ${state.vkQrCodeBusy ? "Проверяем..." : "Подтвердить код"}
-                            </button>
-                          </div>
-                        `
-                        : `
-                          <div class="vk-qr-box" ${isMobile ? 'style="width:176px;height:176px"' : ""}>
-                            ${
-                              qrSvg
-                                ? qrSvg
-                                : `<div class="vk-qr-loading">${
-                                    state.vkQrStatus === "loading"
-                                      ? "Генерация QR..."
-                                      : "Нажмите «Обновить QR»"
-                                  }</div>`
-                            }
-                          </div>
-                        `
-                    }
-
-                    <div class="vk-qr-status ${qrStatusMeta.active ? "is-active" : ""}">
-                      ${state.vkQrStatus === "waiting" || state.vkQrStatus === "scanned" ? '<span class="vk-qr-dot"></span>' : ""}
-                      <span>${escapeHtml(qrStatusMeta.text)}</span>
+              ${
+                state.vkQrStatus === "need_code"
+                  ? `
+                    <div class="vk-2fa-card">
+                      <div class="vk-2fa-title">Код подтверждения из ВК</div>
+                      <div class="vk-2fa-hint">Введите 6 цифр, которые появились на экране телефона в приложении ВКонтакте.</div>
+                      <input class="ios-input vk-code-input" id="vkQrCodeInput" type="text" inputmode="numeric" maxlength="8" autocomplete="one-time-code" placeholder="000 000" ${state.vkQrCodeBusy ? "disabled" : ""} />
+                      <button class="btn-lime" id="vkQrCodeSubmitBtn" type="button" style="width:100%;border-radius:13px;padding:11px" ${state.vkQrCodeBusy ? "disabled" : ""}>
+                        ${state.vkQrCodeBusy ? "Входим в аккаунт..." : "Подтвердить код"}
+                      </button>
                     </div>
+                  `
+                  : state.vkQrStatus === "confirming" || state.vkConnecting
+                  ? `
+                    <div class="vk-2fa-card" style="align-items:center;text-align:center;padding:24px 16px">
+                      <div class="vk-2fa-title">${state.vkConnecting ? "Загружаем вашу медиатеку..." : "Завершаем вход в ВКонтакте..."}</div>
+                      <div class="vk-2fa-hint">${escapeHtml(state.vkStatusText || "Секунду — аккаунт подключается автоматически")}</div>
+                    </div>
+                  `
+                  : `
+                    <div class="vk-qr-box" ${isMobile ? 'style="width:176px;height:176px"' : ""}>
+                      ${
+                        qrSvg
+                          ? qrSvg
+                          : `<div class="vk-qr-loading">${
+                              state.vkQrStatus === "loading"
+                                ? "Генерация QR..."
+                                : "Нажмите «Обновить QR»"
+                            }</div>`
+                      }
+                    </div>
+                  `
+              }
 
+              <div class="vk-qr-status ${qrStatusMeta.active ? "is-active" : ""}">
+                ${state.vkQrStatus === "waiting" || state.vkQrStatus === "scanned" || state.vkQrStatus === "confirming" ? '<span class="vk-qr-dot"></span>' : ""}
+                <span>${escapeHtml(qrStatusMeta.text)}</span>
+              </div>
+
+              ${
+                state.vkQrStatus !== "confirming" && !state.vkConnecting
+                  ? `
                     <div class="vk-qr-actions">
                       ${
                         !isMobile && state.vkQrUrl
-                          ? `<button class="btn-glass" id="vkOpenAppBtn" type="button" style="padding:7px 12px;font-size:12px;min-height:34px">Открыть в браузере ↗</button>`
+                          ? `<button class="btn-glass" id="vkOpenAppBtn" type="button" style="padding:7px 12px;font-size:12px;min-height:34px">Подтвердить в ВК ↗</button>`
                           : ""
                       }
                       ${
@@ -3984,82 +4124,19 @@ function renderVkModal() {
                       }
                       <button class="btn-glass" id="vkRefreshQrBtn" type="button" style="padding:7px 12px;font-size:12px;min-height:34px">${SVG.refresh}<span>Обновить QR</span></button>
                     </div>
-                  </div>
+                  `
+                  : ""
+              }
+            </div>
 
-                  <div class="vk-safe-note">
-                    <span style="color:var(--accent);display:inline-flex">${SVG.shield}</span>
-                    <span>Вход подтверждается напрямую в вашем приложении ВК — аккаунт не вызывает подозрений о взломе и обновляет сессию автоматически.</span>
-                  </div>
-                `
-                : `
-                  <div class="vk-auth-form">
-                    <input class="ios-input" id="vkLoginInput" type="text" autocomplete="username" placeholder="Телефон (+7...) или почта VK" value="${escapeHtml(state.vkPwdLogin)}" ${state.vkPwdBusy ? "disabled" : ""} />
-                    <div class="vk-pwd-wrap">
-                      <input class="ios-input" id="vkPasswordInput" type="${state.vkPwdShow ? "text" : "password"}" autocomplete="current-password" placeholder="Пароль ВКонтакте" value="${escapeHtml(state.vkPwdDraft)}" ${state.vkPwdBusy ? "disabled" : ""} />
-                      <button class="vk-pwd-eye" id="vkTogglePwdVisBtn" type="button" title="Показать пароль">${state.vkPwdShow ? "🙈" : "👁"}</button>
-                    </div>
-
-                    ${
-                      state.vkPwd2fa
-                        ? `
-                          <div class="vk-2fa-card">
-                            <div class="vk-2fa-title">Двухфакторная проверка (2FA)</div>
-                            <div class="vk-2fa-hint">${escapeHtml(get2faHintText(state.vkPwd2fa))}</div>
-                            <input class="ios-input vk-code-input" id="vk2faCodeInput" type="text" inputmode="numeric" maxlength="10" autocomplete="one-time-code" placeholder="Код подтверждения" ${state.vkPwdBusy ? "disabled" : ""} />
-                            ${
-                              state.vkPwd2fa.canRequestSms
-                                ? `<button class="btn-glass" id="vkRequestSmsBtn" type="button" style="width:100%;border-radius:12px;padding:8px;font-size:12.5px" ${state.vkPwdBusy ? "disabled" : ""}>Прислать код по SMS</button>`
-                                : ""
-                            }
-                          </div>
-                        `
-                        : ""
-                    }
-
-                    <button class="btn-lime" id="vkPwdSubmitBtn" type="button" style="width:100%;padding:13px;border-radius:15px;font-size:14.5px" ${state.vkPwdBusy || state.vkConnecting ? "disabled" : ""}>
-                      ${state.vkPwdBusy || state.vkConnecting ? escapeHtml(state.vkStatusText || "Выполняем вход...") : state.vkPwd2fa ? "Подтвердить вход" : "Войти в ВКонтакте"}
-                    </button>
-
-                    ${
-                      state.vkPwdShowQrHint
-                        ? `<button class="btn-glass" id="vkSwitchToQrHintBtn" type="button" style="width:100%;border-radius:13px;padding:10px;font-size:13px;border-color:var(--accent);color:var(--accent)">
-                             Войти через приложение ВК / QR (без капчи) →
-                           </button>`
-                        : ""
-                    }
-                  </div>
-
-                  <div class="vk-safe-note">
-                    <span style="color:var(--accent);display:inline-flex">${SVG.shield}</span>
-                    <span>Пароль не сохраняется на диске — отправляется напрямую на официальный oauth.vk.ru по HTTP/2.</span>
-                  </div>
-                `
-            }
+            <div class="vk-safe-note">
+              <span style="color:var(--accent);display:inline-flex">${SVG.shield}</span>
+              <span>Вход подтверждается напрямую в вашем приложении ВКонтакте — безопасно и с автообновлением сессии.</span>
+            </div>
           `
       }
 
       ${state.vkError ? `<div class="error-box">${escapeHtml(state.vkError)}</div>` : ""}
-
-      <div class="token-accordion">
-        <div class="token-acc-hdr" id="vkTokenAccHdr">
-          <span style="display:inline-flex;align-items:center;gap:8px">
-            <span style="color:var(--accent);display:inline-flex">${SVG.key}</span>
-            <span>${isLoggedIn ? "Войти по другому API-токену" : "Войти по API-токену"}</span>
-          </span>
-          <span style="color:var(--text-secondary)">${state.vkTokenTabOpen ? "⌃" : "⌄"}</span>
-        </div>
-
-        ${
-          state.vkTokenTabOpen
-            ? `
-              <input class="ios-input" id="vkTokenInput" type="password" placeholder="Вставьте access_token ВКонтакте..." value="${isLoggedIn ? "" : escapeHtml(state.vkToken)}" />
-              <button class="btn-glass" id="vkTokenSubmitBtn" style="width:100%;border-radius:13px;padding:11px" ${state.vkConnecting ? "disabled" : ""}>
-                ${state.vkConnecting ? escapeHtml(state.vkStatusText || "Подключение...") : "Подключить по токену"}
-              </button>
-            `
-            : ""
-        }
-      </div>
     </div>
   `;
 
@@ -4086,30 +4163,6 @@ function renderVkModal() {
     openVkLoginModalForSwitch();
   });
 
-  document.getElementById("vkTabQrBtn")?.addEventListener("click", () => {
-    if (state.vkAuthTab === "qr") return;
-    state.vkAuthTab = "qr";
-    state.vkError = "";
-    state.vkPwdShowQrHint = false;
-    void startVkQrAuth();
-  });
-
-  document.getElementById("vkTabPwdBtn")?.addEventListener("click", () => {
-    if (state.vkAuthTab === "password") return;
-    stopVkQrPolling(true);
-    state.vkAuthTab = "password";
-    state.vkError = "";
-    renderVkModal();
-    setTimeout(() => document.getElementById("vkLoginInput")?.focus(), 40);
-  });
-
-  document.getElementById("vkSwitchToQrHintBtn")?.addEventListener("click", () => {
-    state.vkAuthTab = "qr";
-    state.vkError = "";
-    state.vkPwdShowQrHint = false;
-    void startVkQrAuth();
-  });
-
   document.getElementById("vkOpenAppBtn")?.addEventListener("click", async () => {
     if (!state.vkQrUrl) return;
     try {
@@ -4132,69 +4185,53 @@ function renderVkModal() {
   });
 
   const submitQrCode = async () => {
-    const code = (document.getElementById("vkQrCodeInput")?.value || "").trim();
-    if (!code) {
+    if (state.vkQrCodeBusy) return;
+    const raw = (document.getElementById("vkQrCodeInput")?.value || "").replace(/\s+/g, "").trim();
+    if (!raw) {
       state.vkError = "Введите 6-значный код с телефона";
       renderVkModal();
       return;
     }
+    // Pause background poll while Rust verifies code & immediately completes auth exchange!
+    clearTimeout(vkQrPollTimer);
+    const submitSeq = ++vkQrSeq;
     state.vkQrCodeBusy = true;
     state.vkError = "";
     renderVkModal();
     try {
-      const res = await api.vkQrSubmitCode(code);
+      const res = await api.vkQrSubmitCode(raw);
+      if (submitSeq !== vkQrSeq || !state.vkModalOpen || state.vkUser) return;
       state.vkQrCodeBusy = false;
-      if (res.status === "accepted") {
-        showToast("Код принят — завершаем вход...", 2500);
+      if (res.status === "authorized" && res.token) {
+        stopVkQrPolling(false);
+        connectVkWithToken(res.token, false);
+        return;
+      }
+      if (res.status === "confirming" || res.status === "accepted") {
+        state.vkQrStatus = "confirming";
+        state.vkStatusText = "Завершаем подтверждение в ВКонтакте...";
         renderVkModal();
-        scheduleVkQrPoll(vkQrSeq, 700);
-      } else {
-        state.vkError = res.message || "Неверный код";
-        if (res.status === "expired") state.vkQrStatus = "expired";
-        renderVkModal();
+        scheduleVkQrPoll(submitSeq, 450);
+        return;
+      }
+      state.vkError = res.message || "Неверный код";
+      if (res.status === "expired") state.vkQrStatus = "expired";
+      renderVkModal();
+      if (state.vkQrStatus === "need_code") {
+        setTimeout(() => document.getElementById("vkQrCodeInput")?.focus(), 40);
+        scheduleVkQrPoll(submitSeq, 1500);
       }
     } catch (err) {
+      if (submitSeq !== vkQrSeq) return;
       state.vkQrCodeBusy = false;
       state.vkError = err.message || "Ошибка проверки кода";
       renderVkModal();
+      if (state.vkQrStatus === "need_code") scheduleVkQrPoll(submitSeq, 1500);
     }
   };
   document.getElementById("vkQrCodeSubmitBtn")?.addEventListener("click", submitQrCode);
   document.getElementById("vkQrCodeInput")?.addEventListener("keydown", (e) => {
     if (e.key === "Enter") submitQrCode();
-  });
-
-  document.getElementById("vkTogglePwdVisBtn")?.addEventListener("click", () => {
-    const loginEl = document.getElementById("vkLoginInput");
-    const pwdEl = document.getElementById("vkPasswordInput");
-    if (loginEl) state.vkPwdLogin = loginEl.value;
-    if (pwdEl) state.vkPwdDraft = pwdEl.value;
-    state.vkPwdShow = !state.vkPwdShow;
-    renderVkModal();
-  });
-  document.getElementById("vkPwdSubmitBtn")?.addEventListener("click", () => submitVkPasswordLogin(false));
-  document.getElementById("vkRequestSmsBtn")?.addEventListener("click", () => submitVkPasswordLogin(true));
-  document.getElementById("vkPasswordInput")?.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") submitVkPasswordLogin(false);
-  });
-  document.getElementById("vk2faCodeInput")?.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") submitVkPasswordLogin(false);
-  });
-
-  document.getElementById("vkTokenAccHdr").addEventListener("click", () => {
-    const loginEl = document.getElementById("vkLoginInput");
-    const pwdEl = document.getElementById("vkPasswordInput");
-    if (loginEl) state.vkPwdLogin = loginEl.value;
-    if (pwdEl) state.vkPwdDraft = pwdEl.value;
-    state.vkTokenTabOpen = !state.vkTokenTabOpen;
-    renderVkModal();
-  });
-
-  document.getElementById("vkTokenSubmitBtn")?.addEventListener("click", () => {
-    let val = (document.getElementById("vkTokenInput")?.value || "").trim();
-    const match = val.match(/access_token=([^&]+)/);
-    if (match) val = decodeURIComponent(match[1]);
-    connectVkWithToken(val, false);
   });
 }
 
@@ -4974,6 +5011,164 @@ function renderDockSlot() {
   bindDockEvents(dockSlot);
 }
 
+// True zero-flicker in-place dock update — never destroys DOM or flashes covers!
+function updateDockInPlace() {
+  const dockSlot = document.getElementById("dockSlot");
+  const dock = dockSlot?.querySelector("#playerIslandDock");
+  const cur = state.currentItem;
+  const isRadio = Boolean(cur?.isRadio);
+  const isVkTrack = Boolean(cur && !isRadio && cur.vkOwnerId && cur.vkAudioId);
+  const desiredMode = !cur ? "empty" : isRadio ? "radio" : isVkTrack ? "vk" : "local";
+  if (!dock || dock.getAttribute("data-dock-mode") !== desiredMode) {
+    renderDockSlot();
+    return;
+  }
+
+  const titleEl = dock.querySelector("#dockTitle");
+  const artistEl = dock.querySelector("#dockArtist");
+  if (titleEl) titleEl.textContent = cur ? (cur.title || "RuzTune") : "RuzTune";
+  if (artistEl) artistEl.textContent = cur ? (cur.artist || "") : "Выберите трек или радио";
+
+  const nextCover = cur?.cover || "";
+  const prevCover = dock.getAttribute("data-dock-cover") || "";
+  const artBox = dock.querySelector("#dockArtBox");
+  if (artBox && (nextCover !== prevCover || isRadio)) {
+    dock.setAttribute("data-dock-cover", nextCover);
+    artBox.style.background = isRadio && cur.accent ? cur.accent : "";
+    if (nextCover) {
+      const img = artBox.querySelector("img");
+      if (img) {
+        img.dataset.coverRetry = "0";
+        img.setAttribute("data-cover-raw", nextCover);
+        img.style.display = "";
+        img.src = nextCover;
+      } else {
+        artBox.innerHTML = renderCoverImg(nextCover);
+      }
+    } else {
+      artBox.innerHTML = isRadio ? SVG.radio : SVG.music;
+    }
+  }
+
+  const playSvg = state.isPlaying ? SVG.pause : SVG.play;
+  const btnPlay = dock.querySelector("#btnPlayPause");
+  const mobPlay = dock.querySelector("#mobPlayPauseBtn");
+  if (btnPlay && btnPlay.dataset.state !== String(state.isPlaying)) {
+    btnPlay.dataset.state = String(state.isPlaying);
+    btnPlay.innerHTML = playSvg;
+  }
+  if (mobPlay && mobPlay.dataset.state !== String(state.isPlaying)) {
+    mobPlay.dataset.state = String(state.isPlaying);
+    mobPlay.innerHTML = playSvg;
+  }
+
+  const shufBtn = dock.querySelector("#btnShuffle");
+  if (shufBtn) shufBtn.classList.toggle("active", Boolean(state.settings.shuffle));
+  const repBtn = dock.querySelector("#btnRepeat");
+  if (repBtn) repBtn.classList.toggle("active", state.settings.repeat !== "off");
+
+  if (cur && !isRadio) {
+    const isLiked = isTrackLiked(cur);
+    const likeBtn = dock.querySelector(".pi-left-actions [data-like-track]");
+    if (likeBtn) {
+      likeBtn.setAttribute("data-like-track", cur.id);
+      if (likeBtn.classList.contains("liked") !== isLiked) {
+        likeBtn.classList.toggle("liked", isLiked);
+        likeBtn.innerHTML = isLiked ? SVG.heartFill : SVG.heart;
+        likeBtn.title = isLiked ? "Убрать из избранного" : "В избранное";
+      }
+    }
+    const isInMyVk = Boolean(isVkTrack && findMyVkTrack(cur));
+    const vkIcon = isInMyVk ? SVG.checkCurrent : SVG.plus;
+    for (const sel of ["#dockVkToggleBtn", "#mobVkToggleBtn"]) {
+      const vb = dock.querySelector(sel);
+      if (vb) {
+        vb.classList.toggle("in-vk", isInMyVk);
+        if (vb.dataset.inVk !== String(isInMyVk)) {
+          vb.dataset.inVk = String(isInMyVk);
+          vb.innerHTML = vkIcon;
+        }
+        vb.title = isInMyVk ? "Убрать из Моей музыки ВК" : "Добавить в Мою музыку ВК";
+      }
+    }
+    dock.querySelectorAll("[data-add-pl-track]").forEach((b) => b.setAttribute("data-add-pl-track", cur.id));
+    dock.querySelectorAll("[data-del-track]").forEach((b) => b.setAttribute("data-del-track", cur.id));
+
+    const pct = state.duration > 0 ? (state.currentTime / state.duration) * 100 : 0;
+    const seek = dock.querySelector("#seekSlider");
+    if (seek) {
+      seek.value = String(pct);
+      seek.style.background = `linear-gradient(90deg, var(--accent) ${pct}%, var(--bg-hover) ${pct}%)`;
+    }
+    const tCur = dock.querySelector("#timeCurrent");
+    const tDur = dock.querySelector("#timeDuration");
+    if (tCur) tCur.textContent = formatTime(state.currentTime);
+    if (tDur) tDur.textContent = formatTime(state.duration);
+    const miniProg = dock.querySelector("#miniProgressFill");
+    if (miniProg) miniProg.style.width = `${pct}%`;
+  } else if (isRadio) {
+    const miniProg = dock.querySelector("#miniProgressFill");
+    if (miniProg) miniProg.style.width = "100%";
+  }
+
+  const btnMute = dock.querySelector("#btnMute");
+  if (btnMute) {
+    const mutedNow = Boolean(state.muted || state.settings.volume === 0);
+    if (btnMute.dataset.muted !== String(mutedNow)) {
+      btnMute.dataset.muted = String(mutedNow);
+      btnMute.innerHTML = mutedNow ? SVG.volumeMute : SVG.volume;
+    }
+  }
+}
+
+function patchMobileFullPlayerInPlace() {
+  if (!state.fullPlayerOpen || mfpSkipLock) return;
+  const el = document.getElementById("mobileFullPlayer");
+  if (!el) return;
+  const cur = state.currentItem;
+  const isRadio = Boolean(cur?.isRadio);
+  const renderedId = el.getAttribute("data-mfp-item-id") || "";
+  const renderedRadio = el.getAttribute("data-mfp-radio") === "1";
+
+  // Same track -> patch play/pause/like/vk/shuffle/repeat cleanly with ZERO DOM rebuild or image flash!
+  if (renderedId === (cur?.id || "") && renderedRadio === isRadio && el.querySelector("#mfpPlayBtn")) {
+    const playBtn = el.querySelector("#mfpPlayBtn");
+    if (playBtn) playBtn.innerHTML = state.isPlaying ? SVG.pause : SVG.play;
+    const curSlide = el.querySelector("#mfpSlideCur");
+    if (curSlide) curSlide.classList.toggle("paused", !state.isPlaying);
+    if (cur && !isRadio) {
+      const isLiked = isTrackLiked(cur);
+      const likeBtn = el.querySelector("#mfpLikeBtn");
+      if (likeBtn) {
+        likeBtn.classList.toggle("active", isLiked);
+        likeBtn.innerHTML = isLiked ? SVG.heartFill : SVG.heart;
+      }
+      const isVkTrack = Boolean(cur.vkOwnerId && cur.vkAudioId);
+      const isInMyVk = Boolean(isVkTrack && findMyVkTrack(cur));
+      const addBtn = el.querySelector("#mfpPrimaryAddBtn");
+      if (addBtn) {
+        addBtn.classList.toggle("active", isInMyVk);
+        addBtn.innerHTML = isVkTrack ? (isInMyVk ? SVG.checkCurrent : SVG.plus) : SVG.plus;
+      }
+      const shufBtn = el.querySelector("#mfpShuffleBtn");
+      if (shufBtn) shufBtn.classList.toggle("active", Boolean(state.settings.shuffle));
+      const repBtn = el.querySelector("#mfpRepeatBtn");
+      if (repBtn) {
+        repBtn.classList.toggle("active", state.settings.repeat !== "off");
+        const repLbl = state.settings.repeat === "one" ? "Повтор 1" : state.settings.repeat === "all" ? "Повтор все" : "Повтор";
+        const sp = repBtn.querySelector("span");
+        if (sp) sp.textContent = repLbl;
+      }
+    }
+    el.querySelectorAll(".mfp-queue-item .eq-waves").forEach((eq) => {
+      eq.classList.toggle("playing", state.isPlaying);
+      eq.classList.toggle("paused", !state.isPlaying);
+    });
+    return;
+  }
+  renderMobileFullPlayer();
+}
+
 function bindDockEvents(dockSlot) {
   dockSlot.querySelectorAll("[data-like-track]").forEach((btn) => {
     btn.addEventListener("click", (e) => {
@@ -5023,13 +5218,17 @@ function bindDockEvents(dockSlot) {
   dockSlot.querySelector("#btnPrev")?.addEventListener("click", () => playPrev());
   dockSlot.querySelector("#btnShuffle")?.addEventListener("click", () => {
     state.settings.shuffle = !state.settings.shuffle;
+    upcomingShuffleTrackId = null;
     persistSettings(true);
+    pushNowPlayingToBackend(true);
     updatePlaybackUIOnly();
+    prefetchUpcomingTracks(true);
   });
   dockSlot.querySelector("#btnRepeat")?.addEventListener("click", () => {
     const order = ["off", "all", "one"];
     state.settings.repeat = order[(order.indexOf(state.settings.repeat) + 1) % order.length];
     persistSettings(true);
+    pushNowPlayingToBackend(true);
     updatePlaybackUIOnly();
     showToast(state.settings.repeat === "off" ? "Повтор выключен" : state.settings.repeat === "all" ? "Повтор списка" : "Повтор одного трека");
   });
@@ -5050,22 +5249,24 @@ function bindDockEvents(dockSlot) {
   dockSlot.querySelector("#btnMute")?.addEventListener("click", () => {
     state.muted = !state.muted;
     audioEl.volume = state.muted ? 0 : state.settings.volume;
-    renderDockSlot();
+    updateDockInPlace();
   });
 }
 
-// Fast, zero-flicker update when playing/pausing/switching/liking tracks — NEVER destroys the track list or covers!
-function updatePlaybackUIOnly() {
+// Ultra-fast, zero-flicker update when playing/pausing/switching/liking tracks — NEVER destroys dock, track list, or covers!
+function updatePlaybackUIOnly(opts = {}) {
   ensureLayoutSlots();
-  renderDockSlot();
+  updateDockInPlace();
   renderWebFloatingHud();
-  if (state.fullPlayerOpen) renderMobileFullPlayer();
+  if (!opts.skipFullPlayer && state.fullPlayerOpen) patchMobileFullPlayerInPlace();
 
   const cur = state.currentItem;
   const curId = cur && !cur.isRadio ? cur.id : null;
   const curRadioId = cur && cur.isRadio ? cur.id : null;
 
-  // Patch active row classes, eq waves, heart & VK icons in place (0 DOM teardown!)
+  // Hoist O(1) track map ONCE outside the loop (500x faster than rebuilding per row!)
+  const allMap = getAllTracksMap();
+
   document.querySelectorAll("#viewSlot .track-row[data-play-track]").forEach((row) => {
     const id = row.getAttribute("data-play-track");
     const isCur = Boolean(curId && id === curId);
@@ -5077,9 +5278,9 @@ function updatePlaybackUIOnly() {
         idxEl.innerHTML = isCur ? renderEqWaves(state.isPlaying) : (row.getAttribute("data-row-num") || "");
       }
     }
+    const tr = allMap.get(id);
     const likeBtn = row.querySelector("[data-like-track]");
     if (likeBtn) {
-      const tr = getAllTracksMap().get(id);
       const liked = tr ? isTrackLiked(tr) : state.likedIds.has(id);
       if (likeBtn.classList.contains("liked") !== liked) {
         likeBtn.classList.toggle("liked", liked);
@@ -5089,7 +5290,6 @@ function updatePlaybackUIOnly() {
     }
     const addBtn = row.querySelector("[data-add-pl-track]");
     if (addBtn) {
-      const tr = getAllTracksMap().get(id);
       const inVk = Boolean(tr && findMyVkTrack(tr));
       if (addBtn.classList.contains("liked") !== inVk) {
         addBtn.classList.toggle("liked", inVk);
@@ -5103,35 +5303,48 @@ function updatePlaybackUIOnly() {
     card.classList.toggle("is-playing", Boolean(curRadioId && id === curRadioId));
   });
 
-  // Patch right Now Playing pane in place on desktop without touching the track list
+  // Patch right Now Playing pane in place on desktop without blinking the cover on play/pause!
   const oldNp = document.querySelector("#viewSlot .np-pane");
   if (oldNp && !mobileLayout()) {
-    const queue = state.tab === "search" ? getCombinedSearchTracks() : getDisplayedTracks();
-    const tmp = document.createElement("div");
-    tmp.innerHTML = renderRightNowPlayingPane(queue);
-    const nextNp = tmp.firstElementChild;
-    if (nextNp) {
-      oldNp.replaceWith(nextNp);
-      nextNp.querySelectorAll("[data-dl-track]").forEach((btn) => {
-        btn.addEventListener("click", (e) => {
-          e.stopPropagation();
-          const tr = getAllTracksMap().get(btn.getAttribute("data-dl-track"));
-          if (tr) downloadTrackToPC(tr);
+    const prevNpId = oldNp.getAttribute("data-np-id") || "";
+    const curNpId = cur?.id || "";
+    if (prevNpId === curNpId && prevNpId !== "") {
+      const art = oldNp.querySelector(".np-squircle-art");
+      if (art) art.classList.toggle("playing", state.isPlaying);
+      const eq = oldNp.querySelector(".np-art-wave-overlay .eq-waves");
+      if (eq) {
+        eq.classList.toggle("playing", state.isPlaying);
+        eq.classList.toggle("paused", !state.isPlaying);
+      }
+    } else {
+      const queue = state.tab === "search" ? getCombinedSearchTracks() : getDisplayedTracks();
+      const tmp = document.createElement("div");
+      tmp.innerHTML = renderRightNowPlayingPane(queue);
+      const nextNp = tmp.firstElementChild;
+      if (nextNp) {
+        nextNp.setAttribute("data-np-id", curNpId);
+        oldNp.replaceWith(nextNp);
+        nextNp.querySelectorAll("[data-dl-track]").forEach((btn) => {
+          btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const tr = getAllTracksMap().get(btn.getAttribute("data-dl-track"));
+            if (tr) downloadTrackToPC(tr);
+          });
         });
-      });
-      nextNp.querySelectorAll("[data-play-track]").forEach((el) => {
-        el.addEventListener("click", () => {
-          const id = el.getAttribute("data-play-track");
-          const tr = queue.find((t) => t.id === id) || getAllTracksMap().get(id);
-          if (tr) playTrack(tr, queue, Boolean(state.activeMixView));
+        nextNp.querySelectorAll("[data-play-track]").forEach((el) => {
+          el.addEventListener("click", () => {
+            const id = el.getAttribute("data-play-track");
+            const tr = queue.find((t) => t.id === id) || getAllTracksMap().get(id);
+            if (tr) playTrack(tr, queue, Boolean(state.activeMixView));
+          });
         });
-      });
-      nextNp.querySelectorAll("[data-play-radio]").forEach((el) => {
-        el.addEventListener("click", () => {
-          const st = state.radioStations.find((s) => s.id === el.getAttribute("data-play-radio"));
-          if (st) playRadioStation(st);
+        nextNp.querySelectorAll("[data-play-radio]").forEach((el) => {
+          el.addEventListener("click", () => {
+            const st = state.radioStations.find((s) => s.id === el.getAttribute("data-play-radio"));
+            if (st) playRadioStation(st);
+          });
         });
-      });
+      }
     }
   }
 
@@ -5680,8 +5893,16 @@ function bindViewEvents(viewSlot) {
       renderApp(false);
     });
   });
+  viewSlot.querySelector("#resetHotkeysBtn")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    state.settings.hotkeys = getDefaultHotkeys();
+    state.recordingHotkey = null;
+    persistSettings(true);
+    renderApp(false);
+    showToast(isMacPlatform() ? "Клавиши сброшены на стандартные для macOS" : "Горячие клавиши сброшены");
+  });
   viewSlot.querySelector("#resetSettingsBtn")?.addEventListener("click", () => {
-    state.settings = structuredClone(DEFAULT_SETTINGS);
+    state.settings = { ...structuredClone(DEFAULT_SETTINGS), hotkeys: getDefaultHotkeys() };
     state.colorWheelOpen = false;
     state.recordingHotkey = null;
     audioEl.volume = state.settings.volume;
@@ -5838,45 +6059,42 @@ window.addEventListener("ruztune-hud-visible", (e) => {
   if (state.tab === "settings") renderApp(false);
 });
 
-// Keyboard shortcuts + Alt+Enter fullscreen + 1-second hold H+J in web mode
+// Keyboard shortcuts (macOS ⌘/⌥/⌃/⇧ & Win/Linux) + fullscreen + 1-second hold H+J
 const heldCodes = new Set();
 let hjHoldTimer = null;
 let hjTriggered = false;
 
+function toggleAppFullscreen() {
+  if (state.isDesktop) {
+    api.toggleFullscreen().catch(() => {});
+  } else if (document.fullscreenElement) {
+    document.exitFullscreen().catch(() => {});
+  } else {
+    document.documentElement.requestFullscreen?.().catch(() => {});
+  }
+}
+
 function eventToCombo(e) {
-  if (["Control", "Shift", "Alt", "Meta"].includes(e.key)) return null;
+  if (["Control", "Shift", "Alt", "Meta", "OS", "AltGraph"].includes(e.key)) return null;
+  if (
+    ["ControlLeft", "ControlRight", "ShiftLeft", "ShiftRight", "AltLeft", "AltRight", "MetaLeft", "MetaRight"].includes(
+      e.code
+    )
+  ) {
+    return null;
+  }
   const parts = [];
   if (e.ctrlKey) parts.push("Ctrl");
-  if (e.altKey) parts.push("Alt");
+  if (e.altKey || Boolean(e.getModifierState?.("AltGraph"))) parts.push("Alt");
   if (e.shiftKey) parts.push("Shift");
-  parts.push(e.code);
+  if (e.metaKey) parts.push("Meta");
+  const code = e.code === "NumpadEnter" ? "Enter" : e.code;
+  parts.push(code);
   return parts.join("+");
 }
 
 window.addEventListener("keydown", (e) => {
   heldCodes.add(e.code);
-  // Right Alt + Enter (or Left Alt + Enter) -> True borderless fullscreen on Desktop!
-  const altHeld =
-    e.altKey ||
-    Boolean(e.getModifierState?.("AltGraph")) ||
-    heldCodes.has("AltRight") ||
-    heldCodes.has("AltLeft");
-  if (
-    !mobileLayout() &&
-    altHeld &&
-    (e.key === "Enter" || e.code === "Enter" || e.code === "NumpadEnter") &&
-    !state.recordingHotkey
-  ) {
-    e.preventDefault();
-    if (state.isDesktop) {
-      api.toggleFullscreen().catch(() => {});
-    } else if (document.fullscreenElement) {
-      document.exitFullscreen().catch(() => {});
-    } else {
-      document.documentElement.requestFullscreen?.().catch(() => {});
-    }
-    return;
-  }
 
   if (state.recordingHotkey) {
     e.preventDefault();
@@ -5905,7 +6123,7 @@ window.addEventListener("keydown", (e) => {
   const tag = (e.target && e.target.tagName) || "";
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
 
-  // 1-second hold H + J for HUD toggle (Windows desktop uses Rust global GetAsyncKeyState watcher; Linux & Web use JS)
+  // 1-second hold H + J for HUD toggle (Windows desktop uses Rust global GetAsyncKeyState watcher; Linux, macOS & Web use JS)
   const rustHandlesHj = state.isDesktop && window.__RUZTUNE_PLATFORM__?.os === "windows";
   if (!mobileLayout() && !rustHandlesHj && heldCodes.has("KeyH") && heldCodes.has("KeyJ") && !hjHoldTimer && !hjTriggered) {
     hjHoldTimer = setTimeout(() => {
@@ -5918,7 +6136,31 @@ window.addEventListener("keydown", (e) => {
 
   const combo = eventToCombo(e);
   if (!combo) return;
-  const hk = state.settings.hotkeys;
+  const hk = { ...getDefaultHotkeys(), ...(state.settings.hotkeys || {}) };
+
+  // Rebindable Fullscreen shortcut (defaults: ⌃ ⌘ F on macOS, Alt + Enter on Win/Linux)
+  if (!mobileLayout() && combo === hk.fullscreen) {
+    e.preventDefault();
+    toggleAppFullscreen();
+    return;
+  }
+  // Keep Right Alt + Enter (or Option + Enter) working as convenience fullscreen shortcut unless bound elsewhere
+  const altHeld =
+    e.altKey ||
+    Boolean(e.getModifierState?.("AltGraph")) ||
+    heldCodes.has("AltRight") ||
+    heldCodes.has("AltLeft");
+  if (
+    !mobileLayout() &&
+    altHeld &&
+    (e.key === "Enter" || e.code === "Enter" || e.code === "NumpadEnter") &&
+    ![hk.playPause, hk.nextTrack, hk.prevTrack, hk.toggleHud].includes(combo)
+  ) {
+    e.preventDefault();
+    toggleAppFullscreen();
+    return;
+  }
+
   if (combo === hk.playPause) { e.preventDefault(); togglePlayPause(); }
   else if (combo === hk.nextTrack) { e.preventDefault(); playNext(false); }
   else if (combo === hk.prevTrack) { e.preventDefault(); playPrev(); }
@@ -5957,20 +6199,31 @@ async function init() {
     const saved = res.state || {};
     if (saved.settings) {
       const migratedTheme = saved.settings.theme === "system" ? "dark" : saved.settings.theme;
+      const defHk = getDefaultHotkeys();
+      const savedHk = saved.settings.hotkeys || {};
+      const isLegacyWinOnMac =
+        isMacPlatform() &&
+        !savedHk.fullscreen &&
+        savedHk.nextTrack === "Shift+ArrowRight" &&
+        savedHk.prevTrack === "Shift+ArrowLeft" &&
+        savedHk.toggleHud === "KeyH+KeyJ";
       state.settings = {
         ...structuredClone(DEFAULT_SETTINGS),
         ...saved.settings,
         theme: migratedTheme || "dark",
         eq: { ...DEFAULT_SETTINGS.eq, ...(saved.settings.eq || {}) },
         mixPrefs: { ...DEFAULT_SETTINGS.mixPrefs, ...(saved.settings.mixPrefs || {}) },
-        hotkeys: { ...DEFAULT_SETTINGS.hotkeys, ...(saved.settings.hotkeys || {}) },
+        hotkeys: isLegacyWinOnMac ? defHk : { ...defHk, ...savedHk },
       };
+    } else {
+      state.settings.hotkeys = getDefaultHotkeys();
     }
     state.vkToken = saved.vkToken || "";
     state.localTracks = saved.localTracks || [];
     state.customPlaylists = saved.customPlaylists || [];
     state.likedIds = new Set(saved.likedIds || []);
     state.likedTracksCache = saved.likedTracksCache || {};
+    _likedRevision++;
   } catch (err) {
     console.error("Init error:", err);
   }

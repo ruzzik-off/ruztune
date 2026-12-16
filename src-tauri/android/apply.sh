@@ -21,8 +21,12 @@ if ! grep -q 'android:networkSecurityConfig' "$main/AndroidManifest.xml"; then
     /android:usesCleartextTraffic=/c\
         android:networkSecurityConfig="@xml/network_security_config">\
         <meta-data android:name="android.max_aspect" android:value="2.8" />\
-        <service android:name=".MediaPlaybackService" android:exported="false"\
-            android:stopWithTask="true" android:foregroundServiceType="mediaPlayback" />
+        <service android:name=".MediaPlaybackService" android:exported="true"\
+            android:stopWithTask="true" android:foregroundServiceType="mediaPlayback">\
+            <intent-filter>\
+                <action android:name="android.intent.action.MEDIA_BUTTON" />\
+            </intent-filter>\
+        </service>
   ' "$main/AndroidManifest.xml"
 fi
 

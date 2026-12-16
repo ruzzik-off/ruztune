@@ -80,7 +80,15 @@ input[type="search"]::-webkit-search-results-decoration {
   display: none;
 }
 
-* { box-sizing: border-box; margin: 0; padding: 0; }
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
 
 html, body {
   width: 100%; height: 100%; overflow: hidden;
@@ -91,12 +99,26 @@ html, body {
   -webkit-text-size-adjust: 100%;
   touch-action: manipulation;
   overscroll-behavior: none;
-  user-select: none;
 }
 
 .layout-slot { display: contents; }
 
-input, textarea { user-select: text; }
+input, textarea, code, .path-chip, .share-link-input {
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
+}
+
+button, a, img, svg, [role="button"], .track-row, .mix-card, .pl-card, .chip, .ftab, .nav-item, .pl-item, .genre-tile, .mood-card, .algo-card, .radio-card, .player-island {
+  -webkit-tap-highlight-color: transparent;
+  -webkit-user-drag: none;
+  outline: none;
+}
+
+:focus { outline: none; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+input:focus-visible, textarea:focus-visible, select:focus-visible { outline: none; }
+::selection { background: rgba(var(--accent-rgb), 0.28); color: var(--text-primary); }
 
 ::-webkit-scrollbar { width: 6px; height: 6px; }
 ::-webkit-scrollbar-track { background: transparent; }
@@ -1502,7 +1524,7 @@ input, textarea { user-select: text; }
 .mfp-pills-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   overflow-x: auto;
   scrollbar-width: none;
   padding: 2px 0;
@@ -1510,20 +1532,20 @@ input, textarea { user-select: text; }
 }
 .mfp-pills-row::-webkit-scrollbar { display: none; }
 .mfp-pill-btn {
-  height: 38px;
-  padding: 0 14px;
+  height: 36px;
+  padding: 0 11px;
   border-radius: 13px;
   border: none;
   background: rgba(255, 255, 255, 0.12);
   backdrop-filter: blur(14px);
   color: var(--text-primary);
   font-family: inherit;
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 600;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 7px;
+  gap: 5px;
   white-space: nowrap;
   flex-shrink: 0;
   cursor: pointer;

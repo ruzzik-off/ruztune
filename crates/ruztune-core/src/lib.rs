@@ -229,6 +229,7 @@ async fn serve(
         .route("/api/shared/tracks/add", post(shared::add_track))
         .route("/api/shared/tracks/remove", post(shared::remove_track))
         .route("/api/vk/stream", get(media::stream))
+        .route("/api/vk/prefetch", post(media::prefetch))
         .route("/api/radio/stream", get(media::stream))
         .route("/api/cover-proxy", get(media::stream))
         .route("/api/radio/stations", get(radio::stations))

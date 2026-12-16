@@ -1,10 +1,8 @@
-//! Native VK Music / VK Android authentication without Marusya OAuth:
+//! Native VK Music / VK Android authentication:
 //! 1. Official QR-code / VK app confirmation (`auth.getAnonymToken` -> `auth.getAuthCode` -> `auth.checkAuthCode`)
-//!    — zero password entry, zero captcha, zero suspicious-login risk, works on Desktop (QR) & Mobile (deep-link).
-//! 2. Native HTTP/2 login + password + 2FA (`POST https://oauth.vk.ru/token` with `client_id=2274003`,
-//!    persistent `device_id`, `2fa_supported=1`, `force_sms` on demand).
-//! 3. Automatic offline `exchange_token` renewal (`auth.getExchangeToken` + `auth.refreshTokens`) so sessions
-//!    stay signed in smoothly without repeated logins.
+//!    with instant post-code confirmation (`auth.validateAuthCode` + immediate token polling).
+//! 2. Automatic offline `exchange_token` renewal (`auth.getExchangeToken` + `auth.refreshTokens`) so sessions
+//!    stay signed in smoothly without repeated logins or suspicious-login warnings.
 
 use super::*;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -349,7 +347,7 @@ pub async fn qr_poll(State(a): State<Shared>) -> Api {
             {
                 return Ok(Json(json!({
                     "status": "error",
-                    "message": "ВКонтакте запросил дополнительную проверку аккаунта. Подтвердите вход в официальном приложении ВК или войдите по логину и паролю."
+                    "message": "ВКонтакте запросил дополнительную проверку аккаунта. Подтвердите вход в официальном приложении ВК и повторите попытку."
                 })));
             }
             let user_id = response
@@ -410,7 +408,79 @@ pub async fn qr_submit_code(State(a): State<Shared>, Json(req): Json<QrCodeInput
     )
     .await?;
     match response.get("status").and_then(Value::as_u64) {
-        Some(0) => Ok(Json(json!({ "status": "accepted" }))),
+        Some(0) => {
+            // Immediately poll checkAuthCode right after code acceptance so login finishes in one round-trip
+            // without waiting on slow client intervals or regressing back to the QR screen.
+            for _ in 0..24 {
+                tokio::time::sleep(Duration::from_millis(450)).await;
+                let still_alive = { a.qr_auth.lock().await.is_some() };
+                if !still_alive {
+                    break;
+                }
+                if let Ok(check) = post_vk_api(
+                    &a,
+                    "auth.checkAuthCode",
+                    QR_API_V,
+                    &[
+                        ("auth_hash", &session.auth_hash),
+                        ("web_auth", "0"),
+                        ("anonymous_token", &session.anonymous_token),
+                    ],
+                )
+                .await
+                {
+                    match check.get("status").and_then(Value::as_i64) {
+                        Some(2) => {
+                            *a.qr_auth.lock().await = None;
+                            if check.get("need_password").and_then(Value::as_bool) == Some(true)
+                                || check.get("is_partial").and_then(Value::as_bool) == Some(true)
+                            {
+                                return Ok(Json(json!({
+                                    "status": "error",
+                                    "message": "ВКонтакте запросил дополнительную проверку в официальном приложении ВК. Подтвердите вход и попробуйте снова."
+                                })));
+                            }
+                            if let (Some(user_id), Some(access_token)) = (
+                                check
+                                    .get("user_id")
+                                    .and_then(|id| id.as_i64().or_else(|| id.as_str()?.parse().ok()))
+                                    .filter(|id| *id > 0),
+                                check
+                                    .get("access_token")
+                                    .and_then(Value::as_str)
+                                    .filter(|t| valid_token(t))
+                                    .map(str::to_owned),
+                            ) {
+                                let has_exchange =
+                                    save_mobile_session(&a, &access_token, user_id).await;
+                                return Ok(Json(json!({
+                                    "status": "authorized",
+                                    "token": access_token,
+                                    "userId": user_id,
+                                    "hasExchangeToken": has_exchange
+                                })));
+                            }
+                        }
+                        Some(3) => {
+                            *a.qr_auth.lock().await = None;
+                            return Ok(Json(json!({
+                                "status": "declined",
+                                "message": "Вход отклонён на телефоне."
+                            })));
+                        }
+                        Some(4) => {
+                            *a.qr_auth.lock().await = None;
+                            return Ok(Json(json!({
+                                "status": "expired",
+                                "message": "QR-сессия истекла. Обновите QR-код."
+                            })));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Json(json!({ "status": "confirming" })))
+        }
         Some(1) => Ok(Json(json!({
             "status": "incorrect_code",
             "message": "Код не подошёл. Проверьте 6 цифр в приложении ВК и попробуйте снова."

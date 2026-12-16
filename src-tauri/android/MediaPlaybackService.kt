@@ -12,6 +12,7 @@ import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaSession
@@ -26,6 +27,8 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Collections
+import java.util.LinkedHashMap
 import java.util.concurrent.Executors
 
 class MediaPlaybackService : Service() {
@@ -60,12 +63,20 @@ class MediaPlaybackService : Service() {
     private lateinit var session: MediaSession
     private lateinit var wake: PowerManager.WakeLock
     private var wakeIndefinite = false
+    private var pauseReleaseRunnable: Runnable? = null
+    private var lastPlaybackState: PlaybackState? = null
     private val artworkExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var previous: JSONObject? = null
     private var currentCoverUrl: String = ""
     private var loadedCoverUrl: String = ""
     private var loadedArtwork: Bitmap? = null
+    private val artworkLoadingUrls = Collections.synchronizedSet(HashSet<String>())
+    private val artworkCache = object : LinkedHashMap<String, Bitmap>(20, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap>?): Boolean {
+            return size > 16
+        }
+    }
     private var noisyRegistered = false
     private val becomingNoisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -132,11 +143,13 @@ class MediaPlaybackService : Service() {
 
     private fun send(cmd: String, position: Long? = null) {
         if (cmd == "play" || cmd == "resume" || cmd == "next" || cmd == "prev") {
+            pauseReleaseRunnable?.let { mainHandler.removeCallbacks(it) }
+            pauseReleaseRunnable = null
             if (!session.isActive) session.isActive = true
-            // Hold a brief wake lock so locked-screen headphone unpause never stalls before WebView runs JS.
+            // Hold a wake lock so locked-screen headphone unpause never stalls before WebView runs JS.
             if (!wakeIndefinite) {
                 try {
-                    wake.acquire(6_000L)
+                    wake.acquire(10_000L)
                 } catch (_: Throwable) {
                 }
             }
@@ -163,6 +176,12 @@ class MediaPlaybackService : Service() {
         wake.setReferenceCounted(false)
 
         session = MediaSession(this, "RuzTune")
+        session.setPlaybackToLocal(
+            AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                .build()
+        )
         @Suppress("DEPRECATION")
         session.setFlags(
             MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or
@@ -213,18 +232,24 @@ class MediaPlaybackService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val state = latest
         if (intent?.action == Intent.ACTION_MEDIA_BUTTON) {
+            if (!wakeIndefinite) {
+                try {
+                    wake.acquire(10_000L)
+                } catch (_: Throwable) {
+                }
+            }
             handleMediaKeyIntent(intent)
-            return START_NOT_STICKY
+            return if (state != null) START_STICKY else START_NOT_STICKY
         }
         if (state == null) {
             stopSelf()
-        } else {
-            if (previous == null) update(state)
-            when (val action = intent?.action) {
-                "prev", "resume", "pause", "next", "play" -> send(action)
-            }
+            return START_NOT_STICKY
         }
-        return START_NOT_STICKY
+        if (previous == null) update(state)
+        when (val action = intent?.action) {
+            "prev", "resume", "pause", "next", "play" -> send(action)
+        }
+        return START_STICKY
     }
 
     private fun update(state: JSONObject) {
@@ -238,47 +263,90 @@ class MediaPlaybackService : Service() {
         // Keep session active even while paused so Bluetooth headphone play/pause toggles always reach RuzTune!
         if (!session.isActive) session.isActive = true
 
-        session.setPlaybackState(PlaybackState.Builder()
+        val pbState = PlaybackState.Builder()
             .setActions(if (seekable) actions or PlaybackState.ACTION_SEEK_TO else actions)
             .setState(
                 if (playing) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED,
                 (state.optDouble("position", 0.0) * 1000).toLong(),
                 if (playing) 1f else 0f
-            ).build())
+            ).build()
+        lastPlaybackState = pbState
+        session.setPlaybackState(pbState)
+
+        val coverUrl = state.optString("cover", "").trim()
+        val needsCoverRetry = coverUrl.isNotEmpty() &&
+            loadedCoverUrl != coverUrl &&
+            !artworkLoadingUrls.contains(coverUrl)
 
         val old = previous
         previous = state
-        if (old != null && listOf("title", "artist", "album", "cover", "playing", "duration", "radio")
+        if (!needsCoverRetry && old != null && listOf("title", "artist", "album", "cover", "playing", "duration", "radio")
                 .all { old.opt(it) == state.opt(it) }) return
 
-        val coverUrl = state.optString("cover", "").trim()
         if (coverUrl != currentCoverUrl) {
             currentCoverUrl = coverUrl
             if (coverUrl.isEmpty()) {
                 loadedCoverUrl = ""
                 loadedArtwork = null
-            } else if (coverUrl != loadedCoverUrl) {
-                loadedCoverUrl = ""
-                loadedArtwork = null
+            } else {
+                val cached = synchronized(artworkCache) { artworkCache[coverUrl] }
+                if (cached != null && !cached.isRecycled) {
+                    loadedCoverUrl = coverUrl
+                    loadedArtwork = cached
+                } else if (coverUrl != loadedCoverUrl) {
+                    loadedCoverUrl = ""
+                    loadedArtwork = null
+                    fetchArtworkAsync(coverUrl)
+                }
+            }
+        } else if (needsCoverRetry) {
+            val cached = synchronized(artworkCache) { artworkCache[coverUrl] }
+            if (cached != null && !cached.isRecycled) {
+                loadedCoverUrl = coverUrl
+                loadedArtwork = cached
+            } else {
                 fetchArtworkAsync(coverUrl)
             }
         }
 
         val art = if (coverUrl.isNotEmpty() && loadedCoverUrl == coverUrl) loadedArtwork else null
-        publishMetadataAndNotification(state, art)
+        publishMetadataAndNotification(state, art, forceRefresh = false)
 
         if (playing) {
+            pauseReleaseRunnable?.let { mainHandler.removeCallbacks(it) }
+            pauseReleaseRunnable = null
             if (!wakeIndefinite) {
                 wake.acquire()
                 wakeIndefinite = true
             }
-        } else {
+        } else if (wakeIndefinite || pauseReleaseRunnable == null) {
+            // Keep a 45-second post-pause grace WakeLock so brief screen-off earbud pauses
+            // resume immediately without waiting for Android Doze wakeup.
             wakeIndefinite = false
-            if (wake.isHeld) wake.release()
+            pauseReleaseRunnable?.let { mainHandler.removeCallbacks(it) }
+            try {
+                wake.acquire(45_000L)
+            } catch (_: Throwable) {
+            }
+            val releaseTask = Runnable {
+                pauseReleaseRunnable = null
+                if (!wakeIndefinite && wake.isHeld) {
+                    try {
+                        wake.release()
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+            pauseReleaseRunnable = releaseTask
+            mainHandler.postDelayed(releaseTask, 45_000L)
         }
     }
 
-    private fun publishMetadataAndNotification(state: JSONObject, artwork: Bitmap?) {
+    private fun publishMetadataAndNotification(
+        state: JSONObject,
+        artwork: Bitmap?,
+        forceRefresh: Boolean = false
+    ) {
         val playing = state.optBoolean("playing", false)
         val duration = (state.optDouble("duration", 0.0) * 1000).toLong()
         val seekable = !state.optBoolean("radio", false) && duration > 0
@@ -291,12 +359,16 @@ class MediaPlaybackService : Service() {
             .putString(MediaMetadata.METADATA_KEY_ARTIST, artist)
             .putString(MediaMetadata.METADATA_KEY_ALBUM, album)
             .putLong(MediaMetadata.METADATA_KEY_DURATION, if (seekable) duration else -1L)
-        if (artwork != null) {
+        if (artwork != null && !artwork.isRecycled) {
             metaBuilder
                 .putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, artwork)
                 .putBitmap(MediaMetadata.METADATA_KEY_ART, artwork)
+                .putBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON, artwork)
         }
         session.setMetadata(metaBuilder.build())
+        if (forceRefresh) {
+            lastPlaybackState?.let { session.setPlaybackState(it) }
+        }
 
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE)
@@ -313,25 +385,60 @@ class MediaPlaybackService : Service() {
             .addAction(if (playing) control("pause", android.R.drawable.ic_media_pause)
                 else control("resume", android.R.drawable.ic_media_play))
             .addAction(control("next", android.R.drawable.ic_media_next))
-        if (artwork != null) {
+        if (artwork != null && !artwork.isRecycled) {
             builder.setLargeIcon(artwork)
         }
+        val notification = builder.build()
         if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(ID, builder.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+            startForeground(ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
         } else {
-            startForeground(ID, builder.build())
+            startForeground(ID, notification)
+        }
+        if (forceRefresh) {
+            try {
+                getSystemService(NotificationManager::class.java)?.notify(ID, notification)
+            } catch (_: Throwable) {
+            }
         }
     }
 
     private fun fetchArtworkAsync(urlStr: String) {
         if (!urlStr.startsWith("http://127.0.0.1:")) return
+        if (!artworkLoadingUrls.add(urlStr)) return
+        if (!wakeIndefinite) {
+            try {
+                wake.acquire(8_000L)
+            } catch (_: Throwable) {
+            }
+        }
         artworkExecutor.execute {
-            val bmp = downloadBitmap(urlStr) ?: return@execute
-            mainHandler.post {
-                if (current !== this || currentCoverUrl != urlStr) return@post
-                loadedCoverUrl = urlStr
-                loadedArtwork = bmp
-                latest?.let { publishMetadataAndNotification(it, bmp) }
+            try {
+                var bmp: Bitmap? = null
+                val delays = longArrayOf(0L, 450L, 1100L)
+                for (delayMs in delays) {
+                    if (current !== this || currentCoverUrl != urlStr) return@execute
+                    if (delayMs > 0L) {
+                        try {
+                            Thread.sleep(delayMs)
+                        } catch (_: InterruptedException) {
+                            return@execute
+                        }
+                    }
+                    bmp = downloadBitmap(urlStr)
+                    if (bmp != null) break
+                }
+                val loaded = bmp ?: return@execute
+                synchronized(artworkCache) {
+                    artworkCache[urlStr] = loaded
+                }
+                mainHandler.post {
+                    if (current !== this || currentCoverUrl != urlStr) return@post
+                    loadedCoverUrl = urlStr
+                    loadedArtwork = loaded
+                    latest?.let { publishMetadataAndNotification(it, loaded, forceRefresh = true) }
+                }
+            } finally {
+                artworkLoadingUrls.remove(urlStr)
             }
         }
     }
@@ -340,8 +447,8 @@ class MediaPlaybackService : Service() {
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 3000
-                readTimeout = 5000
+                connectTimeout = 6000
+                readTimeout = 8000
                 instanceFollowRedirects = false
             }
             if (conn.responseCode !in 200..299) return null
@@ -404,6 +511,10 @@ class MediaPlaybackService : Service() {
         current = null
         latest = null
         loadedArtwork = null
+        pauseReleaseRunnable?.let { mainHandler.removeCallbacks(it) }
+        pauseReleaseRunnable = null
+        artworkLoadingUrls.clear()
+        synchronized(artworkCache) { artworkCache.clear() }
         if (noisyRegistered) {
             try {
                 unregisterReceiver(becomingNoisyReceiver)

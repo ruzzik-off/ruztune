@@ -152,7 +152,7 @@ fn list(p: &Value) -> Value {
 pub async fn connect(State(a): State<Shared>, Json(req): Json<Token>) -> Api {
     let key = token(&req.token);
     if key.is_empty() {
-        return Err(bad("Укажите access_token ВКонтакте"));
+        return Err(bad("Сначала войдите в аккаунт ВКонтакте"));
     }
     let users = call(
         &a,
