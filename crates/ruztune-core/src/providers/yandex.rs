@@ -460,9 +460,11 @@ pub async fn connect(State(a): State<Shared>, Json(req): Json<YandexConnectReq>)
     })
     .await?;
 
+    let likes_path = format!("/users/{uid}/likes/tracks");
+    let pls_path = format!("/users/{uid}/playlists/list");
     let (likes_res, pls_res) = tokio::join!(
-        ym_get(&a, &tok, &format!("/users/{uid}/likes/tracks"), &[]),
-        ym_get(&a, &tok, &format!("/users/{uid}/playlists/list"), &[])
+        ym_get(&a, &tok, &likes_path, &[]),
+        ym_get(&a, &tok, &pls_path, &[])
     );
 
     let track_ids: Vec<String> = likes_res

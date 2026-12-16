@@ -255,19 +255,13 @@ pub async fn connect(State(a): State<Shared>, Json(req): Json<ScConnectReq>) -> 
     })
     .await?;
 
+    let likes_path = format!("/users/{uid}/track_likes");
+    let likes_q = [("limit", "200".to_owned())];
+    let pls_path = format!("/users/{uid}/playlists_without_albums");
+    let pls_q = [("limit", "100".to_owned())];
     let (likes_res, pls_res) = tokio::join!(
-        sc_get(
-            &a,
-            &format!("/users/{uid}/track_likes"),
-            &[("limit", "200".into())],
-            Some(&tok)
-        ),
-        sc_get(
-            &a,
-            &format!("/users/{uid}/playlists_without_albums"),
-            &[("limit", "100".into())],
-            Some(&tok)
-        )
+        sc_get(&a, &likes_path, &likes_q, Some(&tok)),
+        sc_get(&a, &pls_path, &pls_q, Some(&tok))
     );
 
     let tracks: Vec<Value> = likes_res

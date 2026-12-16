@@ -158,7 +158,7 @@ pub async fn auth_callback(State(a): State<Shared>, Query(q): Query<CallbackQuer
         })
         .await;
 
-    if let Some(mut guard) = a.sp_auth.lock().await.as_mut() {
+    if let Some(guard) = a.sp_auth.lock().await.as_mut() {
         guard.status = "authorized".into();
         guard.error = None;
     }
