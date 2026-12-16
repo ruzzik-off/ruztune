@@ -21,6 +21,7 @@ pub const YM_UA: &str = "Yandex-Music-API";
 pub const YM_CLIENT_HDR: &str = "YandexMusicAndroid/24023621";
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub struct YandexDeviceSession {
     pub device_code: String,
     pub user_code: String,
@@ -441,24 +442,25 @@ pub async fn connect(State(a): State<Shared>, Json(req): Json<YandexConnectReq>)
         "avatar": Value::Null
     });
 
-    a.update(|s| {
-        if !s["providers"].is_object() {
-            s["providers"] = json!({});
-        }
-        let refresh = s["providers"]["yandex"]["refreshToken"]
-            .as_str()
-            .unwrap_or("")
-            .to_owned();
-        s["providers"]["yandex"] = json!({
-            "token": tok,
-            "refreshToken": refresh,
-            "uid": uid,
-            "login": login,
-            "displayName": display_name,
-            "hasPlus": has_plus
-        });
-    })
-    .await?;
+    let _ = a
+        .update(|s| {
+            if !s["providers"].is_object() {
+                s["providers"] = json!({});
+            }
+            let refresh = s["providers"]["yandex"]["refreshToken"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned();
+            s["providers"]["yandex"] = json!({
+                "token": tok,
+                "refreshToken": refresh,
+                "uid": uid,
+                "login": login,
+                "displayName": display_name,
+                "hasPlus": has_plus
+            });
+        })
+        .await?;
 
     let likes_path = format!("/users/{uid}/likes/tracks");
     let pls_path = format!("/users/{uid}/playlists/list");

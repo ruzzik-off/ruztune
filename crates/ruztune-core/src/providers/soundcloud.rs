@@ -242,18 +242,19 @@ pub async fn connect(State(a): State<Shared>, Json(req): Json<ScConnectReq>) -> 
         "avatar": avatar
     });
 
-    a.update(|s| {
-        if !s["providers"].is_object() {
-            s["providers"] = json!({});
-        }
-        s["providers"]["soundcloud"] = json!({
-            "oauthToken": tok,
-            "userId": uid,
-            "username": username,
-            "avatar": avatar
-        });
-    })
-    .await?;
+    let _ = a
+        .update(|s| {
+            if !s["providers"].is_object() {
+                s["providers"] = json!({});
+            }
+            s["providers"]["soundcloud"] = json!({
+                "oauthToken": tok,
+                "userId": uid,
+                "username": username,
+                "avatar": avatar
+            });
+        })
+        .await?;
 
     let likes_path = format!("/users/{uid}/track_likes");
     let likes_q = [("limit", "200".to_owned())];

@@ -10,3 +10,6 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "debuginfo"
+
+[patch.crates-io]
+sysinfo = { path = "crates/sysinfo-compat" }

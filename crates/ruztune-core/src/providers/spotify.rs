@@ -355,19 +355,20 @@ pub async fn connect(State(a): State<Shared>) -> Api {
         "product": product
     });
 
-    a.update(|st| {
-        if !st["providers"].is_object() {
-            st["providers"] = json!({});
-        }
-        if !st["providers"]["spotify"].is_object() {
-            st["providers"]["spotify"] = json!({});
-        }
-        st["providers"]["spotify"]["userId"] = json!(uid);
-        st["providers"]["spotify"]["displayName"] = json!(display_name);
-        st["providers"]["spotify"]["avatar"] = json!(avatar);
-        st["providers"]["spotify"]["product"] = json!(product);
-    })
-    .await?;
+    let _ = a
+        .update(|st| {
+            if !st["providers"].is_object() {
+                st["providers"] = json!({});
+            }
+            if !st["providers"]["spotify"].is_object() {
+                st["providers"]["spotify"] = json!({});
+            }
+            st["providers"]["spotify"]["userId"] = json!(uid);
+            st["providers"]["spotify"]["displayName"] = json!(display_name);
+            st["providers"]["spotify"]["avatar"] = json!(avatar);
+            st["providers"]["spotify"]["product"] = json!(product);
+        })
+        .await?;
 
     let mut tracks = Vec::new();
     let mut total_count = 0u64;
