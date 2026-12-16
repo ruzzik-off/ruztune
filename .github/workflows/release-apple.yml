@@ -1,0 +1,124 @@
+name: Release Apple (macOS & iOS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag (e.g. v0.1.9)'
+        required: true
+        default: 'v0.1.9'
+        type: string
+      runner:
+        description: 'macOS runner label'
+        required: true
+        default: 'macos-15-intel'
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-14
+          - macos-latest
+
+permissions:
+  contents: write
+
+jobs:
+  apple:
+    runs-on: ${{ inputs.runner }}
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: '15.0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Install XcodeGen and Tauri CLI
+        run: |
+          set -euo pipefail
+          command -v xcodegen || brew install xcodegen
+          if [ "$(uname -m)" = "arm64" ]; then
+            cli_url="https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v2.13.0/cargo-tauri-aarch64-apple-darwin.zip"
+            cli_sha="222e3bf173cb79d80075dcabdc8df6c4def0776bdcd9229893cb410c64b635f4"
+          else
+            cli_url="https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v2.13.0/cargo-tauri-x86_64-apple-darwin.zip"
+            cli_sha="afc5a3ac0bf7f598048ac185bbd86a287eb38b565ab39794de2cd121a4f6626c"
+          fi
+          curl -fsSL --retry 3 -o cli.zip "$cli_url"
+          echo "$cli_sha  cli.zip" | shasum -a 256 -c -
+          mkdir -p "$HOME/.cargo/bin"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          unzip -jo cli.zip cargo-tauri -d "$HOME/.cargo/bin"
+          cargo tauri --version
+      - name: Build Universal macOS app (Apple Silicon + Intel)
+        run: |
+          set -euo pipefail
+          cargo tauri build --ci --target universal-apple-darwin --bundles app
+          app="target/universal-apple-darwin/release/bundle/macos/RuzTune.app"
+          test -d "$app"
+          lipo -archs "$app/Contents/MacOS/ruztune"
+          codesign --force --deep --sign - "$app"
+          ver="$(python3 -c "import json; print(json.load(open('src-tauri/tauri.conf.json'))['version'])")"
+          mkdir -p out-apple
+          stage="$RUNNER_TEMP/RuzTune-dmg"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          ditto "$app" "$stage/RuzTune.app"
+          ln -s /Applications "$stage/Applications"
+          hdiutil create -volname "RuzTune" -srcfolder "$stage" -ov -format UDZO "out-apple/RuzTune_${ver}_universal.dmg"
+          ditto -c -k --sequesterRsrc --keepParent "$app" "out-apple/RuzTune-macos-universal.zip"
+          ls -lh out-apple/
+      - name: Generate iOS device project
+        run: |
+          cargo tauri ios init --ci
+          cargo tauri icon src-tauri/icons/icon-mobile.png
+          ruby src-tauri/mobile/ios/overlay.rb
+          cd src-tauri/gen/apple
+          xcodegen generate
+      - name: Build iOS Rust static library
+        run: |
+          cargo rustc --locked --release --target aarch64-apple-ios -p ruztune --lib --crate-type staticlib
+          dest=src-tauri/gen/apple/Externals/arm64/release
+          mkdir -p "$dest"
+          cp target/aarch64-apple-ios/release/libruztune_lib.a "$dest/libapp.a"
+      - name: Build unsigned iPhone app
+        run: |
+          xcodebuild -project src-tauri/gen/apple/ruztune.xcodeproj -scheme ruztune_iOS \
+            -configuration release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" ARCHS=arm64 \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO build
+          mkdir -p Payload
+          ditto "$RUNNER_TEMP/DerivedData/Build/Products/release-iphoneos/RuzTune.app" Payload/RuzTune.app
+          zip -qry out-apple/RuzTune-ios-unsigned.ipa Payload
+      - name: Verify packaged iOS device binary and plist
+        run: |
+          test -s out-apple/RuzTune-ios-unsigned.ipa
+          unzip -q out-apple/RuzTune-ios-unsigned.ipa -d "$RUNNER_TEMP/verify"
+          cd "$RUNNER_TEMP/verify/Payload/RuzTune.app"
+          plutil -lint Info.plist
+          test "$(plutil -extract DTPlatformName raw Info.plist)" = iphoneos
+          test "$(plutil -extract UIBackgroundModes.0 raw Info.plist)" = audio
+          test "$(plutil -extract NSAppTransportSecurity.NSAllowsLocalNetworking raw Info.plist)" = true
+          exe="$(plutil -extract CFBundleExecutable raw Info.plist)"
+          lipo "$exe" -verify_arch arm64
+      - name: Upload macOS DMG/ZIP & iOS IPA to GitHub Release and update SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p sums
+          gh release download "$TAG" -p "SHA256SUMS.txt" -D sums || true
+          apple_sums="$(cd out-apple && shasum -a 256 *.dmg RuzTune-macos-universal.zip RuzTune-ios-unsigned.ipa)"
+          {
+            if [ -f sums/SHA256SUMS.txt ]; then
+              grep -Ev '(_universal\.dmg|RuzTune-macos-universal\.zip|RuzTune-ios-unsigned\.ipa)$' sums/SHA256SUMS.txt || true
+            fi
+            printf '%s\n' "$apple_sums"
+          } | sort -k2 > out-apple/SHA256SUMS.txt
+          gh release upload "$TAG" out-apple/*.dmg out-apple/RuzTune-macos-universal.zip out-apple/RuzTune-ios-unsigned.ipa out-apple/SHA256SUMS.txt --clobber
