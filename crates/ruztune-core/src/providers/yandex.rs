@@ -779,14 +779,10 @@ pub async fn new_releases_and_chart_internal(a: &App) -> Vec<Value> {
     }
     let mut out = Vec::new();
     let mut seen = HashSet::new();
+    let land_params = [("blocks", "chart,new-releases,personal-playlists".to_owned())];
     let (chart_res, land_res) = tokio::join!(
         ym_get(a, &tok, "/landing3/chart", &[]),
-        ym_get(
-            a,
-            &tok,
-            "/landing3",
-            &[("blocks", "chart,new-releases,personal-playlists".into())]
-        )
+        ym_get(a, &tok, "/landing3", &land_params)
     );
     if let Ok(ch) = chart_res {
         if let Some(arr) = ch["chart"]["tracks"].as_array() {
@@ -890,9 +886,11 @@ pub async fn discover_internal(
         let mut seen = HashSet::new();
         if let Some(first) = search_internal(a, query, 3).await.into_iter().next() {
             if let Some(nid) = first["nativeId"].as_str() {
+                let sim_path = format!("/tracks/{nid}/similar");
+                let track_station = format!("track:{nid}");
                 let (sim_res, rot_res) = tokio::join!(
-                    ym_get(a, &tok, &format!("/tracks/{nid}/similar"), &[]),
-                    rotor_tracks_internal(a, &format!("track:{nid}"), 3, seed_offset)
+                    ym_get(a, &tok, &sim_path, &[]),
+                    rotor_tracks_internal(a, &track_station, 3, seed_offset)
                 );
                 if let Ok(sim) = sim_res {
                     if let Some(arr) = sim["similarTracks"].as_array() {
