@@ -1870,6 +1870,35 @@ fn build_rich(
                 }
             }
         }
+        // If user library is small/empty, top up remaining slots up to 75 from fresh recs & new releases
+        if out.len() < SECTION_LIMIT && !fresh_day_pool.is_empty() {
+            let flen = fresh_day_pool.len();
+            for i in 0..flen {
+                if out.len() >= SECTION_LIMIT {
+                    break;
+                }
+                let idx = (offset * 17 + i) % flen;
+                let t = &fresh_day_pool[idx];
+                let k = norm_key(t);
+                if d_seen.insert(t["id"].clone()) && (k.is_empty() || d_keys.insert(k)) {
+                    out.push(t.clone());
+                }
+            }
+        }
+        if out.len() < SECTION_LIMIT && !new_unrelated.is_empty() {
+            let nlen = new_unrelated.len();
+            for i in 0..nlen {
+                if out.len() >= SECTION_LIMIT {
+                    break;
+                }
+                let idx = (offset * 19 + i) % nlen;
+                let t = &new_unrelated[idx];
+                let k = norm_key(t);
+                if d_seen.insert(t["id"].clone()) && (k.is_empty() || d_keys.insert(k)) {
+                    out.push(t.clone());
+                }
+            }
+        }
         sort_seeded(&mut out, match offset {
             0 => "day_ord_1",
             1 => "day_ord_2",
