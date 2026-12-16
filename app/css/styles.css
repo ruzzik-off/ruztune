@@ -2282,26 +2282,137 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { outline: non
   .ftab span { display: none; }
 }
 
-/* ===== v0.2.1 Multi-Source Real Service Logos, Hub & Unified Search ===== */
-.prov-logo {
-  display: inline-block;
-  object-fit: contain;
-  border-radius: 50%;
+/* ===== v0.2.1 Multi-Source Real Service Logos + Accent Tint Mode ===== */
+.prov-logo-box {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex-shrink: 0;
   vertical-align: middle;
+  border-radius: 50%;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: background-color 0.22s ease, box-shadow 0.22s ease;
+}
+.prov-logo-box.prov-vk {
+  border-radius: 26%;
+}
+.prov-logo-orig {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: contain;
   user-select: none;
   -webkit-user-drag: none;
 }
+.prov-logo-tinted {
+  display: none;
+  position: absolute;
+  inset: 0;
+  background-color: var(--accent);
+  -webkit-mask-size: 100% 100%;
+  mask-size: 100% 100%;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-position: center;
+  mask-position: center;
+  transition: background-color 0.22s ease;
+}
+.prov-logo-box.prov-vk .prov-logo-tinted {
+  -webkit-mask-image: url("/assets/providers/vk-mask.png");
+  mask-image: url("/assets/providers/vk-mask.png");
+}
+.prov-logo-box.prov-yandex .prov-logo-tinted {
+  -webkit-mask-image: url("/assets/providers/yandex-mask.png");
+  mask-image: url("/assets/providers/yandex-mask.png");
+}
+.prov-logo-box.prov-soundcloud .prov-logo-tinted {
+  -webkit-mask-image: url("/assets/providers/soundcloud-mask.png");
+  mask-image: url("/assets/providers/soundcloud-mask.png");
+}
+.prov-logo-box.prov-spotify .prov-logo-tinted {
+  -webkit-mask-image: url("/assets/providers/spotify-mask.png");
+  mask-image: url("/assets/providers/spotify-mask.png");
+}
+
+/* Accent-tinted mode toggled from Settings checkbox */
+[data-accent-logos="on"] .prov-logo-orig {
+  display: none;
+}
+[data-accent-logos="on"] .prov-logo-tinted {
+  display: block;
+  z-index: 1;
+}
+[data-accent-logos="on"] .prov-logo-box::before {
+  content: "";
+  position: absolute;
+  inset: 1px;
+  border-radius: inherit;
+  background-color: var(--text-on-accent);
+  z-index: 0;
+  transition: background-color 0.22s ease;
+}
+[data-accent-logos="on"] .prov-logo-box.prov-yandex::before {
+  inset: 0;
+  background-color: #14161a;
+  box-shadow: inset 0 0 0 1px rgba(var(--accent-rgb), 0.34);
+}
+
 .prov-logo-card {
-  border-radius: 11px;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
 }
+.prov-logo-card.prov-vk {
+  border-radius: 11px;
+}
 .prov-logo-hero {
-  border-radius: 15px;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
 }
-.sb-prov-logo {
+.prov-logo-hero.prov-vk {
+  border-radius: 15px;
+}
+.sb-prov-logo.prov-vk {
   border-radius: 5px;
+}
+
+/* Settings checkbox row for accent-colored logos */
+.accent-logos-row {
+  cursor: pointer;
+}
+.accent-logos-preview-pair {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+.ios-check-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  border: 1.5px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-on-accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+  padding: 0;
+  transition: background-color 0.18s ease, border-color 0.18s ease, transform 0.15s var(--ease-ios), box-shadow 0.18s ease;
+}
+.ios-check-btn svg {
+  width: 14px;
+  height: 14px;
+  stroke-width: 2.8;
+}
+.ios-check-btn.checked {
+  background: var(--accent);
+  border-color: var(--accent);
+  box-shadow: 0 0 12px var(--accent-glow);
+}
+.ios-check-btn:active {
+  transform: scale(0.92);
 }
 .src-logo-badge {
   display: inline-flex;

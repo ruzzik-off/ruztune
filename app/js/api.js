@@ -60,8 +60,8 @@ export const api = {
     jsonReq("/api/media/prefetch", { method: "POST", body: JSON.stringify({ url: url || "", cover: cover || "" }) }),
 
   // Multi-source Unified Search & Cross-Service Like Sync
-  unifiedSearch: (q, sources = ["vk", "yandex", "soundcloud", "spotify"]) =>
-    jsonReq("/api/search/unified", { method: "POST", body: JSON.stringify({ q, sources }) }),
+  unifiedSearch: (q, sources = ["vk", "yandex", "soundcloud", "spotify"], token = "") =>
+    jsonReq("/api/search/unified", { method: "POST", body: JSON.stringify({ q, query: q, sources, token }) }),
 
   syncLike: (track, liked) =>
     jsonReq("/api/sync/like", { method: "POST", body: JSON.stringify({ track, liked }) }),

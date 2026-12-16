@@ -2270,6 +2270,22 @@ mod provider {
         assert_eq!(v["tracks"][50]["id"], "vk_5_72");
         let v = post("search", json!({"q":"a + b"})).await;
         assert_eq!(v["tracks"][0]["title"], "Test");
+        // Verify /api/search/unified accepts BOTH "q" (frontend payload) and "query"
+        for key_name in ["q", "query"] {
+            let u = client
+                .post(format!("http://{}/api/search/unified", server.addr))
+                .json(&json!({ key_name: "a + b", "sources": ["vk"] }))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap();
+            assert_eq!(u["bySource"]["vk"], 1, "unified search failed for key {key_name}");
+            assert_eq!(u["tracks"][0]["title"], "Test");
+        }
         let args = json!({"audioId":22,"ownerId":5});
         assert_eq!(post("audio/add", args.clone()).await["newAudioId"], 23);
         assert_eq!(post("audio/delete", args).await["ok"], true);

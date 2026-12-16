@@ -468,7 +468,16 @@ async fn multi_source_endpoints_and_oauth_loopback() {
     let m = f.post("/api/mixes", json!({})).await;
     assert!(m["mixes"]["hero"].is_object());
     assert!(m["mixes"]["activeSources"].is_array());
-    for logo in ["vk", "yandex", "soundcloud", "spotify"] {
+    for logo in [
+        "vk",
+        "yandex",
+        "soundcloud",
+        "spotify",
+        "vk-mask",
+        "yandex-mask",
+        "soundcloud-mask",
+        "spotify-mask",
+    ] {
         let resp = f
             .client
             .get(f.url(&format!("/assets/providers/{logo}.png")))

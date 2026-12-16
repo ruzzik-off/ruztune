@@ -691,7 +691,7 @@ pub async fn search_internal(a: &App, query: &str, limit: usize) -> Vec<Value> {
         &[
             ("q", query.trim().to_owned()),
             ("type", "track".into()),
-            ("limit", limit.min(30).to_string()),
+            ("limit", limit.min(50).to_string()),
         ],
     )
     .await

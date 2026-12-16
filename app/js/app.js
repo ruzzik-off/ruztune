@@ -33,6 +33,7 @@ const DEFAULT_SETTINGS = {
   theme: "dark", // "dark" | "amoled" | "light"
   accent: "#A3E635",
   dynamicAccent: false,
+  accentLogos: false,
   blur: 28,
   density: "normal",
   overlayEnabled: false,
@@ -558,6 +559,7 @@ function applyThemeTokens() {
   const { r, g, b } = hexToRgb(accent);
   root.setAttribute("data-theme", effTheme);
   root.setAttribute("data-density", density === "compact" ? "compact" : "normal");
+  root.setAttribute("data-accent-logos", state.settings.accentLogos ? "on" : "off");
   const metaTheme = document.querySelector('meta[name="theme-color"]');
   if (metaTheme) {
     metaTheme.setAttribute("content", effTheme === "light" ? "#EDF0F5" : effTheme === "amoled" ? "#000000" : "#0A0B0D");
@@ -814,7 +816,7 @@ function renderProviderLogo(source, size = 18, extraCls = "") {
   const src = PROVIDER_LOGOS[source];
   if (!src) return "";
   const label = getSourceLabel(source);
-  return `<img class="prov-logo ${extraCls}" src="${src}" alt="${escapeHtml(label)}" title="${escapeHtml(label)}" style="width:${size}px;height:${size}px" loading="lazy" draggable="false" />`;
+  return `<span class="prov-logo-box prov-${source} ${extraCls}" style="width:${size}px;height:${size}px" title="${escapeHtml(label)}"><img class="prov-logo-orig" src="${src}" alt="${escapeHtml(label)}" loading="lazy" draggable="false" /><span class="prov-logo-tinted" aria-hidden="true"></span></span>`;
 }
 
 function getSourceBadgeHtml(source) {
@@ -2550,15 +2552,15 @@ function getPartitionedSearchTracks() {
   if (!q) return { owned: [], fresh: [], combined: [] };
 
   const activeSources = new Set(state.searchSources);
-  const owned = [];
+  const ownedPrimary = [];
+  const ownedOther = [];
   const ownedIds = new Set();
   const ownedKeys = new Set();
   const normKey = (t) => `${(t.artist || "").trim().toLowerCase()}|${(t.title || "").trim().toLowerCase()}`;
 
-  // 1. First: user's already added tracks across all connected libraries + local folder
+  // 1. First: user's already added tracks across the entire library (prioritizing selected sources + local)
   for (const t of getAllLibraryTracks()) {
     const src = t.source || "local";
-    if (src !== "local" && activeSources.size > 0 && !activeSources.has(src)) continue;
     if (
       (t.title || "").toLowerCase().includes(q) ||
       (t.artist || "").toLowerCase().includes(q) ||
@@ -2566,23 +2568,29 @@ function getPartitionedSearchTracks() {
     ) {
       if (!ownedIds.has(t.id)) {
         ownedIds.add(t.id);
-        ownedKeys.add(normKey(t));
-        owned.push(t);
+        const k = normKey(t);
+        if (k && k !== "|") ownedKeys.add(k);
+        if (src === "local" || activeSources.size === 0 || activeSources.has(src)) {
+          ownedPrimary.push(t);
+        } else {
+          ownedOther.push(t);
+        }
       }
     }
   }
+  const owned = [...ownedPrimary, ...ownedOther];
 
-  // 2. Second: unified global search results across selected sources
+  // 2. Second: unified global search results strictly from selected platform(s)
   const fresh = [];
   const freshIds = new Set();
   for (const t of state.vkSearchResults) {
     if (activeSources.size > 0 && t.source && !activeSources.has(t.source)) continue;
     const k = normKey(t);
-    const inMine = ownedIds.has(t.id) || ownedKeys.has(k) || Boolean(findInProviderLibrary(t));
+    const inMine = ownedIds.has(t.id) || (k && k !== "|" && ownedKeys.has(k)) || Boolean(findInProviderLibrary(t));
     if (inMine) {
-      if (!ownedIds.has(t.id) && !ownedKeys.has(k)) {
+      if (!ownedIds.has(t.id) && !(k && k !== "|" && ownedKeys.has(k))) {
         ownedIds.add(t.id);
-        ownedKeys.add(k);
+        if (k && k !== "|") ownedKeys.add(k);
         owned.push(t);
       }
     } else if (!freshIds.has(t.id)) {
@@ -2598,10 +2606,24 @@ function getCombinedSearchTracks() {
   return getPartitionedSearchTracks().combined;
 }
 
+function getSearchTargetLabel() {
+  const active = state.searchSources || [];
+  if (active.length === 1) {
+    const id = active[0];
+    if (id === "vk") return "Найдено в VK Музыке";
+    if (id === "yandex") return "Найдено в Яндекс Музыке";
+    if (id === "soundcloud") return "Найдено в SoundCloud";
+    if (id === "spotify") return "Найдено в Spotify";
+  }
+  return "Найдено на площадках";
+}
+
 function renderSearchResultsHtml() {
   const q = state.searchQuery.trim();
   const { owned, fresh, combined } = getPartitionedSearchTracks();
-  const connectedCount = getConnectedSources().length;
+  const connected = new Set(getConnectedSources());
+  const active = state.searchSources || [];
+  const missingAuth = active.filter((id) => id !== "soundcloud" && !connected.has(id));
   if (!q) {
     return `
       <div class="empty-state">
@@ -2609,17 +2631,27 @@ function renderSearchResultsHtml() {
         <div class="empty-title">Единый поиск по всем сервисам</div>
         <p class="empty-desc">
           ${
-            connectedCount > 0
-              ? "Сначала показываются треки из вашей медиатеки, а ниже — результаты из VK, Яндекс Музыки, SoundCloud и Spotify."
+            connected.size > 0
+              ? "Сначала показываются треки из вашей медиатеки, а ниже — результаты поиска на выбранных площадках."
               : "Поиск по SoundCloud работает сразу без входа. Подключите VK, Яндекс Музыку или Spotify для поиска по всем сервисам."
           }
         </p>
-        ${connectedCount === 0 ? `<button class="btn-lime" id="searchVkBtn">${SVG.link}<span>Подключить сервисы</span></button>` : ""}
+        ${connected.size === 0 ? `<button class="btn-lime" id="searchVkBtn">${SVG.link}<span>Подключить сервисы</span></button>` : ""}
       </div>
     `;
   }
   if (combined.length === 0) {
-    return `<div class="empty-state"><div class="empty-title">${state.vkSearching ? "Ищем по сервисам..." : "Ничего не найдено"}</div><p class="empty-desc">Попробуйте другой запрос или включите дополнительные источники выше.</p></div>`;
+    return `
+      <div class="empty-state">
+        <div class="empty-title">${state.vkSearching ? "Ищем на выбранных площадках..." : "Ничего не найдено"}</div>
+        <p class="empty-desc">${
+          !state.vkSearching && missingAuth.length > 0 && missingAuth.length === active.length
+            ? "Подключите выбранный сервис, чтобы искать по его каталогу."
+            : "Попробуйте другой запрос или выберите дополнительные площадки выше."
+        }</p>
+        ${!state.vkSearching && missingAuth.length > 0 ? `<button class="btn-lime" id="searchVkBtn" style="margin-top:8px">${SVG.link}<span>Подключить сервисы</span></button>` : ""}
+      </div>
+    `;
   }
   let html = "";
   if (owned.length > 0) {
@@ -2634,16 +2666,23 @@ function renderSearchResultsHtml() {
   if (fresh.length > 0) {
     html += `
       <div class="search-group-hdr" style="${owned.length > 0 ? "margin-top:14px" : ""}">
-        <span class="search-group-title">Найдено в сервисах</span>
-        <span class="search-group-pill">Новое · ${fresh.length}</span>
+        <span class="search-group-title">${escapeHtml(getSearchTargetLabel())}</span>
+        <span class="search-group-pill">На площадках · ${fresh.length}</span>
       </div>
       ${renderTrackRowsHtml(fresh, { allowDelete: false })}
     `;
   } else if (state.vkSearching) {
     html += `
       <div class="search-group-hdr" style="margin-top:12px">
-        <span class="search-group-title" style="color:var(--text-secondary)">Ищем треки в подключённых сервисах...</span>
+        <span class="search-group-title" style="color:var(--text-secondary)">Ищем треки на выбранных площадках...</span>
         ${renderEqWaves(true)}
+      </div>
+    `;
+  } else if (missingAuth.length > 0 && missingAuth.length === active.length) {
+    html += `
+      <div class="search-group-hdr" style="margin-top:14px">
+        <span class="search-group-title" style="color:var(--text-secondary)">Для поиска на выбранной площадке войдите в аккаунт</span>
+        <button class="btn-glass" id="searchVkBtn" type="button" style="padding:5px 12px;font-size:11.5px;min-height:30px">${SVG.link}<span>Подключить</span></button>
       </div>
     `;
   }
@@ -2721,11 +2760,11 @@ async function performMusicSearch(q) {
     updateSearchResultsInPlace();
     return;
   }
-  const activeSources = state.searchSources.length > 0 ? state.searchSources : ["soundcloud"];
+  const activeSources = state.searchSources.length > 0 ? state.searchSources : ["vk", "yandex", "soundcloud", "spotify"];
   state.vkSearching = true;
   updateSearchResultsInPlace();
   try {
-    const res = await api.unifiedSearch(q, activeSources);
+    const res = await api.unifiedSearch(q, activeSources, state.vkToken || "");
     if (reqId !== searchReqSeq) return;
     state.vkSearchResults = res.tracks || [];
   } catch (err) {
@@ -3786,6 +3825,17 @@ function renderSettingsView(animate = true) {
                   </div>
                 </div>
                 <button class="ios-switch ${s.dynamicAccent ? "on" : ""}" id="toggleDynamicAccentBtn" type="button"><span class="ios-switch-knob"></span></button>
+              </div>
+
+              <div class="dynamic-accent-row accent-logos-row ${s.accentLogos ? "active" : ""}" id="accentLogosRow">
+                <div style="display:flex;align-items:center;gap:10px;min-width:0">
+                  <span class="accent-logos-preview-pair" aria-hidden="true">${renderProviderLogo("vk", 16)}${renderProviderLogo("yandex", 16)}</span>
+                  <div style="display:flex;flex-direction:column;gap:1px">
+                    <span style="font-size:12.5px;font-weight:600">Логотипы сервисов в акцентном цвете</span>
+                    <span style="font-size:11px;color:var(--text-muted)">Перекрашивает иконки VK, Яндекс, SoundCloud и Spotify в контрастный цвет акцента</span>
+                  </div>
+                </div>
+                <button class="ios-check-btn ${s.accentLogos ? "checked" : ""}" id="toggleAccentLogosBtn" type="button" role="checkbox" aria-checked="${s.accentLogos ? "true" : "false"}" aria-label="Логотипы сервисов в акцентном цвете">${s.accentLogos ? SVG.check : ""}</button>
               </div>
             </div>
 
@@ -6075,7 +6125,19 @@ function bindTopBarEvents() {
         updateSearchResultsInPlace();
       }
       clearTimeout(vkSearchTimer);
-      vkSearchTimer = setTimeout(() => performMusicSearch(val), 360);
+      vkSearchTimer = setTimeout(() => performMusicSearch(val), 320);
+    });
+    gSearch.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        clearTimeout(vkSearchTimer);
+        const val = gSearch.value;
+        state.searchQuery = val;
+        if (state.tab !== "search") {
+          state.tab = "search";
+          renderApp(false);
+        }
+        performMusicSearch(val);
+      }
     });
   }
   topSlot.querySelector("#clearGlobalSearchBtn")?.addEventListener("click", () => {
@@ -6608,8 +6670,18 @@ function bindViewEvents(viewSlot) {
       if (gInp && gInp.value !== val) gInp.value = val;
       updateSearchResultsInPlace();
       clearTimeout(vkSearchTimer);
-      vkSearchTimer = setTimeout(() => performMusicSearch(val), 360);
+      vkSearchTimer = setTimeout(() => performMusicSearch(val), 320);
     });
+    mSearch.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        clearTimeout(vkSearchTimer);
+        performMusicSearch(mSearch.value);
+        if (mobileLayout()) mSearch.blur();
+      }
+    });
+    if (state.searchQuery.trim() && state.vkSearchResults.length === 0 && !state.vkSearching) {
+      performMusicSearch(state.searchQuery);
+    }
   }
   viewSlot.querySelector("#clearMusicSearchBtn")?.addEventListener("click", () => {
     state.searchQuery = "";
@@ -7026,6 +7098,21 @@ function bindViewEvents(viewSlot) {
         ? "Акцентный цвет теперь подстраивается под обложку играющего трека"
         : "Динамический цвет обложки выключен"
     );
+  });
+  const toggleAccentLogos = () => {
+    state.settings.accentLogos = !state.settings.accentLogos;
+    applyThemeTokens();
+    persistSettings(true);
+    renderApp(false);
+    showToast(
+      state.settings.accentLogos
+        ? "Логотипы сервисов перекрашены в акцентный цвет"
+        : "Возвращены оригинальные цвета логотипов"
+    );
+  };
+  viewSlot.querySelector("#accentLogosRow")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleAccentLogos();
   });
   viewSlot.querySelector("#hexTriggerBtn")?.addEventListener("click", (e) => {
     e.stopPropagation();

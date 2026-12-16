@@ -249,8 +249,10 @@ pub async fn resolve_cross_source(
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UnifiedSearchReq {
+    #[serde(alias = "q")]
     pub query: String,
     pub sources: Vec<String>,
+    pub token: String,
 }
 
 pub async fn unified_search(State(a): State<Shared>, Json(req): Json<UnifiedSearchReq>) -> Api {
@@ -267,7 +269,7 @@ pub async fn unified_search(State(a): State<Shared>, Json(req): Json<UnifiedSear
         req.sources.into_iter().map(|s| s.to_lowercase()).collect()
     };
 
-    let (vk_token, has_ym, has_sp) = {
+    let (saved_vk_token, has_ym, has_sp) = {
         let s = a.state.lock().await;
         (
             s["vkToken"].as_str().unwrap_or("").to_owned(),
@@ -275,16 +277,25 @@ pub async fn unified_search(State(a): State<Shared>, Json(req): Json<UnifiedSear
                 .as_str()
                 .unwrap_or("")
                 .is_empty(),
-            !s["providers"]["spotify"]["accessToken"]
+            !s["providers"]["spotify"]["refreshToken"]
                 .as_str()
                 .unwrap_or("")
-                .is_empty(),
+                .is_empty()
+                || !s["providers"]["spotify"]["accessToken"]
+                    .as_str()
+                    .unwrap_or("")
+                    .is_empty(),
         )
+    };
+    let vk_token = if !saved_vk_token.is_empty() {
+        saved_vk_token
+    } else {
+        req.token.trim().to_owned()
     };
 
     let vk_fut = async {
         if wanted.contains("vk") && !vk_token.is_empty() {
-            tokio::time::timeout(Duration::from_secs(6), vk::search_raw(&a, &vk_token, q, 30))
+            tokio::time::timeout(Duration::from_secs(10), vk::search_raw(&a, &vk_token, q, 60))
                 .await
                 .ok()
                 .and_then(Result::ok)
@@ -295,7 +306,7 @@ pub async fn unified_search(State(a): State<Shared>, Json(req): Json<UnifiedSear
     };
     let ym_fut = async {
         if wanted.contains("yandex") && has_ym {
-            tokio::time::timeout(Duration::from_secs(6), yandex::search_internal(&a, q, 25))
+            tokio::time::timeout(Duration::from_secs(10), yandex::search_internal(&a, q, 35))
                 .await
                 .unwrap_or_default()
         } else {
@@ -305,8 +316,8 @@ pub async fn unified_search(State(a): State<Shared>, Json(req): Json<UnifiedSear
     let sc_fut = async {
         if wanted.contains("soundcloud") {
             tokio::time::timeout(
-                Duration::from_secs(6),
-                soundcloud::search_internal(&a, q, 25),
+                Duration::from_secs(10),
+                soundcloud::search_internal(&a, q, 35),
             )
             .await
             .unwrap_or_default()
@@ -316,7 +327,7 @@ pub async fn unified_search(State(a): State<Shared>, Json(req): Json<UnifiedSear
     };
     let sp_fut = async {
         if wanted.contains("spotify") && has_sp {
-            tokio::time::timeout(Duration::from_secs(6), spotify::search_internal(&a, q, 25))
+            tokio::time::timeout(Duration::from_secs(10), spotify::search_internal(&a, q, 35))
                 .await
                 .unwrap_or_default()
         } else {
@@ -330,10 +341,13 @@ pub async fn unified_search(State(a): State<Shared>, Json(req): Json<UnifiedSear
     let lists = [&vk_res, &ym_res, &sp_res, &sc_res];
     let max_len = lists.iter().map(|l| l.len()).max().unwrap_or(0);
     let mut combined = Vec::with_capacity(vk_res.len() + ym_res.len() + sp_res.len() + sc_res.len());
+    let mut seen_ids = HashSet::new();
     for i in 0..max_len {
         for list in &lists {
             if let Some(item) = list.get(i) {
-                combined.push(item.clone());
+                if seen_ids.insert(item["id"].clone()) {
+                    combined.push(item.clone());
+                }
             }
         }
     }
