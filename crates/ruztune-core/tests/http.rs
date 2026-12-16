@@ -29,6 +29,9 @@ impl PlatformBridge for Bridge {
     fn open_vk_login(&self) {
         self.push("vk-login")
     }
+    fn open_provider_login(&self, provider: &str, _url: &str) {
+        self.push(&format!("provider-login:{provider}"))
+    }
 }
 struct Fixture {
     dir: tempfile::TempDir,
@@ -406,4 +409,58 @@ async fn rejects_invalid_inputs() {
         .unwrap();
     assert_eq!(r.status(), 400);
     assert_eq!(f.post("/api/vk/disconnect", json!({})).await["ok"], true);
+}
+
+#[tokio::test]
+async fn multi_source_endpoints_and_oauth_loopback() {
+    let f = Fixture::new().await;
+    let s = f.get("/api/state").await;
+    assert!(s["state"]["providers"].is_object());
+
+    // Empty unified search and sync-like with zero connected providers succeed cleanly
+    let search = f
+        .post("/api/search/unified", json!({"q": "   ", "sources": ["vk", "yandex", "soundcloud", "spotify"]}))
+        .await;
+    assert_eq!(search["tracks"], json!([]));
+
+    let synced = f
+        .post(
+            "/api/sync/like",
+            json!({"track": {"source": "vk", "artist": "M83", "title": "Midnight City"}, "liked": true}),
+        )
+        .await;
+    assert_eq!(synced["ok"], true);
+    assert_eq!(synced["synced"], json!([]));
+
+    // Spotify PKCE start invokes native bridge and loopback /login accepts Origin: null
+    let sp_start = f.post("/api/spotify/auth/start", json!({})).await;
+    assert_eq!(sp_start["ok"], true);
+    let auth_url = sp_start["authUrl"].as_str().unwrap();
+    assert!(auth_url.starts_with("https://accounts.spotify.com/authorize?"));
+    assert!(auth_url.contains("code_challenge_method=S256"));
+    assert!(f
+        .bridge
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| e == "provider-login:spotify"));
+
+    let cb = f
+        .client
+        .get(f.url("/login"))
+        .query(&[("error", "access_denied")])
+        .header("Origin", "null")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cb.status(), StatusCode::OK);
+    assert!(cb.text().await.unwrap().contains("Spotify"));
+
+    assert_eq!(f.post("/api/spotify/auth/cancel", json!({})).await["ok"], true);
+    assert_eq!(f.post("/api/spotify/auth/poll", json!({})).await["status"], "idle");
+    assert_eq!(f.post("/api/yandex/auth/cancel", json!({})).await["ok"], true);
+    assert_eq!(f.post("/api/yandex/disconnect", json!({})).await["ok"], true);
+    assert_eq!(f.post("/api/soundcloud/disconnect", json!({})).await["ok"], true);
+    assert_eq!(f.post("/api/spotify/disconnect", json!({})).await["ok"], true);
 }

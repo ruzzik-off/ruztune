@@ -1,0 +1,584 @@
+use super::super::*;
+use std::collections::HashMap;
+
+pub const SC_API: &str = "https://api-v2.soundcloud.com";
+pub const SC_WEB: &str = "https://soundcloud.com";
+pub const SC_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+
+static SC_CLIENT_ID: std::sync::OnceLock<std::sync::Mutex<Option<(String, Instant)>>> =
+    std::sync::OnceLock::new();
+
+#[derive(Clone)]
+struct ScCachedStream {
+    url: String,
+    expires_at: Instant,
+}
+
+static SC_STREAM_CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, ScCachedStream>>> =
+    std::sync::OnceLock::new();
+
+fn sc_stream_cache() -> &'static std::sync::Mutex<HashMap<String, ScCachedStream>> {
+    SC_STREAM_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Extract SoundCloud public web `client_id` from a JS asset bundle.
+pub fn extract_client_id_from_js(js: &str) -> Option<String> {
+    for needle in ["client_id:\"", "client_id=\"", "client_id:'", "client_id="] {
+        let mut rest = js;
+        while let Some((_, tail)) = rest.split_once(needle) {
+            let candidate: String = tail
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .collect();
+            if (20..=48).contains(&candidate.len()) {
+                return Some(candidate);
+            }
+            rest = tail;
+        }
+    }
+    None
+}
+
+fn extract_asset_script_urls(html: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut rest = html;
+    while let Some((_, tail)) = rest.split_once("https://a-v2.sndcdn.com/assets/") {
+        let end = tail
+            .find(['"', '\'', ' ', '>', '<'])
+            .unwrap_or(tail.len());
+        let file = &tail[..end];
+        if file.ends_with(".js") {
+            urls.push(format!("https://a-v2.sndcdn.com/assets/{file}"));
+        }
+        rest = &tail[end..];
+    }
+    urls
+}
+
+pub async fn get_client_id(a: &App, force_refresh: bool) -> Api<String> {
+    let cache = SC_CLIENT_ID.get_or_init(|| std::sync::Mutex::new(None));
+    let now = Instant::now();
+    if !force_refresh {
+        if let Ok(guard) = cache.lock() {
+            if let Some((cid, ts)) = guard.as_ref() {
+                if now.duration_since(*ts) < Duration::from_secs(12 * 3600) {
+                    return Ok(cid.clone());
+                }
+            }
+        }
+    }
+    let html = a
+        .client
+        .get(SC_WEB)
+        .header(header::USER_AGENT, SC_UA)
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    let mut scripts = extract_asset_script_urls(&html);
+    scripts.reverse();
+    for script_url in scripts.into_iter().take(6) {
+        if let Ok(res) = a
+            .client
+            .get(&script_url)
+            .header(header::USER_AGENT, SC_UA)
+            .send()
+            .await
+        {
+            if let Ok(js) = res.text().await {
+                if let Some(cid) = extract_client_id_from_js(&js) {
+                    if let Ok(mut guard) = cache.lock() {
+                        *guard = Some((cid.clone(), Instant::now()));
+                    }
+                    return Ok(cid);
+                }
+            }
+        }
+    }
+    Err(bad("Не удалось инициализировать SoundCloud"))
+}
+
+async fn get_saved_oauth(a: &App) -> (String, i64) {
+    let s = a.state.lock().await;
+    let sc = &s["providers"]["soundcloud"];
+    (
+        sc["oauthToken"].as_str().unwrap_or("").to_owned(),
+        sc["userId"].as_i64().unwrap_or(0),
+    )
+}
+
+async fn sc_get(
+    a: &App,
+    path: &str,
+    query: &[(&str, String)],
+    oauth_token: Option<&str>,
+) -> Api<Value> {
+    for attempt in 0..2 {
+        let cid = get_client_id(a, attempt == 1).await?;
+        let mut req = a
+            .client
+            .get(format!("{SC_API}{path}"))
+            .header(header::USER_AGENT, SC_UA)
+            .header(header::ACCEPT, "application/json")
+            .query(&[("client_id", cid.as_str())])
+            .query(query);
+        if let Some(tok) = oauth_token.filter(|t| !t.is_empty()) {
+            req = req.header(header::AUTHORIZATION, format!("OAuth {tok}"));
+        }
+        let res = req.send().await?;
+        if res.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
+            continue;
+        }
+        let status = res.status();
+        let val = res.json::<Value>().await.unwrap_or_else(|_| json!({}));
+        if !status.is_success() {
+            return Err(Error(
+                if status.is_client_error() {
+                    status
+                } else {
+                    StatusCode::BAD_GATEWAY
+                },
+                "Ошибка SoundCloud".into(),
+            ));
+        }
+        return Ok(val);
+    }
+    Err(bad("Ошибка авторизации SoundCloud"))
+}
+
+fn cover_from_track(t: &Value) -> Value {
+    let raw = t["artwork_url"]
+        .as_str()
+        .or_else(|| t["user"]["avatar_url"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match raw {
+        Some(u) => json!(u.replace("-large.", "-t500x500.")),
+        None => Value::Null,
+    }
+}
+
+fn normalize_track(t: &Value) -> Option<Value> {
+    let id = t["id"].as_i64()?;
+    let title = t["title"].as_str().unwrap_or("").trim();
+    if title.is_empty() {
+        return None;
+    }
+    let artist = t["publisher_metadata"]["artist"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| t["user"]["username"].as_str())
+        .unwrap_or("SoundCloud")
+        .trim();
+    let duration_ms = t["duration"].as_u64().unwrap_or(0);
+    let policy = t["policy"].as_str().unwrap_or("");
+    let streamable = t["streamable"].as_bool().unwrap_or(true) && policy != "BLOCK";
+    let is_preview = policy == "SNIP";
+    let has_transcodings = t["media"]["transcodings"]
+        .as_array()
+        .is_some_and(|arr| !arr.is_empty());
+    let playable = streamable && has_transcodings;
+    let id_str = id.to_string();
+    let url = if playable {
+        format!("/api/soundcloud/stream?id={}", library::encode(&id_str))
+    } else {
+        String::new()
+    };
+    Some(json!({
+        "id": format!("sc_{id}"),
+        "source": "soundcloud",
+        "nativeId": id_str,
+        "artist": artist,
+        "title": title,
+        "album": t["genre"].as_str().filter(|s| !s.is_empty()).unwrap_or("SoundCloud"),
+        "cover": cover_from_track(t),
+        "duration": duration_ms / 1000,
+        "url": url,
+        "rawUrl": "",
+        "canDownload": playable && !is_preview,
+        "isPreviewOnly": is_preview
+    }))
+}
+
+pub async fn auth_login(State(a): State<Shared>) -> Api {
+    let url = "https://soundcloud.com/signin";
+    a.bridge.open_provider_login("soundcloud", url);
+    Ok(Json(json!({ "ok": true, "url": url })))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ScConnectReq {
+    pub oauth_token: String,
+}
+
+pub async fn connect(State(a): State<Shared>, Json(req): Json<ScConnectReq>) -> Api {
+    let saved = get_saved_oauth(&a).await.0;
+    let tok = if !req.oauth_token.trim().is_empty() {
+        req.oauth_token.trim().to_owned()
+    } else {
+        saved
+    };
+    if tok.is_empty() {
+        return Err(bad("Сначала войдите в аккаунт SoundCloud"));
+    }
+    let me = sc_get(&a, "/me", &[], Some(&tok)).await?;
+    let uid = me["id"]
+        .as_i64()
+        .ok_or_else(|| bad("Не удалось загрузить профиль SoundCloud"))?;
+    let username = me["full_name"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| me["username"].as_str())
+        .unwrap_or("SoundCloud")
+        .trim()
+        .to_owned();
+    let avatar = me["avatar_url"].as_str().map(|s| s.replace("-large.", "-t200x200."));
+
+    let user = json!({
+        "id": uid,
+        "username": username,
+        "avatar": avatar
+    });
+
+    a.update(|s| {
+        if !s["providers"].is_object() {
+            s["providers"] = json!({});
+        }
+        s["providers"]["soundcloud"] = json!({
+            "oauthToken": tok,
+            "userId": uid,
+            "username": username,
+            "avatar": avatar
+        });
+    })
+    .await?;
+
+    let (likes_res, pls_res) = tokio::join!(
+        sc_get(
+            &a,
+            &format!("/users/{uid}/track_likes"),
+            &[("limit", "200".into())],
+            Some(&tok)
+        ),
+        sc_get(
+            &a,
+            &format!("/users/{uid}/playlists_without_albums"),
+            &[("limit", "100".into())],
+            Some(&tok)
+        )
+    );
+
+    let tracks: Vec<Value> = likes_res
+        .ok()
+        .and_then(|v| v["collection"].as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|item| item.get("track").and_then(normalize_track))
+        .collect();
+
+    let playlists: Vec<Value> = pls_res
+        .ok()
+        .and_then(|v| v["collection"].as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|p| {
+            let pid = p["id"].as_i64()?;
+            let title = p["title"].as_str().unwrap_or("Плейлист").to_owned();
+            let count = p["track_count"].as_u64().unwrap_or(0);
+            let cover = cover_from_track(&p);
+            Some(json!({
+                "id": format!("scpl_{pid}"),
+                "source": "soundcloud",
+                "scPlaylistId": pid,
+                "title": title,
+                "count": count,
+                "cover": cover
+            }))
+        })
+        .collect();
+
+    Ok(Json(json!({
+        "ok": true,
+        "user": user,
+        "tracks": tracks,
+        "totalCount": tracks.len(),
+        "playlists": playlists
+    })))
+}
+
+pub async fn disconnect(State(a): State<Shared>) -> Api {
+    a.bridge.clear_provider_session("soundcloud");
+    a.update(|s| {
+        if let Some(obj) = s["providers"].as_object_mut() {
+            obj.remove("soundcloud");
+        }
+    })
+    .await
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ScPlReq {
+    pub playlist_id: i64,
+}
+
+pub async fn playlist_tracks(State(a): State<Shared>, Json(req): Json<ScPlReq>) -> Api {
+    let (tok, _) = get_saved_oauth(&a).await;
+    let pl = sc_get(
+        &a,
+        &format!("/playlists/{}", req.playlist_id),
+        &[],
+        if tok.is_empty() { None } else { Some(&tok) },
+    )
+    .await?;
+    let mut tracks = Vec::new();
+    let mut stub_ids = Vec::new();
+    if let Some(arr) = pl["tracks"].as_array() {
+        for item in arr {
+            if let Some(t) = normalize_track(item) {
+                tracks.push(t);
+            } else if let Some(id) = item["id"].as_i64() {
+                stub_ids.push(id.to_string());
+            }
+        }
+    }
+    for chunk in stub_ids.chunks(50) {
+        if let Ok(hydrated) = sc_get(
+            &a,
+            "/tracks",
+            &[("ids", chunk.join(","))],
+            if tok.is_empty() { None } else { Some(&tok) },
+        )
+        .await
+        {
+            if let Some(arr) = hydrated.as_array() {
+                for item in arr {
+                    if let Some(t) = normalize_track(item) {
+                        tracks.push(t);
+                    }
+                }
+            }
+        }
+    }
+    Ok(Json(json!({ "ok": true, "tracks": tracks })))
+}
+
+pub async fn search_internal(a: &App, query: &str, limit: usize) -> Vec<Value> {
+    if query.trim().is_empty() {
+        return vec![];
+    }
+    let (tok, _) = get_saved_oauth(a).await;
+    let Ok(res) = sc_get(
+        a,
+        "/search/tracks",
+        &[
+            ("q", query.trim().to_owned()),
+            ("limit", limit.min(50).to_string()),
+        ],
+        if tok.is_empty() { None } else { Some(&tok) },
+    )
+    .await
+    else {
+        return vec![];
+    };
+    res["collection"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(normalize_track).take(limit).collect())
+        .unwrap_or_default()
+}
+
+pub async fn charts(State(a): State<Shared>) -> Api {
+    let (tok, _) = get_saved_oauth(&a).await;
+    let auth = if tok.is_empty() { None } else { Some(tok.as_str()) };
+    if let Ok(res) = sc_get(
+        &a,
+        "/charts",
+        &[
+            ("kind", "trending".into()),
+            ("genre", "soundcloud:genres:all-music".into()),
+            ("limit", "30".into()),
+        ],
+        auth,
+    )
+    .await
+    {
+        let tracks: Vec<Value> = res["collection"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.get("track").and_then(normalize_track))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !tracks.is_empty() {
+            return Ok(Json(json!({ "ok": true, "tracks": tracks })));
+        }
+    }
+    let fallback = search_internal(&a, "phonk electronic remix 2026", 25).await;
+    Ok(Json(json!({ "ok": true, "tracks": fallback })))
+}
+
+pub async fn like_internal(a: &App, track_id: &str, liked: bool) -> bool {
+    let (tok, uid) = get_saved_oauth(a).await;
+    if tok.is_empty() || uid <= 0 || track_id.trim().is_empty() {
+        return false;
+    }
+    let Ok(cid) = get_client_id(a, false).await else {
+        return false;
+    };
+    let url = format!("{SC_API}/users/{uid}/track_likes/{}", track_id.trim());
+    let req = if liked {
+        a.client.put(&url)
+    } else {
+        a.client.delete(&url)
+    };
+    req.header(header::USER_AGENT, SC_UA)
+        .header(header::AUTHORIZATION, format!("OAuth {tok}"))
+        .query(&[("client_id", cid.as_str())])
+        .send()
+        .await
+        .is_ok_and(|r| r.status().is_success())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ScTrackReq {
+    pub track_id: String,
+}
+
+pub async fn modify_like(
+    State(a): State<Shared>,
+    Path(action): Path<String>,
+    Json(req): Json<ScTrackReq>,
+) -> Api {
+    let liked = match action.as_str() {
+        "add" => true,
+        "delete" | "remove" => false,
+        _ => return Err(bad("Unknown action")),
+    };
+    if !like_internal(&a, &req.track_id, liked).await {
+        return Err(bad("Не удалось обновить лайки SoundCloud"));
+    }
+    Ok(ok())
+}
+
+async fn resolve_cdn_url(a: &App, track_id: &str) -> Api<String> {
+    let clean = track_id.trim();
+    if clean.is_empty() {
+        return Err(bad("Invalid SoundCloud track id"));
+    }
+    let now = Instant::now();
+    if let Ok(map) = sc_stream_cache().lock() {
+        if let Some(hit) = map.get(clean) {
+            if now < hit.expires_at {
+                return Ok(hit.url.clone());
+            }
+        }
+    }
+    let (tok, _) = get_saved_oauth(a).await;
+    let auth = if tok.is_empty() { None } else { Some(tok.as_str()) };
+    let track = sc_get(a, &format!("/tracks/{clean}"), &[], auth).await?;
+    let transcodings = track["media"]["transcodings"]
+        .as_array()
+        .ok_or_else(|| bad("У трека SoundCloud нет аудиопотока"))?;
+
+    let pick = transcodings
+        .iter()
+        .find(|t| {
+            t["format"]["protocol"].as_str() == Some("progressive")
+                && t["format"]["mime_type"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("mpeg"))
+        })
+        .or_else(|| {
+            transcodings.iter().find(|t| {
+                t["format"]["protocol"].as_str() == Some("hls")
+                    && t["format"]["mime_type"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("mpeg"))
+            })
+        })
+        .or_else(|| {
+            transcodings
+                .iter()
+                .find(|t| t["format"]["protocol"].as_str() == Some("hls"))
+        })
+        .or_else(|| transcodings.first())
+        .ok_or_else(|| bad("Нет поддерживаемого аудиоформата SoundCloud"))?;
+
+    let transcode_url = pick["url"]
+        .as_str()
+        .ok_or_else(|| bad("Некорректный транскодинг SoundCloud"))?;
+    let cid = get_client_id(a, false).await?;
+    let mut req = a
+        .client
+        .get(transcode_url)
+        .header(header::USER_AGENT, SC_UA)
+        .query(&[("client_id", cid.as_str())]);
+    if let Some(ta) = track["track_authorization"].as_str().filter(|s| !s.is_empty()) {
+        req = req.query(&[("track_authorization", ta)]);
+    }
+    if let Some(t) = auth {
+        req = req.header(header::AUTHORIZATION, format!("OAuth {t}"));
+    }
+    let data = req.send().await?.error_for_status()?.json::<Value>().await?;
+    let cdn = data["url"]
+        .as_str()
+        .filter(|u| u.starts_with("https://"))
+        .ok_or_else(|| bad("SoundCloud не вернул ссылку на аудио"))?
+        .to_owned();
+
+    if let Ok(mut map) = sc_stream_cache().lock() {
+        if map.len() > 128 {
+            map.retain(|_, v| now < v.expires_at);
+        }
+        map.insert(
+            clean.to_owned(),
+            ScCachedStream {
+                url: cdn.clone(),
+                expires_at: Instant::now() + Duration::from_secs(180),
+            },
+        );
+    }
+    Ok(cdn)
+}
+
+#[derive(Deserialize)]
+pub struct ScStreamQuery {
+    pub id: String,
+}
+
+pub async fn stream(
+    State(a): State<Shared>,
+    headers: HeaderMap,
+    Query(q): Query<ScStreamQuery>,
+) -> Api<Response> {
+    let cdn = resolve_cdn_url(&a, &q.id).await?;
+    media::proxy_url(&cdn, &headers, false).await
+}
+
+pub async fn fetch_download_bytes(a: &App, track_id: &str) -> Api<Vec<u8>> {
+    let cdn = resolve_cdn_url(a, track_id).await?;
+    media::fetch_download_url(&cdn).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_client_id_from_bundle() {
+        let js = r#"var a={foo:1,client_id:"AbCdEfGhIjKlMnOpQrStUvWxYz123456",bar:2};"#;
+        assert_eq!(
+            extract_client_id_from_js(js).as_deref(),
+            Some("AbCdEfGhIjKlMnOpQrStUvWxYz123456")
+        );
+        let html = r#"<script src="https://a-v2.sndcdn.com/assets/50-abc123.js"></script>"#;
+        assert_eq!(
+            extract_asset_script_urls(html),
+            vec!["https://a-v2.sndcdn.com/assets/50-abc123.js"]
+        );
+    }
+}

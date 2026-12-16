@@ -24,10 +24,10 @@ pub async fn load(dir: &FilePath) -> anyhow::Result<Value> {
         "settings": {
           "theme":"dark","accent":"#A3E635","dynamicAccent":false,"blur":28,"density":"normal",
           "overlayEnabled":false,"overlayPos":8,"overlaySize":"expanded","overlayOpacity":92,
-          "clickThrough":false,"playlistsCollapsed":false,"volume":0.8,"shuffle":false,"repeat":"off",
+          "clickThrough":false,"playlistsCollapsed":false,"volume":0.8,"shuffle":false,"repeat":"off","syncLikes":false,
           "hotkeys":{"playPause":"Space","nextTrack":"Shift+ArrowRight","prevTrack":"Shift+ArrowLeft","toggleHud":"KeyH+KeyJ"}
         },
-        "customPlaylists":[],"likedIds":[],"likedTracksCache":{},"localTracks":[],"vkToken":"","vkExchangeToken":"","vkUserId":0,"vkDeviceId":"","vkAuthKind":"","mixHistory":{"date":"","playedIds":[],"seedNonce":0}});
+        "customPlaylists":[],"likedIds":[],"likedTracksCache":{},"localTracks":[],"providers":{},"vkToken":"","vkExchangeToken":"","vkUserId":0,"vkDeviceId":"","vkAuthKind":"","mixHistory":{"date":"","playedIds":[],"seedNonce":0}});
     match fs::read(dir.join("state.json")).await {
         Ok(bytes) => {
             let stored: serde_json::Map<String, Value> = serde_json::from_slice(&bytes)?;

@@ -24,6 +24,7 @@ use tower_http::services::ServeFile;
 use url::Url;
 mod library;
 mod media;
+mod providers;
 mod radio;
 mod shared;
 mod vk;
@@ -64,10 +65,14 @@ pub enum PlayerCommand {
 
 pub trait PlatformBridge: Send + Sync + 'static {
     fn open_vk_login(&self) {}
+    fn open_provider_login(&self, _provider: &str, _url: &str) {
+        let _ = self.open_external_url(_url);
+    }
     fn open_external_url(&self, _url: &str) -> bool {
         false
     }
     fn clear_vk_session(&self) {}
+    fn clear_provider_session(&self, _provider: &str) {}
     fn download_track(&self, _url: &str, _filename: &str) -> bool {
         false
     }
@@ -110,6 +115,7 @@ pub struct RunningServer {
 
 struct App {
     config: CoreConfig,
+    bound_port: u16,
     bridge: Arc<dyn PlatformBridge>,
     state: Mutex<Value>,
     now: Mutex<PlayerState>,
@@ -120,6 +126,9 @@ struct App {
     vk_lib_cache: Mutex<Option<(String, Instant, Vec<Value>)>>,
     vk_recs_cache: Mutex<Option<(String, Instant, Vec<Value>)>>,
     qr_auth: Mutex<Option<vk_auth::QrSession>>,
+    ym_auth: Mutex<Option<providers::yandex::YandexDeviceSession>>,
+    sp_auth: Mutex<Option<providers::spotify::SpotifyPkceSession>>,
+    sp_session: Mutex<Option<librespot_core::Session>>,
 }
 
 type Shared = Arc<App>;
@@ -186,6 +195,7 @@ async fn serve(
     let (commands, rx) = mpsc::channel(64);
     let app = Arc::new(App {
         config,
+        bound_port: addr.port(),
         vk_base,
         bridge,
         state: Mutex::new(state),
@@ -201,6 +211,9 @@ async fn serve(
         vk_lib_cache: Mutex::new(None),
         vk_recs_cache: Mutex::new(None),
         qr_auth: Mutex::new(None),
+        ym_auth: Mutex::new(None),
+        sp_auth: Mutex::new(None),
+        sp_session: Mutex::new(None),
     });
     let router = Router::new()
         .route(
@@ -230,9 +243,38 @@ async fn serve(
         .route("/api/shared/tracks/remove", post(shared::remove_track))
         .route("/api/vk/stream", get(media::stream))
         .route("/api/vk/prefetch", post(media::prefetch))
+        .route("/api/media/prefetch", post(media::prefetch))
         .route("/api/radio/stream", get(media::stream))
         .route("/api/cover-proxy", get(media::stream))
         .route("/api/radio/stations", get(radio::stations))
+        .route("/api/search/unified", post(providers::unified_search))
+        .route("/api/sync/like", post(providers::sync_like))
+        .route("/api/yandex/auth/start", post(providers::yandex::auth_start))
+        .route("/api/yandex/auth/open", post(providers::yandex::auth_open_window))
+        .route("/api/yandex/auth/poll", post(providers::yandex::auth_poll))
+        .route("/api/yandex/auth/cancel", post(providers::yandex::auth_cancel))
+        .route("/api/yandex/connect", post(providers::yandex::connect))
+        .route("/api/yandex/disconnect", post(providers::yandex::disconnect))
+        .route("/api/yandex/playlist_tracks", post(providers::yandex::playlist_tracks))
+        .route("/api/yandex/audio/{action}", post(providers::yandex::modify_like))
+        .route("/api/yandex/wave", post(providers::yandex::wave))
+        .route("/api/yandex/stream", get(providers::yandex::stream))
+        .route("/api/soundcloud/auth/login", post(providers::soundcloud::auth_login))
+        .route("/api/soundcloud/connect", post(providers::soundcloud::connect))
+        .route("/api/soundcloud/disconnect", post(providers::soundcloud::disconnect))
+        .route("/api/soundcloud/playlist_tracks", post(providers::soundcloud::playlist_tracks))
+        .route("/api/soundcloud/audio/{action}", post(providers::soundcloud::modify_like))
+        .route("/api/soundcloud/charts", get(providers::soundcloud::charts))
+        .route("/api/soundcloud/stream", get(providers::soundcloud::stream))
+        .route("/api/spotify/auth/start", post(providers::spotify::auth_start))
+        .route("/api/spotify/auth/poll", post(providers::spotify::auth_poll))
+        .route("/api/spotify/auth/cancel", post(providers::spotify::auth_cancel))
+        .route("/api/spotify/connect", post(providers::spotify::connect))
+        .route("/api/spotify/disconnect", post(providers::spotify::disconnect))
+        .route("/api/spotify/playlist_tracks", post(providers::spotify::playlist_tracks))
+        .route("/api/spotify/audio/{action}", post(providers::spotify::modify_like))
+        .route("/api/spotify/stream", get(providers::spotify_stream::stream))
+        .route("/login", get(providers::spotify::auth_callback))
         .route("/api/vk/connect", post(vk::connect))
         .route("/api/vk/disconnect", post(vk::disconnect))
         .route("/api/vk/auth/qr/start", post(vk_auth::qr_start))
@@ -264,8 +306,12 @@ async fn serve(
                     };
                     let host = hdr(header::HOST);
                     let origin = hdr(header::ORIGIN);
+                    let is_oauth_callback = req.method() == axum::http::Method::GET
+                        && req.uri().path() == "/login";
                     if (host != addr.to_string() && host != format!("localhost:{}", addr.port()))
-                        || (!origin.is_empty() && origin != format!("http://{host}"))
+                        || (!is_oauth_callback
+                            && !origin.is_empty()
+                            && origin != format!("http://{host}"))
                     {
                         return Error(StatusCode::FORBIDDEN, "Invalid origin".into())
                             .into_response();

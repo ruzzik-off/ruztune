@@ -44,6 +44,7 @@ const DEFAULT_SETTINGS = {
   volume: 0.8,
   playbackRate: 1,
   smoothFade: true,
+  syncLikes: false,
   shuffle: false,
   repeat: "off",
   eq: {
@@ -121,8 +122,9 @@ const state = {
 
   // Navigation
   tab: "library", // 'library' | 'collections' | 'search' | 'playlists' | 'settings'
-  filter: "all",  // 'all' | 'vk' | 'local' | 'liked'
+  filter: "all",  // 'all' | 'vk' | 'yandex' | 'soundcloud' | 'spotify' | 'local' | 'liked'
   searchQuery: "",
+  searchSources: ["vk", "yandex", "soundcloud", "spotify"],
   vkSearchResults: [],
   vkSearching: false,
   sidebarCollapsed: false,
@@ -131,6 +133,7 @@ const state = {
 
   // Modals
   vkModalOpen: false,
+  activeAuthProvider: null, // null (Hub) | 'vk' | 'yandex' | 'soundcloud' | 'spotify'
   vkConnecting: false,
   vkStatusText: "",
   vkError: "",
@@ -159,6 +162,32 @@ const state = {
   vkPlaylists: [],
   vkPlaylistTracks: {},
   vkPlaylistLoading: null,
+
+  // Multi-source Providers (Yandex Music, SoundCloud, Spotify)
+  ymUser: null,
+  ymTracks: [],
+  ymPlaylists: [],
+  ymWave: [],
+  ymWaveLoading: false,
+  ymConnecting: false,
+  ymAuth: { status: "idle", mode: "device", userCode: "", verificationUrl: "", error: "" },
+
+  scUser: null,
+  scTracks: [],
+  scPlaylists: [],
+  scCharts: [],
+  scChartsLoading: false,
+  scConnecting: false,
+
+  spUser: null,
+  spTracks: [],
+  spPlaylists: [],
+  spConnecting: false,
+  spAuth: { status: "idle", authUrl: "", error: "" },
+
+  providerPlaylistTracks: {},
+  providerPlaylistLoading: null,
+
   sharedFolderTracks: {},
   sharedFolderLoading: null,
   renderedTrackLimit: 90,
@@ -280,18 +309,26 @@ function dedupeTracks(tracks) {
 }
 
 function getCurrentUserLabel() {
-  return state.vkUser ? getVkDisplayName(state.vkUser) : "Участник";
+  if (state.vkUser) return getVkDisplayName(state.vkUser);
+  if (state.ymUser) return state.ymUser.name || "Яндекс";
+  if (state.spUser) return state.spUser.name || "Spotify";
+  if (state.scUser) return state.scUser.name || "SoundCloud";
+  return "Участник";
 }
 
 function toSharedTrackMeta(track) {
-  const key = track.sharedKey || (track.vkOwnerId && track.vkAudioId ? `vk_${track.vkOwnerId}_${track.vkAudioId}` : track.id);
+  const src = track.source || (track.vkOwnerId && track.vkAudioId ? "vk" : "local");
+  const nativeId = track.nativeId || (track.vkOwnerId && track.vkAudioId ? `${track.vkOwnerId}_${track.vkAudioId}` : track.id);
+  const key = track.sharedKey || (src === "vk" && track.vkOwnerId && track.vkAudioId ? `vk_${track.vkOwnerId}_${track.vkAudioId}` : `${src}_${nativeId}`);
   return {
     key,
+    source: src,
+    nativeId: String(nativeId || ""),
     vkOwnerId: track.vkOwnerId ?? null,
     vkAudioId: track.vkAudioId ?? null,
     artist: track.artist || "",
     title: track.title || "",
-    album: track.album || "VK Музыка",
+    album: track.album || getSourceLabel(src),
     cover: track.cover || null,
     duration: Number(track.duration || 0),
   };
@@ -749,16 +786,194 @@ function findMyVkTrack(track) {
   return null;
 }
 
-async function toggleTrackInVk(track) {
+function getConnectedSources() {
+  const list = [];
+  if (state.vkUser && state.vkToken) list.push("vk");
+  if (state.ymUser) list.push("yandex");
+  if (state.scUser) list.push("soundcloud");
+  if (state.spUser) list.push("spotify");
+  return list;
+}
+
+function getSourceLabel(source) {
+  if (source === "vk") return "VK Музыка";
+  if (source === "yandex") return "Яндекс Музыка";
+  if (source === "soundcloud") return "SoundCloud";
+  if (source === "spotify") return "Spotify";
+  return "Папка RuzTune";
+}
+
+function getSourceBadgeHtml(source) {
+  if (source === "vk") return `<span class="src-badge src-vk">VK</span>`;
+  if (source === "yandex") return `<span class="src-badge src-yandex">ЯМ</span>`;
+  if (source === "soundcloud") return `<span class="src-badge src-soundcloud">SC</span>`;
+  if (source === "spotify") return `<span class="src-badge src-spotify">SP</span>`;
+  return "";
+}
+
+function getAllLibraryTracks() {
+  return dedupeTracks([
+    ...state.vkTracks,
+    ...state.ymTracks,
+    ...state.scTracks,
+    ...state.spTracks,
+    ...state.localTracks,
+  ]);
+}
+
+function isStreamProviderTrack(track) {
+  if (!track || track.isRadio) return false;
+  if (track.vkOwnerId && track.vkAudioId) return true;
+  return (track.source === "yandex" || track.source === "soundcloud" || track.source === "spotify") && Boolean(track.nativeId);
+}
+
+function canToggleTrackInProvider(track) {
+  if (!track || track.isRadio) return false;
+  if (track.source === "yandex") return Boolean(state.ymUser && track.nativeId);
+  if (track.source === "soundcloud") return Boolean(state.scUser && track.nativeId);
+  if (track.source === "spotify") return Boolean(state.spUser && track.nativeId);
+  return Boolean(state.vkToken && state.vkUser && track.vkOwnerId && track.vkAudioId);
+}
+
+function findInProviderLibrary(track) {
+  if (!track || track.isRadio) return null;
+  if (track.source === "yandex") {
+    const nid = String(track.nativeId || "");
+    const nk = trackNormKey(track);
+    return state.ymTracks.find((t) => t.id === track.id || (nid && String(t.nativeId) === nid) || (nk && trackNormKey(t) === nk)) || null;
+  }
+  if (track.source === "soundcloud") {
+    const nid = String(track.nativeId || "");
+    const nk = trackNormKey(track);
+    return state.scTracks.find((t) => t.id === track.id || (nid && String(t.nativeId) === nid) || (nk && trackNormKey(t) === nk)) || null;
+  }
+  if (track.source === "spotify") {
+    const nid = String(track.nativeId || "");
+    const nk = trackNormKey(track);
+    return state.spTracks.find((t) => t.id === track.id || (nid && String(t.nativeId) === nid) || (nk && trackNormKey(t) === nk)) || null;
+  }
+  return findMyVkTrack(track);
+}
+
+async function syncTrackLikeAcrossServices(track, liked) {
+  if (!state.settings.syncLikes || !track || track.isRadio) return;
+  if (getConnectedSources().length < 2) return;
+  try {
+    const res = await api.syncLike(track, liked);
+    const synced = (res.synced || []).map(getSourceLabel);
+    if (synced.length > 0) {
+      showToast(`${liked ? "Синхронизировано" : "Убрано"} также в: ${synced.join(", ")}`, 3200);
+    }
+  } catch {}
+}
+
+async function toggleTrackInProvider(track) {
   if (!track || track.isRadio) return;
+  const src = track.source || (track.vkOwnerId && track.vkAudioId ? "vk" : "local");
+
+  if (src === "yandex") {
+    if (!state.ymUser) {
+      showToast("Сначала подключите Яндекс Музыку");
+      state.activeAuthProvider = "yandex";
+      state.vkModalOpen = true;
+      renderVkModal();
+      return;
+    }
+    const existing = findInProviderLibrary(track);
+    try {
+      if (existing) {
+        await api.deleteYandexTrack(existing.nativeId || track.nativeId);
+        state.ymTracks = state.ymTracks.filter((t) => t.id !== existing.id);
+        pushNowPlayingToBackend(true);
+        renderApp(false);
+        showToast(`Убрано из Яндекс Музыки: «${track.title}»`);
+        syncTrackLikeAcrossServices(track, false);
+      } else {
+        await api.addYandexTrack(track.nativeId);
+        if (!state.ymTracks.some((t) => t.id === track.id)) state.ymTracks.unshift(track);
+        pushNowPlayingToBackend(true);
+        updatePlaybackUIOnly();
+        showToast(`Добавлено в Яндекс Музыку: «${track.title}»`);
+        syncTrackLikeAcrossServices(track, true);
+      }
+    } catch (err) {
+      showToast(`Яндекс Музыка: ${err.message}`);
+    }
+    return;
+  }
+
+  if (src === "soundcloud") {
+    if (!state.scUser) {
+      showToast("Сначала подключите SoundCloud");
+      state.activeAuthProvider = null;
+      state.vkModalOpen = true;
+      renderVkModal();
+      return;
+    }
+    const existing = findInProviderLibrary(track);
+    try {
+      if (existing) {
+        await api.deleteSoundcloudTrack(existing.nativeId || track.nativeId);
+        state.scTracks = state.scTracks.filter((t) => t.id !== existing.id);
+        pushNowPlayingToBackend(true);
+        renderApp(false);
+        showToast(`Убрано из SoundCloud: «${track.title}»`);
+        syncTrackLikeAcrossServices(track, false);
+      } else {
+        await api.addSoundcloudTrack(track.nativeId);
+        if (!state.scTracks.some((t) => t.id === track.id)) state.scTracks.unshift(track);
+        pushNowPlayingToBackend(true);
+        updatePlaybackUIOnly();
+        showToast(`Добавлено в SoundCloud: «${track.title}»`);
+        syncTrackLikeAcrossServices(track, true);
+      }
+    } catch (err) {
+      showToast(`SoundCloud: ${err.message}`);
+    }
+    return;
+  }
+
+  if (src === "spotify") {
+    if (!state.spUser) {
+      showToast("Сначала подключите Spotify");
+      state.activeAuthProvider = "spotify";
+      state.vkModalOpen = true;
+      renderVkModal();
+      return;
+    }
+    const existing = findInProviderLibrary(track);
+    try {
+      if (existing) {
+        await api.deleteSpotifyTrack(existing.nativeId || track.nativeId);
+        state.spTracks = state.spTracks.filter((t) => t.id !== existing.id);
+        pushNowPlayingToBackend(true);
+        renderApp(false);
+        showToast(`Убрано из Spotify: «${track.title}»`);
+        syncTrackLikeAcrossServices(track, false);
+      } else {
+        await api.addSpotifyTrack(track.nativeId);
+        if (!state.spTracks.some((t) => t.id === track.id)) state.spTracks.unshift(track);
+        pushNowPlayingToBackend(true);
+        updatePlaybackUIOnly();
+        showToast(`Добавлено в Spotify: «${track.title}»`);
+        syncTrackLikeAcrossServices(track, true);
+      }
+    } catch (err) {
+      showToast(`Spotify: ${err.message}`);
+    }
+    return;
+  }
+
+  // VK Музыка
   if (!state.vkToken || !state.vkUser) {
     showToast("Сначала войдите в аккаунт ВКонтакте");
+    state.activeAuthProvider = "vk";
     state.vkModalOpen = true;
     renderVkModal();
     return;
   }
   if (!track.vkOwnerId || !track.vkAudioId) {
-    showToast("В Мою музыку ВК можно добавлять треки из VK");
+    showToast("Этот трек нельзя добавить напрямую в VK");
     return;
   }
 
@@ -771,6 +986,7 @@ async function toggleTrackInVk(track) {
       pushNowPlayingToBackend(true);
       renderApp(false);
       showToast(`Убрано из вашей музыки ВК: «${track.title}»`);
+      syncTrackLikeAcrossServices(track, false);
     } catch (err) {
       showToast(`VK: ${err.message}`);
     }
@@ -793,10 +1009,15 @@ async function toggleTrackInVk(track) {
       pushNowPlayingToBackend(true);
       updatePlaybackUIOnly();
       showToast(`Добавлено в вашу музыку ВК: «${track.title}»`);
+      syncTrackLikeAcrossServices(track, true);
     } catch (err) {
       showToast(`VK: ${err.message}`);
     }
   }
+}
+
+async function toggleTrackInVk(track) {
+  return toggleTrackInProvider(track);
 }
 
 let settingsSaveTimer = null;
@@ -818,6 +1039,7 @@ let _likedNormMapFp = "";
 
 function _computeTracksFp() {
   const vkPlKeys = Object.keys(state.vkPlaylistTracks);
+  const provPlKeys = Object.keys(state.providerPlaylistTracks);
   const shKeys = Object.keys(state.sharedFolderTracks);
   const likedCacheKeys = Object.keys(state.likedTracksCache);
   return [
@@ -826,10 +1048,20 @@ function _computeTracksFp() {
     state.vkTracks.length,
     state.vkTracks[0]?.id || "",
     state.vkTracks[state.vkTracks.length - 1]?.id || "",
+    state.ymTracks.length,
+    state.ymTracks[0]?.id || "",
+    state.scTracks.length,
+    state.scTracks[0]?.id || "",
+    state.spTracks.length,
+    state.spTracks[0]?.id || "",
+    state.ymWave.length,
+    state.scCharts.length,
     state.vkSearchResults.length,
     state.vkSearchResults[0]?.id || "",
     vkPlKeys.length,
     vkPlKeys.reduce((s, k) => s + (state.vkPlaylistTracks[k]?.length || 0), 0),
+    provPlKeys.length,
+    provPlKeys.reduce((s, k) => s + (state.providerPlaylistTracks[k]?.length || 0), 0),
     shKeys.length,
     shKeys.reduce((s, k) => s + (state.sharedFolderTracks[k]?.length || 0), 0),
     state.mixes?.date || "",
@@ -845,8 +1077,16 @@ function getAllTracksMap() {
   const map = new Map();
   for (const t of state.localTracks) map.set(t.id, t);
   for (const t of state.vkTracks) map.set(t.id, t);
+  for (const t of state.ymTracks) if (!map.has(t.id)) map.set(t.id, t);
+  for (const t of state.scTracks) if (!map.has(t.id)) map.set(t.id, t);
+  for (const t of state.spTracks) if (!map.has(t.id)) map.set(t.id, t);
+  for (const t of state.ymWave) if (!map.has(t.id)) map.set(t.id, t);
+  for (const t of state.scCharts) if (!map.has(t.id)) map.set(t.id, t);
   for (const t of state.vkSearchResults) if (!map.has(t.id)) map.set(t.id, t);
   for (const list of Object.values(state.vkPlaylistTracks)) {
+    for (const t of list) if (!map.has(t.id)) map.set(t.id, t);
+  }
+  for (const list of Object.values(state.providerPlaylistTracks)) {
     for (const t of list) if (!map.has(t.id)) map.set(t.id, t);
   }
   for (const list of Object.values(state.sharedFolderTracks)) {
@@ -901,7 +1141,13 @@ function getLikedNormIndex() {
 }
 
 function getAllPlaylists() {
-  return [...state.customPlaylists, ...state.vkPlaylists];
+  return [
+    ...state.customPlaylists,
+    ...state.vkPlaylists,
+    ...state.ymPlaylists,
+    ...state.scPlaylists,
+    ...state.spPlaylists,
+  ];
 }
 
 function getLikedMatchIds(track) {
@@ -940,6 +1186,7 @@ function getDisplayedTracks() {
   if (state.activePlaylistId) {
     const customPl = state.customPlaylists.find((p) => p.id === state.activePlaylistId);
     const vkPl = state.vkPlaylists.find((p) => p.id === state.activePlaylistId);
+    const provPl = [...state.ymPlaylists, ...state.scPlaylists, ...state.spPlaylists].find((p) => p.id === state.activePlaylistId);
     if (customPl) {
       if (customPl.source === "shared") {
         list = state.sharedFolderTracks[customPl.id] || [];
@@ -949,6 +1196,8 @@ function getDisplayedTracks() {
       }
     } else if (vkPl) {
       list = dedupeTracks(state.vkPlaylistTracks[vkPl.id] || []);
+    } else if (provPl) {
+      list = dedupeTracks(state.providerPlaylistTracks[provPl.id] || []);
     }
   } else {
     if (state.filter === "liked") {
@@ -956,10 +1205,16 @@ function getDisplayedTracks() {
       list = dedupeTracks([...state.likedIds].map((id) => map.get(id)).filter(Boolean));
     } else if (state.filter === "vk") {
       list = dedupeTracks(state.vkTracks);
+    } else if (state.filter === "yandex") {
+      list = dedupeTracks(state.ymTracks);
+    } else if (state.filter === "soundcloud") {
+      list = dedupeTracks(state.scTracks);
+    } else if (state.filter === "spotify") {
+      list = dedupeTracks(state.spTracks);
     } else if (state.filter === "local") {
       list = dedupeTracks(state.localTracks);
     } else {
-      list = dedupeTracks([...state.vkTracks, ...state.localTracks]);
+      list = getAllLibraryTracks();
     }
   }
   const q = state.searchQuery.trim().toLowerCase();
@@ -1025,6 +1280,24 @@ function peekNextTrack(listArg = null) {
   return list[nextIdx] || null;
 }
 
+function canPlayOggVorbis() {
+  try {
+    const res = audioEl.canPlayType('audio/ogg; codecs="vorbis"');
+    return res === "probably" || res === "maybe";
+  } catch {
+    return false;
+  }
+}
+
+function resolvePlayableTrackUrl(track) {
+  let url = String(track?.url || "");
+  if (!url) return "";
+  if (track?.source === "spotify" && url.startsWith("/api/spotify/stream") && !canPlayOggVorbis()) {
+    if (!url.includes("fmt=wav")) url += (url.includes("?") ? "&" : "?") + "fmt=wav";
+  }
+  return url;
+}
+
 function prefetchUpcomingTracks(force = false) {
   const cur = state.currentItem;
   if (!cur || cur.isRadio) return;
@@ -1033,7 +1306,9 @@ function prefetchUpcomingTracks(force = false) {
   const key = `${next.id}|${next.url}`;
   if (!force && lastPrefetchedTrackId === key) return;
   lastPrefetchedTrackId = key;
-  api.prefetchTrack(next.url, next.cover || "").catch(() => {});
+  if (next.source !== "spotify") {
+    api.prefetchTrack(next.url, next.cover || "").catch(() => {});
+  }
   if (next.cover) preloadCoverImage(next.cover);
 }
 
@@ -1188,7 +1463,8 @@ function pushNowPlayingToBackend(force = false) {
   lastHudSyncAt = now;
   const cur = state.currentItem;
   syncWebMediaSession(cur);
-  const inVk = Boolean(cur && !cur.isRadio && findMyVkTrack(cur));
+  const canToggle = Boolean(cur && !cur.isRadio && canToggleTrackInProvider(cur));
+  const inLib = Boolean(canToggle && findInProviderLibrary(cur));
   api.syncNowPlaying({
     id: cur?.id || "",
     title: cur?.title || "RuzTune",
@@ -1201,10 +1477,10 @@ function pushNowPlayingToBackend(force = false) {
     isRadio: Boolean(cur?.isRadio),
     currentTime: state.currentTime,
     duration: state.duration,
-    vkOwnerId: cur?.vkOwnerId ?? null,
-    vkAudioId: cur?.vkAudioId ?? null,
-    inVkLibrary: inVk,
-    vkConnected: Boolean(state.vkToken && state.vkUser),
+    vkOwnerId: cur?.vkOwnerId ?? (canToggle ? 1 : null),
+    vkAudioId: cur?.vkAudioId ?? (canToggle ? 1 : null),
+    inVkLibrary: inLib,
+    vkConnected: canToggle,
     shuffle: Boolean(state.settings.shuffle),
     repeat: state.settings.repeat || "off",
   }).catch(() => {});
@@ -1275,9 +1551,10 @@ function playTrack(track, queueList = null, fromMix = false, opts = {}) {
   updatePlaybackUIOnly({ skipFullPlayer: Boolean(opts.deferFullPlayerRender) });
 
   const mySeq = audioLoadSeq + (same ? 0 : 1);
+  const playableUrl = resolvePlayableTrackUrl(track);
   const readyPromise = same
     ? Promise.resolve(audioLoadSeq)
-    : prepareAudioSource(track.url, track.rawUrl || "", 0);
+    : prepareAudioSource(playableUrl, track.rawUrl || "", 0);
 
   readyPromise
     .then((seq) => {
@@ -1613,6 +1890,10 @@ async function downloadTrackToPC(track) {
     showToast("Нет ссылки для скачивания этого трека");
     return;
   }
+  if (track.source === "spotify" && track.canDownload === false) {
+    showToast("Треки Spotify воспроизводятся потоково и не сохраняются в MP3");
+    return;
+  }
   const fileName = `${track.artist} - ${track.title}.mp3`;
   showToast(`Скачиваем «${track.title}»...`, 0);
 
@@ -1671,6 +1952,7 @@ async function toggleFavorite(track) {
     try {
       await api.saveFavorite(track.id, true, track);
       showToast("Сохранено в Избранном", 2000);
+      syncTrackLikeAcrossServices(track, true);
     } catch {
       showToast("Ошибка сохранения избранного");
     }
@@ -1685,6 +1967,7 @@ async function toggleFavorite(track) {
     try {
       await Promise.all(matchedIds.map((id) => api.saveFavorite(id, false, null)));
       showToast("Убрано из Избранного", 2000);
+      syncTrackLikeAcrossServices(track, false);
     } catch {
       showToast("Ошибка сохранения избранного");
     }
@@ -1785,6 +2068,10 @@ async function handleDeleteTrack(track) {
     } catch (err) {
       showToast(`VK: ${err.message}`);
     }
+    return;
+  }
+  if ((track.source === "yandex" || track.source === "soundcloud" || track.source === "spotify") && canToggleTrackInProvider(track)) {
+    await toggleTrackInProvider(track);
   }
 }
 
@@ -1863,6 +2150,319 @@ async function disconnectVk(silent = false) {
   renderApp(false);
 }
 
+// ===== Yandex Music, SoundCloud & Spotify Auth / Library / Wave / Charts =====
+let ymPollTimer = null;
+let ymPollSeq = 0;
+let spPollTimer = null;
+let spPollSeq = 0;
+
+function stopYandexPolling(cancelBackend = false) {
+  ymPollSeq++;
+  clearTimeout(ymPollTimer);
+  ymPollTimer = null;
+  state.ymAuth = { status: "idle", mode: "device", userCode: "", verificationUrl: "", error: "" };
+  if (cancelBackend) api.yandexAuthCancel().catch(() => {});
+}
+
+async function startYandexDeviceAuth() {
+  stopYandexPolling(false);
+  const seq = ++ymPollSeq;
+  state.ymAuth = { status: "loading", mode: "device", userCode: "", verificationUrl: "", error: "" };
+  renderVkModal();
+  try {
+    const res = await api.yandexAuthStart();
+    if (seq !== ymPollSeq || !state.vkModalOpen || state.ymUser) return;
+    if (res.mode === "device" && res.userCode) {
+      state.ymAuth = {
+        status: "waiting",
+        mode: "device",
+        userCode: res.userCode,
+        verificationUrl: res.verificationUrl || "https://ya.ru/device",
+        error: "",
+      };
+      renderVkModal();
+      ymPollTimer = setTimeout(() => pollYandexAuth(seq), Math.max(2000, (res.interval || 3) * 1000));
+    } else {
+      state.ymAuth = {
+        status: "webview",
+        mode: "webview",
+        userCode: "",
+        verificationUrl: res.oauthUrl || "",
+        error: "",
+      };
+      renderVkModal();
+    }
+  } catch (err) {
+    if (seq !== ymPollSeq) return;
+    state.ymAuth = { status: "error", mode: "device", userCode: "", verificationUrl: "", error: err.message || "Ошибка Яндекс ID" };
+    renderVkModal();
+  }
+}
+
+async function pollYandexAuth(seq) {
+  if (seq !== ymPollSeq || !state.vkModalOpen || state.ymUser) return;
+  try {
+    const res = await api.yandexAuthPoll();
+    if (seq !== ymPollSeq || !state.vkModalOpen || state.ymUser) return;
+    if (res.status === "authorized" && res.token) {
+      stopYandexPolling(false);
+      connectYandex(res.token, false);
+      return;
+    }
+    if (res.status === "waiting") {
+      ymPollTimer = setTimeout(() => pollYandexAuth(seq), 2800);
+      return;
+    }
+    state.ymAuth = { ...state.ymAuth, status: res.status || "expired", error: res.message || "Код истёк" };
+    renderVkModal();
+  } catch {
+    if (seq === ymPollSeq && state.vkModalOpen && !state.ymUser) {
+      ymPollTimer = setTimeout(() => pollYandexAuth(seq), 3500);
+    }
+  }
+}
+
+async function openYandexWebLogin() {
+  try {
+    await api.yandexAuthOpen();
+    showToast("Войдите в окне Яндекс ID — аккаунт подключится автоматически", 4200);
+  } catch (err) {
+    showToast(`Яндекс ID: ${err.message}`);
+  }
+}
+
+async function connectYandex(token = "", silent = false) {
+  state.ymConnecting = true;
+  if (!silent) renderVkModal();
+  try {
+    const data = await api.yandexConnect(token);
+    stopYandexPolling(false);
+    state.ymUser = data.user || null;
+    state.ymTracks = dedupeTracks(data.tracks || []);
+    state.ymPlaylists = data.playlists || [];
+    state.ymConnecting = false;
+    state.activeAuthProvider = null;
+    if (!silent) {
+      state.vkModalOpen = false;
+      renderVkModal();
+      showToast(`Яндекс Музыка подключена (${state.ymTracks.length} треков, ${state.ymPlaylists.length} плейлистов)`, 4500);
+    }
+    renderApp(false);
+    pushNowPlayingToBackend(true);
+    loadYandexWave(false);
+  } catch (err) {
+    state.ymConnecting = false;
+    if (!silent) {
+      state.ymAuth = { ...state.ymAuth, error: err.message || "Ошибка подключения к Яндекс Музыке" };
+      renderVkModal();
+      showToast(`Яндекс Музыка: ${err.message}`);
+    }
+  }
+}
+
+async function disconnectYandex(silent = false) {
+  stopYandexPolling(true);
+  await api.yandexDisconnect().catch(() => {});
+  state.ymUser = null;
+  state.ymTracks = [];
+  state.ymPlaylists = [];
+  state.ymWave = [];
+  for (const k of Object.keys(state.providerPlaylistTracks)) {
+    if (k.startsWith("ympl_")) delete state.providerPlaylistTracks[k];
+  }
+  if (state.activePlaylistId?.startsWith("ympl_")) state.activePlaylistId = null;
+  if (state.filter === "yandex") state.filter = "all";
+  if (state.currentItem?.source === "yandex") {
+    detachHls();
+    audioEl.pause(); audioEl.src = ""; state.currentItem = null; state.isPlaying = false;
+  }
+  pushNowPlayingToBackend(true);
+  renderVkModal();
+  if (!silent) showToast("Вы вышли из Яндекс Музыки");
+  renderApp(false);
+}
+
+async function loadYandexWave(refresh = false) {
+  if (!state.ymUser) return;
+  state.ymWaveLoading = true;
+  try {
+    const res = await api.getYandexWave(refresh);
+    state.ymWave = dedupeTracks(res.tracks || []);
+    if (refresh && state.ymWave.length > 0) showToast("Моя волна (Яндекс) обновлена!");
+  } catch {}
+  finally {
+    state.ymWaveLoading = false;
+    if (state.tab === "collections") renderApp(false);
+  }
+}
+
+async function startSoundcloudLogin() {
+  try {
+    await api.soundcloudAuthLogin();
+    showToast("Войдите в открывшемся окне SoundCloud — библиотека подключится автоматически", 4600);
+  } catch (err) {
+    showToast(`SoundCloud: ${err.message}`);
+  }
+}
+
+async function connectSoundcloud(oauthToken = "", silent = false) {
+  state.scConnecting = true;
+  if (!silent) renderVkModal();
+  try {
+    const data = await api.soundcloudConnect(oauthToken);
+    state.scUser = data.user || null;
+    state.scTracks = dedupeTracks(data.tracks || []);
+    state.scPlaylists = data.playlists || [];
+    state.scConnecting = false;
+    state.activeAuthProvider = null;
+    if (!silent) {
+      state.vkModalOpen = false;
+      renderVkModal();
+      showToast(`SoundCloud подключён (${state.scTracks.length} треков, ${state.scPlaylists.length} плейлистов)`, 4500);
+    }
+    renderApp(false);
+    pushNowPlayingToBackend(true);
+  } catch (err) {
+    state.scConnecting = false;
+    if (!silent) {
+      state.vkError = err.message || "Ошибка подключения SoundCloud";
+      renderVkModal();
+      showToast(`SoundCloud: ${err.message}`);
+    }
+  }
+}
+
+async function disconnectSoundcloud(silent = false) {
+  await api.soundcloudDisconnect().catch(() => {});
+  state.scUser = null;
+  state.scTracks = [];
+  state.scPlaylists = [];
+  for (const k of Object.keys(state.providerPlaylistTracks)) {
+    if (k.startsWith("scpl_")) delete state.providerPlaylistTracks[k];
+  }
+  if (state.activePlaylistId?.startsWith("scpl_")) state.activePlaylistId = null;
+  if (state.filter === "soundcloud") state.filter = "all";
+  if (state.currentItem?.source === "soundcloud") {
+    detachHls();
+    audioEl.pause(); audioEl.src = ""; state.currentItem = null; state.isPlaying = false;
+  }
+  pushNowPlayingToBackend(true);
+  renderVkModal();
+  if (!silent) showToast("Вы вышли из SoundCloud");
+  renderApp(false);
+}
+
+async function loadSoundcloudCharts() {
+  state.scChartsLoading = true;
+  try {
+    const res = await api.getSoundcloudCharts();
+    state.scCharts = dedupeTracks(res.tracks || []);
+  } catch {}
+  finally {
+    state.scChartsLoading = false;
+    if (state.tab === "collections") renderApp(false);
+  }
+}
+
+function stopSpotifyPolling(cancelBackend = false) {
+  spPollSeq++;
+  clearTimeout(spPollTimer);
+  spPollTimer = null;
+  state.spAuth = { status: "idle", authUrl: "", error: "" };
+  if (cancelBackend) api.spotifyAuthCancel().catch(() => {});
+}
+
+async function startSpotifyAuth() {
+  stopSpotifyPolling(false);
+  const seq = ++spPollSeq;
+  state.spAuth = { status: "loading", authUrl: "", error: "" };
+  renderVkModal();
+  try {
+    const res = await api.spotifyAuthStart();
+    if (seq !== spPollSeq || !state.vkModalOpen || state.spUser) return;
+    state.spAuth = { status: "waiting", authUrl: res.authUrl || "", error: "" };
+    renderVkModal();
+    spPollTimer = setTimeout(() => pollSpotifyAuth(seq), 1400);
+  } catch (err) {
+    if (seq !== spPollSeq) return;
+    state.spAuth = { status: "error", authUrl: "", error: err.message || "Ошибка входа в Spotify" };
+    renderVkModal();
+  }
+}
+
+async function pollSpotifyAuth(seq) {
+  if (seq !== spPollSeq || !state.vkModalOpen || state.spUser) return;
+  try {
+    const res = await api.spotifyAuthPoll();
+    if (seq !== spPollSeq || !state.vkModalOpen || state.spUser) return;
+    if (res.status === "authorized") {
+      stopSpotifyPolling(false);
+      connectSpotify(false);
+      return;
+    }
+    if (res.status === "waiting") {
+      spPollTimer = setTimeout(() => pollSpotifyAuth(seq), 1400);
+      return;
+    }
+    state.spAuth = { ...state.spAuth, status: res.status || "error", error: res.message || "Вход в Spotify не завершён" };
+    renderVkModal();
+  } catch {
+    if (seq === spPollSeq && state.vkModalOpen && !state.spUser) {
+      spPollTimer = setTimeout(() => pollSpotifyAuth(seq), 2200);
+    }
+  }
+}
+
+async function connectSpotify(silent = false) {
+  state.spConnecting = true;
+  if (!silent) renderVkModal();
+  try {
+    const data = await api.spotifyConnect();
+    stopSpotifyPolling(false);
+    state.spUser = data.user || null;
+    state.spTracks = dedupeTracks(data.tracks || []);
+    state.spPlaylists = data.playlists || [];
+    state.spConnecting = false;
+    state.activeAuthProvider = null;
+    const tierNote = state.spUser?.isPremium ? "Premium" : "Free · Умный режим";
+    if (!silent) {
+      state.vkModalOpen = false;
+      renderVkModal();
+      showToast(`Spotify подключён (${tierNote}, ${state.spTracks.length} треков)`, 4800);
+    }
+    renderApp(false);
+    pushNowPlayingToBackend(true);
+  } catch (err) {
+    state.spConnecting = false;
+    if (!silent) {
+      state.spAuth = { ...state.spAuth, error: err.message || "Ошибка подключения Spotify" };
+      renderVkModal();
+      showToast(`Spotify: ${err.message}`);
+    }
+  }
+}
+
+async function disconnectSpotify(silent = false) {
+  stopSpotifyPolling(true);
+  await api.spotifyDisconnect().catch(() => {});
+  state.spUser = null;
+  state.spTracks = [];
+  state.spPlaylists = [];
+  for (const k of Object.keys(state.providerPlaylistTracks)) {
+    if (k.startsWith("sppl_")) delete state.providerPlaylistTracks[k];
+  }
+  if (state.activePlaylistId?.startsWith("sppl_")) state.activePlaylistId = null;
+  if (state.filter === "spotify") state.filter = "all";
+  if (state.currentItem?.source === "spotify") {
+    detachHls();
+    audioEl.pause(); audioEl.src = ""; state.currentItem = null; state.isPlaying = false;
+  }
+  pushNowPlayingToBackend(true);
+  renderVkModal();
+  if (!silent) showToast("Вы вышли из Spotify");
+  renderApp(false);
+}
+
 let searchReqSeq = 0;
 let radioReqSeq = 0;
 
@@ -1928,13 +2528,16 @@ function getPartitionedSearchTracks() {
   const q = state.searchQuery.trim().toLowerCase();
   if (!q) return { owned: [], fresh: [], combined: [] };
 
+  const activeSources = new Set(state.searchSources);
   const owned = [];
   const ownedIds = new Set();
   const ownedKeys = new Set();
   const normKey = (t) => `${(t.artist || "").trim().toLowerCase()}|${(t.title || "").trim().toLowerCase()}`;
 
-  // 1. First: user's already added tracks (VK library + local folder)
-  for (const t of [...state.vkTracks, ...state.localTracks]) {
+  // 1. First: user's already added tracks across all connected libraries + local folder
+  for (const t of getAllLibraryTracks()) {
+    const src = t.source || "local";
+    if (src !== "local" && activeSources.size > 0 && !activeSources.has(src)) continue;
     if (
       (t.title || "").toLowerCase().includes(q) ||
       (t.artist || "").toLowerCase().includes(q) ||
@@ -1948,12 +2551,13 @@ function getPartitionedSearchTracks() {
     }
   }
 
-  // 2. Second: VK global search results split cleanly into already-owned vs brand new
+  // 2. Second: unified global search results across selected sources
   const fresh = [];
   const freshIds = new Set();
   for (const t of state.vkSearchResults) {
+    if (activeSources.size > 0 && t.source && !activeSources.has(t.source)) continue;
     const k = normKey(t);
-    const inMine = ownedIds.has(t.id) || ownedKeys.has(k) || Boolean(findMyVkTrack(t));
+    const inMine = ownedIds.has(t.id) || ownedKeys.has(k) || Boolean(findInProviderLibrary(t));
     if (inMine) {
       if (!ownedIds.has(t.id) && !ownedKeys.has(k)) {
         ownedIds.add(t.id);
@@ -1976,24 +2580,25 @@ function getCombinedSearchTracks() {
 function renderSearchResultsHtml() {
   const q = state.searchQuery.trim();
   const { owned, fresh, combined } = getPartitionedSearchTracks();
+  const connectedCount = getConnectedSources().length;
   if (!q) {
     return `
       <div class="empty-state">
         <div class="empty-icon-wrap">${SVG.search}</div>
-        <div class="empty-title">Начните вводить название трека или артиста</div>
+        <div class="empty-title">Единый поиск по всем сервисам</div>
         <p class="empty-desc">
           ${
-            state.vkUser
-              ? "Сначала показывается музыка из вашей медиатеки, а ниже — новые треки из VK Музыки. Любой трек можно послушать и скачать."
-              : "Войдите в аккаунт ВКонтакте для поиска по всей базе VK Музыки, или ищите среди добавленных файлов."
+            connectedCount > 0
+              ? "Сначала показываются треки из вашей медиатеки, а ниже — результаты из VK, Яндекс Музыки, SoundCloud и Spotify."
+              : "Поиск по SoundCloud работает сразу без входа. Подключите VK, Яндекс Музыку или Spotify для поиска по всем сервисам."
           }
         </p>
-        ${!state.vkUser ? `<button class="btn-lime" id="searchVkBtn">${SVG.link}<span>Войти в ВКонтакте</span></button>` : ""}
+        ${connectedCount === 0 ? `<button class="btn-lime" id="searchVkBtn">${SVG.link}<span>Подключить сервисы</span></button>` : ""}
       </div>
     `;
   }
   if (combined.length === 0) {
-    return `<div class="empty-state"><div class="empty-title">${state.vkSearching ? "Ищем музыку..." : "Ничего не найдено"}</div><p class="empty-desc">Попробуйте другой запрос.</p></div>`;
+    return `<div class="empty-state"><div class="empty-title">${state.vkSearching ? "Ищем по сервисам..." : "Ничего не найдено"}</div><p class="empty-desc">Попробуйте другой запрос или включите дополнительные источники выше.</p></div>`;
   }
   let html = "";
   if (owned.length > 0) {
@@ -2008,15 +2613,15 @@ function renderSearchResultsHtml() {
   if (fresh.length > 0) {
     html += `
       <div class="search-group-hdr" style="${owned.length > 0 ? "margin-top:14px" : ""}">
-        <span class="search-group-title">Новые треки в VK</span>
+        <span class="search-group-title">Найдено в сервисах</span>
         <span class="search-group-pill">Новое · ${fresh.length}</span>
       </div>
       ${renderTrackRowsHtml(fresh, { allowDelete: false })}
     `;
-  } else if (state.vkSearching && state.vkToken) {
+  } else if (state.vkSearching) {
     html += `
       <div class="search-group-hdr" style="margin-top:12px">
-        <span class="search-group-title" style="color:var(--text-secondary)">Ищем новые треки в VK...</span>
+        <span class="search-group-title" style="color:var(--text-secondary)">Ищем треки в подключённых сервисах...</span>
         ${renderEqWaves(true)}
       </div>
     `;
@@ -2095,20 +2700,15 @@ async function performMusicSearch(q) {
     updateSearchResultsInPlace();
     return;
   }
-  if (!state.vkToken) {
-    state.vkSearchResults = [];
-    state.vkSearching = false;
-    updateSearchResultsInPlace();
-    return;
-  }
+  const activeSources = state.searchSources.length > 0 ? state.searchSources : ["soundcloud"];
   state.vkSearching = true;
   updateSearchResultsInPlace();
   try {
-    const res = await api.searchVkAudio(state.vkToken, q);
+    const res = await api.unifiedSearch(q, activeSources);
     if (reqId !== searchReqSeq) return;
     state.vkSearchResults = res.tracks || [];
   } catch (err) {
-    if (reqId === searchReqSeq) showToast(`Поиск VK: ${err.message}`);
+    if (reqId === searchReqSeq) showToast(`Поиск: ${err.message}`);
   } finally {
     if (reqId === searchReqSeq) {
       state.vkSearching = false;
@@ -2239,6 +2839,30 @@ async function openPlaylist(playlistId) {
       state.vkPlaylistLoading = null;
       renderApp(false);
     }
+    return;
+  }
+
+  const ymPl = state.ymPlaylists.find((p) => p.id === playlistId);
+  const scPl = state.scPlaylists.find((p) => p.id === playlistId);
+  const spPl = state.spPlaylists.find((p) => p.id === playlistId);
+  const provPl = ymPl || scPl || spPl;
+  if (provPl && !state.providerPlaylistTracks[playlistId]) {
+    state.providerPlaylistLoading = playlistId;
+    renderApp(true);
+    try {
+      let data;
+      if (ymPl) data = await api.getYandexPlaylistTracks(ymPl.ownerUid, ymPl.kind);
+      else if (scPl) data = await api.getSoundcloudPlaylistTracks(scPl.nativeId);
+      else data = await api.getSpotifyPlaylistTracks(spPl.nativeId);
+      state.providerPlaylistTracks[playlistId] = dedupeTracks(data.tracks || []);
+      provPl.count = data.totalCount || state.providerPlaylistTracks[playlistId].length;
+    } catch (err) {
+      showToast(`Ошибка загрузки плейлиста: ${err.message}`);
+      state.providerPlaylistTracks[playlistId] = [];
+    } finally {
+      state.providerPlaylistLoading = null;
+      renderApp(false);
+    }
   } else {
     renderApp(true);
   }
@@ -2284,14 +2908,20 @@ function renderTopBar() {
     { id: "settings", label: "Настройки" },
   ];
 
-  const userBtn = state.vkUser
-    ? `<button class="avatar-pill connected" id="topUserBtn" title="Аккаунт ВКонтакте">
-         ${state.vkUser.photo ? `<img class="avatar-img" src="${escapeHtml(state.vkUser.photo)}" alt="" />` : SVG.user}
-         <span>${escapeHtml(getVkFirstName(state.vkUser))}</span>
+  const connected = getConnectedSources();
+  const primaryPhoto = state.vkUser?.photo || state.ymUser?.avatar || state.spUser?.avatar || state.scUser?.avatar || "";
+  const primaryName = state.vkUser
+    ? getVkFirstName(state.vkUser)
+    : state.ymUser?.name || state.spUser?.name || state.scUser?.name || "";
+  const extraCount = Math.max(0, connected.length - 1);
+  const userBtn = connected.length > 0
+    ? `<button class="avatar-pill connected" id="topUserBtn" title="Подключённые музыкальные сервисы">
+         ${primaryPhoto ? `<img class="avatar-img" src="${escapeHtml(primaryPhoto)}" alt="" />` : SVG.user}
+         <span>${escapeHtml(primaryName)}${extraCount > 0 ? ` · +${extraCount}` : ""}</span>
        </button>`
-    : `<button class="avatar-pill" id="topUserBtn" title="Войти в ВКонтакте">
+    : `<button class="avatar-pill" id="topUserBtn" title="Подключить музыкальные сервисы">
          ${SVG.link}
-         <span>Войти в VK</span>
+         <span>Источники</span>
        </button>`;
 
   return `
@@ -2322,10 +2952,11 @@ function renderTopBar() {
 }
 
 function renderSidebar() {
-  const totalCount = dedupeTracks([...state.vkTracks, ...state.localTracks]).length;
+  const totalCount = getAllLibraryTracks().length;
   const likedCount = getDeduplicatedLikedCount();
   const allPlaylists = getAllPlaylists();
   const plCollapsed = Boolean(state.settings.playlistsCollapsed);
+  const connected = getConnectedSources();
 
   return `
     <aside class="ios-sidebar ${state.sidebarCollapsed ? "collapsed" : ""}">
@@ -2340,10 +2971,38 @@ function renderSidebar() {
             <span class="sb-item-left">${SVG.heart}<span class="sb-hide-collapsed">Избранное</span></span>
             <span class="sb-count sb-hide-collapsed">${likedCount}</span>
           </div>
-          <div class="sb-item ${state.tab === "library" && !state.activePlaylistId && state.filter === "vk" ? "active" : ""}" data-sb-filter="vk">
-            <span class="sb-item-left">${SVG.disc}<span class="sb-hide-collapsed">VK Музыка</span></span>
-            <span class="sb-count sb-hide-collapsed">${state.vkTotalCount || state.vkTracks.length}</span>
-          </div>
+          ${
+            state.vkUser || state.vkTracks.length > 0
+              ? `<div class="sb-item ${state.tab === "library" && !state.activePlaylistId && state.filter === "vk" ? "active" : ""}" data-sb-filter="vk">
+                   <span class="sb-item-left"><span class="src-dot vk"></span><span class="sb-hide-collapsed">VK Музыка</span></span>
+                   <span class="sb-count sb-hide-collapsed">${state.vkTotalCount || state.vkTracks.length}</span>
+                 </div>`
+              : ""
+          }
+          ${
+            state.ymUser || state.ymTracks.length > 0
+              ? `<div class="sb-item ${state.tab === "library" && !state.activePlaylistId && state.filter === "yandex" ? "active" : ""}" data-sb-filter="yandex">
+                   <span class="sb-item-left"><span class="src-dot yandex"></span><span class="sb-hide-collapsed">Яндекс Музыка</span></span>
+                   <span class="sb-count sb-hide-collapsed">${state.ymTracks.length}</span>
+                 </div>`
+              : ""
+          }
+          ${
+            state.scUser || state.scTracks.length > 0
+              ? `<div class="sb-item ${state.tab === "library" && !state.activePlaylistId && state.filter === "soundcloud" ? "active" : ""}" data-sb-filter="soundcloud">
+                   <span class="sb-item-left"><span class="src-dot soundcloud"></span><span class="sb-hide-collapsed">SoundCloud</span></span>
+                   <span class="sb-count sb-hide-collapsed">${state.scTracks.length}</span>
+                 </div>`
+              : ""
+          }
+          ${
+            state.spUser || state.spTracks.length > 0
+              ? `<div class="sb-item ${state.tab === "library" && !state.activePlaylistId && state.filter === "spotify" ? "active" : ""}" data-sb-filter="spotify">
+                   <span class="sb-item-left"><span class="src-dot spotify"></span><span class="sb-hide-collapsed">Spotify</span></span>
+                   <span class="sb-count sb-hide-collapsed">${state.spTracks.length}</span>
+                 </div>`
+              : ""
+          }
           <div class="sb-item ${state.tab === "library" && !state.activePlaylistId && state.filter === "local" ? "active" : ""}" data-sb-filter="local">
             <span class="sb-item-left">${SVG.folder}<span class="sb-hide-collapsed">Папка RuzTune</span></span>
             <span class="sb-count sb-hide-collapsed">${state.localTracks.length}</span>
@@ -2373,8 +3032,9 @@ function renderSidebar() {
                 : allPlaylists
                     .map((pl) => {
                       const isShared = pl.source === "shared";
-                      const cnt = pl.source === "vk"
-                        ? pl.count
+                      const isRemote = pl.source === "vk" || pl.source === "yandex" || pl.source === "soundcloud" || pl.source === "spotify";
+                      const cnt = isRemote
+                        ? (pl.count ?? 0)
                         : isShared
                         ? (state.sharedFolderTracks[pl.id]?.length ?? pl.trackCount ?? 0)
                         : (pl.trackIds || []).length;
@@ -2394,13 +3054,17 @@ function renderSidebar() {
       <div class="sb-spacer"></div>
 
       <div class="vk-profile-card" id="sbVkCard">
-        <span class="online-dot ${state.vkUser ? "active" : ""}"></span>
+        <span class="online-dot ${connected.length > 0 ? "active" : ""}"></span>
         <div class="tr-meta sb-hide-collapsed">
           <span style="font-size:12.5px;font-weight:600">${
-            state.vkUser ? escapeHtml(getVkDisplayName(state.vkUser)) : "ВКонтакте не подключён"
+            connected.length > 0
+              ? `Сервисов: ${connected.length} из 4`
+              : "Источники музыки"
           }</span>
-          <span style="font-size:11px;color:${state.vkUser ? "var(--accent)" : "var(--text-muted)"}">${
-            state.vkUser ? `Подключён • ${state.vkTracks.length} треков` : "Войти в аккаунт VK"
+          <span style="font-size:11px;color:${connected.length > 0 ? "var(--accent)" : "var(--text-muted)"}">${
+            connected.length > 0
+              ? connected.map((s) => (s === "vk" ? "VK" : s === "yandex" ? "ЯМ" : s === "soundcloud" ? "SC" : "SP")).join(" • ")
+              : "VK, Яндекс, SC, Spotify"
           }</span>
         </div>
       </div>
@@ -2411,22 +3075,23 @@ function renderSidebar() {
 function renderSingleTrackRowHtml(t, idx, { isCustomPl = false, isSharedPl = false, allowDelete = true, fromMix = false, ownedBadge = false } = {}) {
   const isCur = !state.currentItem?.isRadio && state.currentItem?.id === t.id;
   const isLiked = isTrackLiked(t);
-  const canDelete = allowDelete && (isCustomPl || isSharedPl || t.source === "local" || (t.source === "vk" && state.vkToken && !fromMix));
-  const delTitle = isSharedPl ? "Убрать из общей папки" : isCustomPl ? "Убрать из плейлиста" : t.source === "local" ? "Удалить с устройства" : "Удалить из VK";
+  const inProv = Boolean(findInProviderLibrary(t));
+  const canDelete = allowDelete && (isCustomPl || isSharedPl || t.source === "local" || (canToggleTrackInProvider(t) && inProv && !fromMix));
+  const delTitle = isSharedPl ? "Убрать из общей папки" : isCustomPl ? "Убрать из плейлиста" : t.source === "local" ? "Удалить с устройства" : `Убрать из ${getSourceLabel(t.source)}`;
 
   return `
     <div class="track-row ${isCur ? "is-playing" : ""}" data-play-track="${escapeHtml(t.id)}" data-row-num="${String(idx + 1).padStart(2, "0")}" data-from-mix="${fromMix ? "1" : "0"}">
       <div class="tr-idx">${isCur ? renderEqWaves(state.isPlaying) : String(idx + 1).padStart(2, "0")}</div>
       <div class="tr-art">${t.cover ? renderCoverImg(t.cover) : SVG.music}</div>
       <div class="tr-meta">
-        <span class="tr-title">${escapeHtml(t.title)}${ownedBadge ? `<span class="tr-owned-badge">У вас</span>` : ""}${isSharedPl && t.addedBy ? `<span class="tr-added-by">${escapeHtml(t.addedBy)}</span>` : ""}</span>
+        <span class="tr-title">${escapeHtml(t.title)}${getSourceBadgeHtml(t.source)}${ownedBadge ? `<span class="tr-owned-badge">У вас</span>` : ""}${isSharedPl && t.addedBy ? `<span class="tr-added-by">${escapeHtml(t.addedBy)}</span>` : ""}</span>
         <span class="tr-artist">${escapeHtml(t.artist)}</span>
       </div>
-      <span class="tr-album">${escapeHtml(t.album || (t.source === "vk" ? "VK Музыка" : "Папка RuzTune"))}</span>
+      <span class="tr-album">${escapeHtml(t.album || getSourceLabel(t.source))}</span>
       <div class="tr-actions">
         <button class="row-act-btn ${isLiked ? "liked" : ""}" data-like-track="${escapeHtml(t.id)}" title="${isLiked ? "Убрать из избранного" : "В избранное"}">${isLiked ? SVG.heartFill : SVG.heart}</button>
-        <button class="row-act-btn dl" data-dl-track="${escapeHtml(t.id)}" title="Скачать трек">${SVG.download}</button>
-        <button class="row-act-btn ${findMyVkTrack(t) ? "liked" : ""}" data-add-pl-track="${escapeHtml(t.id)}" title="Добавить в VK или папку">${SVG.plus}</button>
+        ${t.canDownload !== false ? `<button class="row-act-btn dl" data-dl-track="${escapeHtml(t.id)}" title="Скачать трек">${SVG.download}</button>` : ""}
+        <button class="row-act-btn ${inProv ? "liked" : ""}" data-add-pl-track="${escapeHtml(t.id)}" title="Добавить в медиатеку или папку">${SVG.plus}</button>
         ${canDelete ? `<button class="row-act-btn danger" data-del-track="${escapeHtml(t.id)}" title="${delTitle}">${SVG.trash}</button>` : ""}
       </div>
       <span class="tr-dur">${t.duration ? formatTime(t.duration) : "—:—"}</span>
@@ -2461,7 +3126,7 @@ function renderRightNowPlayingPane(listForQueue) {
       <div style="display:flex;align-items:center;justify-content:space-between">
         <span class="ios-eyebrow" style="margin:0">${isRadio ? "ПРЯМОЙ ЭФИР" : "СЕЙЧАС ИГРАЕТ"}</span>
         <span style="font-size:11px;font-weight:600;color:${isRadio ? "var(--accent)" : "var(--text-muted)"};display:inline-flex;align-items:center;gap:6px">
-          ${isRadio ? `<span class="live-dot"></span>LIVE` : cur ? (cur.source === "vk" ? "VK Audio" : "Папка RuzTune") : "Ожидание"}
+          ${isRadio ? `<span class="live-dot"></span>LIVE` : cur ? getSourceLabel(cur.source) : "Ожидание"}
         </span>
       </div>
 
@@ -2508,8 +3173,9 @@ function renderLibraryView(animate = true) {
   const list = getDisplayedTracks();
   const activeCustomPl = state.customPlaylists.find((p) => p.id === state.activePlaylistId);
   const activeVkPl = state.vkPlaylists.find((p) => p.id === state.activePlaylistId);
+  const activeProvPl = [...state.ymPlaylists, ...state.scPlaylists, ...state.spPlaylists].find((p) => p.id === state.activePlaylistId);
   const activeMix = state.activeMixView;
-  const activePl = activeCustomPl || activeVkPl;
+  const activePl = activeCustomPl || activeVkPl || activeProvPl;
   const isSharedPl = Boolean(activeCustomPl && activeCustomPl.source === "shared");
 
   const heading = activeMix
@@ -2522,10 +3188,17 @@ function renderLibraryView(animate = true) {
     ? "Папка RuzTune"
     : state.filter === "vk"
     ? "VK Музыка"
+    : state.filter === "yandex"
+    ? "Яндекс Музыка"
+    : state.filter === "soundcloud"
+    ? "SoundCloud"
+    : state.filter === "spotify"
+    ? "Spotify"
     : "Моя музыка";
 
   const isLoadingPl =
     (state.vkPlaylistLoading && state.vkPlaylistLoading === state.activePlaylistId) ||
+    (state.providerPlaylistLoading && state.providerPlaylistLoading === state.activePlaylistId) ||
     (state.sharedFolderLoading && state.sharedFolderLoading === state.activePlaylistId && list.length === 0);
   const totalSec = list.reduce((acc, t) => acc + (t.duration || 0), 0);
   const hours = Math.floor(totalSec / 3600);
@@ -2534,18 +3207,19 @@ function renderLibraryView(animate = true) {
   const membersArr = isSharedPl ? (activeCustomPl.members || []) : [];
   const membersStr = membersArr.length > 0 ? ` • Участники: ${membersArr.slice(0, 4).join(", ")}${membersArr.length > 4 ? ` +${membersArr.length - 4}` : ""}` : "";
   const subtitle = isLoadingPl
-    ? (isSharedPl ? "Синхронизируем общую папку и подгружаем треки из VK..." : "Загружаем треки плейлиста из ВКонтакте...")
+    ? (isSharedPl ? "Синхронизируем общую папку и подгружаем треки..." : "Загружаем треки плейлиста...")
     : activeMix
     ? `${activeMix.badge} • ${list.length} трек(ов) без повторов`
     : isSharedPl
     ? `${list.length} трек(ов)${timeTxt ? ` • ${timeTxt}` : ""}${membersStr}`
     : list.length === 0
-    ? "Добавьте аудиофайлы или войдите в аккаунт ВКонтакте"
+    ? "Подключите VK, Яндекс Музыку, SoundCloud или Spotify, либо добавьте аудиофайлы"
     : `${list.length} трек(ов)${timeTxt ? ` • ${timeTxt}` : ""}`;
 
+  const connectedAny = getConnectedSources().length > 0;
   let contentHtml = "";
   if (isLoadingPl) {
-    contentHtml = `<div class="empty-state">${renderEqWaves(true, true)}<div class="empty-title">${isSharedPl ? "Синхронизация общей папки..." : "Загрузка треков из VK..."}</div></div>`;
+    contentHtml = `<div class="empty-state">${renderEqWaves(true, true)}<div class="empty-title">${isSharedPl ? "Синхронизация общей папки..." : "Загрузка треков плейлиста..."}</div></div>`;
   } else if (list.length === 0) {
     contentHtml = `
       <div class="empty-state">
@@ -2554,11 +3228,11 @@ function renderLibraryView(animate = true) {
         <p class="empty-desc">${
           isSharedPl
             ? "Нажмите «+» на любом треке в Моей музыке, Подборках или Поиске, чтобы добавить его в эту общую папку — все участники сразу его увидят!"
-            : "Войдите в аккаунт ВКонтакте, чтобы загрузить всю свою музыку и плейлисты, или добавьте аудиофайлы с устройства."
+            : "Подключите VK Музыку, Яндекс Музыку, SoundCloud или Spotify, чтобы собрать всю вашу музыку в одном месте, или добавьте файлы с устройства."
         }</p>
         <div class="cta-group" style="margin-top:6px">
           ${isSharedPl ? `<button class="btn-lime" id="emptyShareFolderBtn">${SVG.users}<span>Пригласить друга</span></button>` : ""}
-          ${!isSharedPl && !state.vkUser ? `<button class="btn-lime" id="emptyVkConnectBtn">${SVG.link}<span>Войти в ВКонтакте</span></button>` : ""}
+          ${!isSharedPl ? `<button class="btn-lime" id="emptyVkConnectBtn">${SVG.link}<span>${connectedAny ? "Управление сервисами" : "Подключить сервисы"}</span></button>` : ""}
           ${!isSharedPl ? `<button class="btn-glass" id="emptyAddFilesBtn">${SVG.plus}<span>Добавить аудио</span></button>` : ""}
         </div>
       </div>
@@ -2573,8 +3247,13 @@ function renderLibraryView(animate = true) {
     });
   }
 
-  const allCount = dedupeTracks([...state.vkTracks, ...state.localTracks]).length;
+  const allCount = getAllLibraryTracks().length;
   const likedCount = getDeduplicatedLikedCount();
+  const plEyebrow = activeVkPl
+    ? "ПЛЕЙЛИСТ VK"
+    : activeProvPl
+    ? `ПЛЕЙЛИСТ • ${getSourceLabel(activeProvPl.source).toUpperCase()}`
+    : "ПЛЕЙЛИСТ RUZTUNE";
 
   return `
     <section class="glass-panel ${animate ? "view-animate" : ""}">
@@ -2582,11 +3261,11 @@ function renderLibraryView(animate = true) {
         <div>
           <div class="ios-eyebrow">${
             activeMix
-              ? "МИКС ДНЯ • VK"
+              ? "МИКС ДНЯ • RUZTUNE"
               : isSharedPl
               ? `ОБЩАЯ ПАПКА • ${Math.max(1, membersArr.length)} УЧАСТН.`
               : activePl
-              ? (activeVkPl ? "ПЛЕЙЛИСТ VK" : "ПЛЕЙЛИСТ RUZTUNE")
+              ? plEyebrow
               : "RUZTUNE • МЕДИАТЕКА"
           }</div>
           <h1 class="ios-large-title">${escapeHtml(heading)}</h1>
@@ -2612,7 +3291,10 @@ function renderLibraryView(animate = true) {
           ? `
             <div class="chips">
               <button class="chip ${state.filter === "all" ? "active" : ""}" data-filter="all">Все треки (${allCount})</button>
-              <button class="chip ${state.filter === "vk" ? "active" : ""}" data-filter="vk">VK Музыка (${state.vkTracks.length})</button>
+              ${state.vkUser || state.vkTracks.length > 0 ? `<button class="chip ${state.filter === "vk" ? "active" : ""}" data-filter="vk">VK (${state.vkTracks.length})</button>` : ""}
+              ${state.ymUser || state.ymTracks.length > 0 ? `<button class="chip ${state.filter === "yandex" ? "active" : ""}" data-filter="yandex">Яндекс (${state.ymTracks.length})</button>` : ""}
+              ${state.scUser || state.scTracks.length > 0 ? `<button class="chip ${state.filter === "soundcloud" ? "active" : ""}" data-filter="soundcloud">SoundCloud (${state.scTracks.length})</button>` : ""}
+              ${state.spUser || state.spTracks.length > 0 ? `<button class="chip ${state.filter === "spotify" ? "active" : ""}" data-filter="spotify">Spotify (${state.spTracks.length})</button>` : ""}
               <button class="chip ${state.filter === "local" ? "active" : ""}" data-filter="local">Папка RuzTune (${state.localTracks.length})</button>
               <button class="chip ${state.filter === "liked" ? "active" : ""}" data-filter="liked">Избранное (${likedCount})</button>
             </div>
@@ -2795,6 +3477,79 @@ function renderCollectionsView(animate = true) {
         </div>
       </div>
 
+      <!-- 5B. Yandex My Wave (when Yandex Music is connected) -->
+      ${
+        state.ymUser
+          ? `
+            <div style="display:flex;flex-direction:column;gap:12px">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+                <div>
+                  <h2 style="font-size:20px;font-weight:800;letter-spacing:-0.02em">Моя волна · Яндекс Музыка</h2>
+                  <p style="font-size:12px;color:var(--text-secondary)">Персональный бесконечный поток из вашего Яндекс аккаунта</p>
+                </div>
+                <div class="cta-group">
+                  ${state.ymWave.length > 0 ? `<button class="btn-lime" id="playYmWaveBtn" style="padding:7px 14px;font-size:12px">${SVG.play}<span>Слушать волну</span></button>` : ""}
+                  <button class="btn-glass ${state.ymWaveLoading ? "is-spinning" : ""}" id="refreshYmWaveBtn" style="padding:7px 14px;font-size:12px">${SVG.refresh}<span>Обновить</span></button>
+                </div>
+              </div>
+              ${
+                state.ymWave.length > 0
+                  ? `<div class="similar-grid">
+                      ${state.ymWave.slice(0, 6).map((t) => {
+                        const isCur = !state.currentItem?.isRadio && state.currentItem?.id === t.id;
+                        const inLib = Boolean(findInProviderLibrary(t));
+                        return `
+                          <div class="similar-row ${isCur ? "is-playing" : ""}" data-play-ymwave="${escapeHtml(t.id)}">
+                            <div class="tr-art" style="width:46px;height:46px;border-radius:11px">${t.cover ? renderCoverImg(t.cover) : SVG.music}</div>
+                            <div class="tr-meta" style="flex:1">
+                              <span class="tr-title" style="${isCur ? "color:var(--accent)" : ""}">${escapeHtml(t.title)}${getSourceBadgeHtml("yandex")}</span>
+                              <span class="tr-artist">${escapeHtml(t.artist)}</span>
+                            </div>
+                            <button class="row-act-btn ${inLib ? "liked" : ""}" data-add-pl-track="${escapeHtml(t.id)}" title="Добавить в Яндекс Музыку или плейлист">${inLib ? SVG.checkCurrent : SVG.plus}</button>
+                          </div>
+                        `;
+                      }).join("")}
+                    </div>`
+                  : `<div style="font-size:12.5px;color:var(--text-muted)">Нажмите «Обновить», чтобы загрузить треки Моей волны.</div>`
+              }
+            </div>
+          `
+          : ""
+      }
+
+      <!-- 5C. SoundCloud Trends (always available, even without sign-in!) -->
+      ${
+        state.scCharts.length > 0
+          ? `
+            <div style="display:flex;flex-direction:column;gap:12px">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+                <div>
+                  <h2 style="font-size:20px;font-weight:800;letter-spacing:-0.02em">Тренды SoundCloud</h2>
+                  <p style="font-size:12px;color:var(--text-secondary)">Популярные треки SoundCloud прямо сейчас</p>
+                </div>
+                <button class="btn-glass" id="playScChartsBtn" style="padding:7px 14px;font-size:12px">${SVG.play}<span>Слушать чарт</span></button>
+              </div>
+              <div class="similar-grid">
+                ${state.scCharts.slice(0, 6).map((t) => {
+                  const isCur = !state.currentItem?.isRadio && state.currentItem?.id === t.id;
+                  const inLib = Boolean(findInProviderLibrary(t));
+                  return `
+                    <div class="similar-row ${isCur ? "is-playing" : ""}" data-play-scchart="${escapeHtml(t.id)}">
+                      <div class="tr-art" style="width:46px;height:46px;border-radius:11px">${t.cover ? renderCoverImg(t.cover) : SVG.music}</div>
+                      <div class="tr-meta" style="flex:1">
+                        <span class="tr-title" style="${isCur ? "color:var(--accent)" : ""}">${escapeHtml(t.title)}${getSourceBadgeHtml("soundcloud")}</span>
+                        <span class="tr-artist">${escapeHtml(t.artist)}</span>
+                      </div>
+                      <button class="row-act-btn ${inLib ? "liked" : ""}" data-add-pl-track="${escapeHtml(t.id)}" title="Добавить в SoundCloud или плейлист">${inLib ? SVG.checkCurrent : SVG.plus}</button>
+                    </div>
+                  `;
+                }).join("")}
+              </div>
+            </div>
+          `
+          : ""
+      }
+
       <!-- 6. Live Online Radio Section -->
       <div style="display:flex;flex-direction:column;gap:14px;margin-top:4px">
         <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px">
@@ -2827,13 +3582,19 @@ function renderCollectionsView(animate = true) {
 // ===== Dedicated Music Search & Download View (Smooth In-Place Results + Themed Clear) =====
 function renderSearchView(animate = true) {
   const combined = getCombinedSearchTracks();
+  const srcDefs = [
+    { id: "vk", label: "VK Музыка" },
+    { id: "yandex", label: "Яндекс" },
+    { id: "soundcloud", label: "SoundCloud" },
+    { id: "spotify", label: "Spotify" },
+  ];
   return `
     <section class="glass-panel ${animate ? "view-animate" : ""}">
       <div class="panel-header">
         <div>
-          <div class="ios-eyebrow">RUZTUNE • ПОИСК И СКАЧИВАНИЕ</div>
+          <div class="ios-eyebrow">RUZTUNE • ЕДИНЫЙ ПОИСК</div>
           <h1 class="ios-large-title">Поиск музыки</h1>
-          <p class="ios-subtitle">Ищите треки в VK Музыке и в вашей медиатеке — любой трек можно послушать и скачать</p>
+          <p class="ios-subtitle">Ищите треки сразу в VK, Яндекс Музыке, SoundCloud, Spotify и вашей медиатеке</p>
         </div>
       </div>
 
@@ -2842,6 +3603,14 @@ function renderSearchView(animate = true) {
         <input class="ios-search-input" id="musicSearchInput" type="search" autocomplete="off" spellcheck="false" placeholder="Введите название песни или исполнителя..." value="${escapeHtml(state.searchQuery)}" />
         <span id="searchLoadingIndicator">${state.vkSearching ? renderEqWaves(true) : ""}</span>
         <button class="search-clear-btn ${state.searchQuery ? "" : "hidden"}" id="clearMusicSearchBtn" type="button" aria-label="Очистить поиск">${SVG.close}</button>
+      </div>
+
+      <div class="search-source-chips">
+        ${srcDefs
+          .map(
+            (sd) => `<button class="src-chip ${state.searchSources.includes(sd.id) ? "active" : ""}" type="button" data-toggle-search-src="${sd.id}"><span class="src-dot ${sd.id}"></span><span>${sd.label}</span></button>`
+          )
+          .join("")}
       </div>
 
       <div id="searchResultsContainer">
@@ -2860,35 +3629,38 @@ function renderPlaylistsView(animate = true) {
         <div>
           <div class="ios-eyebrow">RUZTUNE • ПЛЕЙЛИСТЫ</div>
           <h1 class="ios-large-title">Плейлисты</h1>
-          <p class="ios-subtitle">${allPls.length ? `Всего плейлистов: ${allPls.length}` : "Создавайте свои плейлисты или войдите в ВКонтакте"}</p>
+          <p class="ios-subtitle">${allPls.length ? `Всего плейлистов: ${allPls.length}` : "Создавайте свои плейлисты или подключите музыкальные сервисы"}</p>
         </div>
         <div class="cta-group">
           <button class="btn-lime" id="createPlMainBtn">${SVG.plus}<span>Создать плейлист</span></button>
-          ${!state.vkUser ? `<button class="btn-glass" id="plVkBtn">${SVG.link}<span>Войти в VK</span></button>` : ""}
+          <button class="btn-glass" id="plVkBtn">${SVG.link}<span>Источники</span></button>
         </div>
       </div>
 
       ${
         allPls.length === 0
-          ? `<div class="empty-state"><div class="empty-icon-wrap">${SVG.folder}</div><div class="empty-title">Плейлистов пока нет</div><p class="empty-desc">Создайте плейлист в RuzTune или войдите в ВКонтакте для синхронизации.</p><button class="btn-lime" id="emptyCreatePlBtn">${SVG.plus}<span>Создать плейлист</span></button></div>`
+          ? `<div class="empty-state"><div class="empty-icon-wrap">${SVG.folder}</div><div class="empty-title">Плейлистов пока нет</div><p class="empty-desc">Создайте плейлист в RuzTune или подключите VK, Яндекс Музыку, SoundCloud или Spotify.</p><button class="btn-lime" id="emptyCreatePlBtn">${SVG.plus}<span>Создать плейлист</span></button></div>`
           : `
               <div class="playlist-grid">
               ${allPls
                 .map((pl) => {
                   const isShared = pl.source === "shared";
-                  const cnt = pl.source === "vk"
-                    ? pl.count
+                  const isRemote = pl.source === "vk" || pl.source === "yandex" || pl.source === "soundcloud" || pl.source === "spotify";
+                  const cnt = isRemote
+                    ? (pl.count ?? 0)
                     : isShared
                     ? (state.sharedFolderTracks[pl.id]?.length ?? pl.trackCount ?? 0)
                     : (pl.trackIds || []).length;
                   const sub = isShared
                     ? `${cnt} трек(ов) • ${Math.max(1, (pl.members || []).length)} участн.`
                     : `${cnt} трек(ов)`;
+                  const badgeCls = isShared ? "shared" : pl.source === "yandex" ? "ym" : pl.source === "soundcloud" ? "sc" : pl.source === "spotify" ? "sp" : "";
+                  const badgeText = pl.source === "vk" ? "VK" : pl.source === "yandex" ? "ЯМ" : pl.source === "soundcloud" ? "SC" : pl.source === "spotify" ? "SP" : isShared ? "Общая" : "RuzTune";
                   return `
                     <div class="pl-card" data-open-pl="${pl.id}">
                       <div class="pl-cover">
-                        <span class="pl-badge ${isShared ? "shared" : ""}">${pl.source === "vk" ? "VK" : isShared ? "Общая" : "RuzTune"}</span>
-                        ${pl.source !== "vk" ? `<button class="pl-del-btn" data-del-pl="${pl.id}" title="Удалить плейлист">${SVG.trash}</button>` : ""}
+                        <span class="pl-badge ${badgeCls}">${badgeText}</span>
+                        ${!isRemote ? `<button class="pl-del-btn" data-del-pl="${pl.id}" title="Удалить плейлист">${SVG.trash}</button>` : ""}
                         ${pl.cover ? renderCoverImg(pl.cover) : isShared ? SVG.users : SVG.musicLg}
                       </div>
                       <div style="font-size:14px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(pl.title)}</div>
@@ -3001,29 +3773,46 @@ function renderSettingsView(animate = true) {
 
           <div class="cc-tile">
             <div>
-              <div class="cc-title">Аккаунт ВКонтакте и папки приложения</div>
-              <div class="cc-sub">Вход через аккаунт VK и локальные папки музыки/загрузок</div>
+              <div class="cc-title">Источники музыки и синхронизация</div>
+              <div class="cc-sub">Подключайте VK, Яндекс Музыку, SoundCloud и Spotify — единая медиатека и папки</div>
             </div>
-            ${
-              state.vkUser
-                ? `
-                  <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
-                    <div style="display:flex;align-items:center;gap:10px">
-                      ${state.vkUser.photo ? `<img class="avatar-img" style="width:36px;height:36px" src="${escapeHtml(state.vkUser.photo)}" alt="" />` : ""}
-                      <div>
-                        <div style="font-size:13.5px;font-weight:700">${escapeHtml(getVkDisplayName(state.vkUser))}</div>
-                        <div style="font-size:11.5px;color:var(--accent)">Подключён к RuzTune • ${state.vkTracks.length} треков • ${state.vkPlaylists.length} плейлистов</div>
+            <div class="settings-providers-list">
+              ${[
+                { id: "vk", short: "VK", name: "VK Музыка", user: state.vkUser ? getVkDisplayName(state.vkUser) : "", tracks: state.vkTracks.length },
+                { id: "yandex", short: "ЯМ", name: "Яндекс Музыка", user: state.ymUser?.name || "", tracks: state.ymTracks.length },
+                { id: "soundcloud", short: "SC", name: "SoundCloud", user: state.scUser?.name || "", tracks: state.scTracks.length },
+                { id: "spotify", short: "SP", name: "Spotify", user: state.spUser ? `${state.spUser.name} (${state.spUser.isPremium ? "Premium" : "Free"})` : "", tracks: state.spTracks.length },
+              ]
+                .map(
+                  (p) => `
+                  <div class="settings-prov-row">
+                    <div style="display:flex;align-items:center;gap:10px;min-width:0">
+                      <span class="provider-icon ${p.id}" style="width:32px;height:32px;font-size:11px;border-radius:10px">${p.short}</span>
+                      <div style="min-width:0">
+                        <div style="font-size:13px;font-weight:700">${p.name}</div>
+                        <div style="font-size:11px;color:${p.user ? "var(--accent)" : "var(--text-muted)"};white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${
+                          p.user ? `${escapeHtml(p.user)} • ${p.tracks} трек.` : "Не подключён"
+                        }</div>
                       </div>
                     </div>
-                    <div class="cta-group">
-                      <button class="btn-glass" id="refreshVkBtn" style="padding:7px 12px;font-size:12px">${SVG.refresh}<span>Обновить</span></button>
-                      <button class="btn-glass" id="switchVkAccountBtn" style="padding:7px 12px;font-size:12px">${SVG.user}<span>Сменить</span></button>
-                      <button class="btn-danger-soft" id="disconnectVkBtn" style="padding:7px 12px;font-size:12px">${SVG.logout}<span>Выйти</span></button>
-                    </div>
+                    ${
+                      p.user
+                        ? `<button class="btn-danger-soft" data-settings-prov-logout="${p.id}" style="padding:6px 11px;font-size:11.5px;min-height:30px">Выйти</button>`
+                        : `<button class="btn-glass" data-settings-prov-connect="${p.id}" style="padding:6px 11px;font-size:11.5px;min-height:30px">Войти</button>`
+                    }
                   </div>
                 `
-                : `<button class="btn-lime" id="settingsVkConnectBtn" style="width:100%;border-radius:14px">${SVG.link}<span>Войти в аккаунт ВКонтакте</span></button>`
-            }
+                )
+                .join("")}
+            </div>
+            <div class="ios-toggle-row" style="margin-top:2px">
+              <div style="display:flex;flex-direction:column;gap:1px">
+                <span style="font-size:12.5px;font-weight:600">Синхронизация лайков</span>
+                <span style="font-size:11px;color:var(--text-muted)">Дублировать добавление треков в другие подключённые сервисы</span>
+              </div>
+              <button class="ios-switch ${s.syncLikes ? "on" : ""}" id="toggleSyncLikesBtn" type="button"><span class="ios-switch-knob"></span></button>
+            </div>
+            <button class="btn-glass" id="settingsVkConnectBtn" style="width:100%;border-radius:13px;padding:9px;font-size:12.5px">${SVG.link}<span>Открыть центр источников</span></button>
             <div style="display:flex;flex-direction:column;gap:5px">
               <span style="font-size:11.5px;font-weight:600">Папка музыки (${state.localTracks.length} файл.)</span>
               <div class="path-chip">${escapeHtml(state.musicDir || "data/music")}</div>
@@ -3161,8 +3950,8 @@ function renderPlayerDock() {
   const isRadio = Boolean(cur?.isRadio);
   const pct = !isRadio && state.duration > 0 ? (state.currentTime / state.duration) * 100 : 0;
   const isLiked = cur && !isRadio && isTrackLiked(cur);
-  const isVkTrack = Boolean(cur && !isRadio && cur.vkOwnerId && cur.vkAudioId);
-  const isInMyVk = Boolean(isVkTrack && findMyVkTrack(cur));
+  const isVkTrack = Boolean(cur && !isRadio && isStreamProviderTrack(cur));
+  const isInMyVk = Boolean(isVkTrack && findInProviderLibrary(cur));
 
   return `
     <footer class="player-island" id="playerIslandDock" data-dock-mode="${!cur ? "empty" : isRadio ? "radio" : isVkTrack ? "vk" : "local"}" data-dock-cover="${escapeHtml(cur?.cover || "")}">
@@ -3372,8 +4161,8 @@ function renderMobileFullPlayer() {
   const pct = !isRadio && state.duration > 0 ? (state.currentTime / state.duration) * 100 : 0;
   const remainSec = !isRadio && state.duration > 0 ? Math.max(0, state.duration - state.currentTime) : 0;
   const isLiked = Boolean(cur && !isRadio && isTrackLiked(cur));
-  const isVkTrack = Boolean(cur && !isRadio && cur.vkOwnerId && cur.vkAudioId);
-  const isInMyVk = Boolean(isVkTrack && findMyVkTrack(cur));
+  const isVkTrack = Boolean(cur && !isRadio && isStreamProviderTrack(cur));
+  const isInMyVk = Boolean(isVkTrack && findInProviderLibrary(cur));
   const ctx = getFullPlayerContext();
   const { prevItem, nextItem, queueList } = getNeighborItems();
   const hasMultiple = Boolean(prevItem || nextItem);
@@ -3527,7 +4316,7 @@ function bindMobileFullPlayerEvents(sheetEl, hasMultiple, isRadio) {
   sheetEl.querySelector("#mfpPrimaryAddBtn")?.addEventListener("click", () => {
     const cur = state.currentItem;
     if (!cur || cur.isRadio) return;
-    if (cur.vkOwnerId && cur.vkAudioId) toggleTrackInVk(cur);
+    if (isStreamProviderTrack(cur)) toggleTrackInProvider(cur);
     else {
       state.addToPlTrackId = cur.id;
       renderAddToPlaylistModal();
@@ -3924,13 +4713,22 @@ function scheduleVkQrPoll(seq, delayMs = 1600) {
 }
 
 document.addEventListener("visibilitychange", () => {
-  if (
-    !document.hidden &&
-    state.vkModalOpen &&
-    !state.vkUser &&
-    (state.vkQrStatus === "waiting" || state.vkQrStatus === "scanned" || state.vkQrStatus === "confirming")
-  ) {
-    scheduleVkQrPoll(vkQrSeq, 80);
+  if (!document.hidden && state.vkModalOpen) {
+    if (
+      state.activeAuthProvider === "vk" &&
+      !state.vkUser &&
+      (state.vkQrStatus === "waiting" || state.vkQrStatus === "scanned" || state.vkQrStatus === "confirming")
+    ) {
+      scheduleVkQrPoll(vkQrSeq, 80);
+    }
+    if (state.activeAuthProvider === "yandex" && !state.ymUser && state.ymAuth.status === "waiting") {
+      clearTimeout(ymPollTimer);
+      ymPollTimer = setTimeout(() => pollYandexAuth(ymPollSeq), 120);
+    }
+    if (state.activeAuthProvider === "spotify" && !state.spUser && state.spAuth.status === "waiting") {
+      clearTimeout(spPollTimer);
+      spPollTimer = setTimeout(() => pollSpotifyAuth(spPollSeq), 120);
+    }
   }
 });
 
@@ -3971,17 +4769,21 @@ async function pollVkQrAuth(seq) {
   }
 }
 
-function openVkLoginModalForSwitch() {
+function openVkLoginModalForSwitch(provider = null) {
+  state.activeAuthProvider = provider;
   state.vkModalOpen = true;
   state.vkError = "";
   renderVkModal();
 }
 
-// ===== Modals (VK Account Login + Logout/Switch, Playlist/Shared Folder, Share Link, Add-to-Playlist) =====
+// ===== Modals (4-Service Music Sources Hub + Native Auth Sub-Views) =====
 function renderVkModal() {
   const wrap = document.getElementById("vkModalBackdrop");
   if (!state.vkModalOpen) {
     stopVkQrPolling(true);
+    stopYandexPolling(true);
+    stopSpotifyPolling(true);
+    state.activeAuthProvider = null;
     wrap.classList.remove("open");
     wrap.setAttribute("aria-hidden", "true");
     wrap.innerHTML = "";
@@ -3989,9 +4791,301 @@ function renderVkModal() {
   }
   wrap.classList.add("open");
   wrap.setAttribute("aria-hidden", "false");
-  const isLoggedIn = Boolean(state.vkUser);
   const isMobile = Boolean(mobileLayout() || window.__RUZTUNE_PLATFORM__?.mobile);
+  const sub = state.activeAuthProvider;
 
+  // ===== HUB VIEW: All 4 Music Sources =====
+  if (!sub) {
+    stopVkQrPolling(false);
+    stopYandexPolling(false);
+    stopSpotifyPolling(false);
+
+    const cards = [
+      {
+        id: "vk",
+        short: "VK",
+        name: "VK Музыка",
+        connected: Boolean(state.vkUser),
+        busy: state.vkConnecting,
+        meta: state.vkUser
+          ? `${getVkDisplayName(state.vkUser)} · ${state.vkTracks.length} трек.`
+          : "QR-код или приложение ВК",
+      },
+      {
+        id: "yandex",
+        short: "ЯМ",
+        name: "Яндекс Музыка",
+        connected: Boolean(state.ymUser),
+        busy: state.ymConnecting,
+        meta: state.ymUser
+          ? `${state.ymUser.name} · ${state.ymTracks.length} трек.`
+          : "Яндекс ID · Моя волна",
+      },
+      {
+        id: "soundcloud",
+        short: "SC",
+        name: "SoundCloud",
+        connected: Boolean(state.scUser),
+        busy: state.scConnecting,
+        meta: state.scUser
+          ? `${state.scUser.name} · ${state.scTracks.length} трек.`
+          : "Лайки, плейлисты и тренды",
+      },
+      {
+        id: "spotify",
+        short: "SP",
+        name: "Spotify",
+        connected: Boolean(state.spUser),
+        busy: state.spConnecting,
+        meta: state.spUser
+          ? `${state.spUser.name} · ${state.spTracks.length} трек.`
+          : "Premium и Free (Умный режим)",
+        tier: state.spUser ? (state.spUser.isPremium ? "Premium" : "Free · Умный") : "",
+      },
+    ];
+
+    wrap.innerHTML = `
+      <div class="ios-modal providers-modal" role="dialog" aria-modal="true" aria-label="Источники музыки">
+        <button class="modal-close-btn" id="closeVkModalBtn">${SVG.close}</button>
+
+        <div style="text-align:center">
+          <div class="ios-eyebrow">RUZTUNE • МУЛЬТИ-МЕДИАТЕКА</div>
+          <h2 style="font-size:22px;font-weight:800;letter-spacing:-0.03em">Источники музыки</h2>
+          <p style="font-size:12.5px;color:var(--text-secondary);margin-top:4px;line-height:1.45">
+            Подключите ваши аккаунты — все треки, плейлисты и поиск объединятся в RuzTune.
+          </p>
+        </div>
+
+        <div class="providers-grid">
+          ${cards
+            .map(
+              (c) => `
+              <div class="provider-card ${c.connected ? "connected" : ""}">
+                <div class="provider-card-head">
+                  <span class="provider-icon ${c.id}">${c.short}</span>
+                  <div style="min-width:0;flex:1">
+                    <div class="provider-card-name">${c.name}${c.tier ? `<span class="provider-tier-pill">${c.tier}</span>` : ""}</div>
+                    <div class="provider-card-meta ${c.connected ? "ok" : ""}">${c.busy ? "Подключаем..." : escapeHtml(c.meta)}</div>
+                  </div>
+                </div>
+                <div class="provider-card-actions">
+                  ${
+                    c.connected
+                      ? `<button class="btn-glass" data-hub-refresh="${c.id}" ${c.busy ? "disabled" : ""}>${SVG.refresh}<span>Обновить</span></button>
+                         <button class="btn-danger-soft" data-hub-logout="${c.id}" ${c.busy ? "disabled" : ""}>${SVG.logout}<span>Выйти</span></button>`
+                      : `<button class="btn-lime" data-hub-connect="${c.id}" ${c.busy ? "disabled" : ""}><span>${c.busy ? "Загрузка..." : "Подключить"}</span></button>`
+                  }
+                </div>
+              </div>
+            `
+            )
+            .join("")}
+        </div>
+
+        <div class="vk-safe-note">
+          <span style="color:var(--accent);display:inline-flex">${SVG.shield}</span>
+          <span>Вход проходит напрямую через официальные экраны сервисов — все сессии хранятся только на вашем устройстве.</span>
+        </div>
+
+        ${state.vkError ? `<div class="error-box">${escapeHtml(state.vkError)}</div>` : ""}
+      </div>
+    `;
+
+    document.getElementById("closeVkModalBtn").addEventListener("click", () => {
+      state.vkModalOpen = false;
+      renderVkModal();
+    });
+    wrap.querySelectorAll("[data-hub-connect]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.getAttribute("data-hub-connect");
+        state.vkError = "";
+        if (id === "soundcloud") {
+          startSoundcloudLogin();
+          return;
+        }
+        state.activeAuthProvider = id;
+        renderVkModal();
+      });
+    });
+    wrap.querySelectorAll("[data-hub-refresh]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.getAttribute("data-hub-refresh");
+        if (id === "vk" && state.vkToken) connectVkWithToken(state.vkToken, false);
+        else if (id === "yandex") connectYandex("", false);
+        else if (id === "soundcloud") connectSoundcloud("", false);
+        else if (id === "spotify") connectSpotify(false);
+      });
+    });
+    wrap.querySelectorAll("[data-hub-logout]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.getAttribute("data-hub-logout");
+        if (id === "vk") disconnectVk(false);
+        else if (id === "yandex") disconnectYandex(false);
+        else if (id === "soundcloud") disconnectSoundcloud(false);
+        else if (id === "spotify") disconnectSpotify(false);
+      });
+    });
+    return;
+  }
+
+  // ===== SUB-VIEW: YANDEX MUSIC (Device Flow QR + Code + WebView fallback) =====
+  if (sub === "yandex") {
+    if (!state.ymUser && state.ymAuth.status === "idle") {
+      void startYandexDeviceAuth();
+      return;
+    }
+    const ymUrl = state.ymAuth.verificationUrl || "https://ya.ru/device";
+    const ymQr = state.ymAuth.mode === "device" && state.ymAuth.userCode ? buildQrSvg(ymUrl) : "";
+    wrap.innerHTML = `
+      <div class="ios-modal vk-auth-modal" role="dialog" aria-modal="true" aria-label="Вход в Яндекс Музыку">
+        <div class="provider-sub-bar">
+          <button class="btn-glass" id="hubBackBtn" type="button" style="padding:6px 12px;font-size:12px;min-height:32px">${SVG.back}<span>Все сервисы</span></button>
+          <button class="modal-close-btn" id="closeVkModalBtn" style="position:static">${SVG.close}</button>
+        </div>
+
+        <span class="provider-icon yandex" style="width:52px;height:52px;font-size:18px;border-radius:16px">ЯМ</span>
+        <div style="text-align:center">
+          <h2 style="font-size:21px;font-weight:800;letter-spacing:-0.03em">Яндекс Музыка</h2>
+          <p style="font-size:12.5px;color:var(--text-secondary);margin-top:4px;line-height:1.45">
+            ${
+              state.ymConnecting
+                ? "Загружаем вашу медиатеку, плейлисты и Мою волну..."
+                : state.ymAuth.mode === "device" && state.ymAuth.userCode
+                ? "Откройте Яндекс ID и введите код подтверждения — вход завершится автоматически."
+                : "Войдите в свой аккаунт Яндекс ID."
+            }
+          </p>
+        </div>
+
+        ${
+          state.ymConnecting
+            ? `<div class="vk-2fa-card" style="align-items:center;text-align:center;padding:24px 16px">${renderEqWaves(true, true)}<div class="vk-2fa-title">Подключаем Яндекс Музыку...</div></div>`
+            : state.ymAuth.mode === "device" && state.ymAuth.userCode
+            ? `
+              <div class="vk-qr-panel">
+                <div class="provider-code-box" id="ymCodeCopyBox" title="Нажмите, чтобы скопировать код">${escapeHtml(state.ymAuth.userCode)}</div>
+                ${!isMobile && ymQr ? `<div class="vk-qr-box" style="width:164px;height:164px">${ymQr}</div>` : ""}
+                <button class="btn-lime" id="ymOpenDeviceBtn" type="button" style="width:100%;padding:12px;border-radius:14px">
+                  Подтвердить в Яндекс ID ↗
+                </button>
+                <div class="vk-qr-actions">
+                  <button class="btn-glass" id="ymCopyCodeBtn" type="button" style="padding:7px 12px;font-size:12px;min-height:34px">${SVG.copy}<span>Копировать код</span></button>
+                  <button class="btn-glass" id="ymWebLoginBtn" type="button" style="padding:7px 12px;font-size:12px;min-height:34px">Войти в окне</button>
+                  <button class="btn-glass" id="ymRefreshCodeBtn" type="button" style="padding:7px 12px;font-size:12px;min-height:34px">${SVG.refresh}<span>Новый код</span></button>
+                </div>
+              </div>
+            `
+            : `
+              <button class="btn-lime" id="ymWebLoginBtn" type="button" style="width:100%;padding:13px;border-radius:14px">
+                Войти через Яндекс ID ↗
+              </button>
+            `
+        }
+
+        ${state.ymAuth.error ? `<div class="error-box">${escapeHtml(state.ymAuth.error)}</div>` : ""}
+      </div>
+    `;
+
+    document.getElementById("hubBackBtn")?.addEventListener("click", () => {
+      stopYandexPolling(true);
+      state.activeAuthProvider = null;
+      renderVkModal();
+    });
+    document.getElementById("closeVkModalBtn")?.addEventListener("click", () => {
+      state.vkModalOpen = false;
+      renderVkModal();
+    });
+    const copyCode = async () => {
+      if (!state.ymAuth.userCode) return;
+      await copyTextToClipboard(state.ymAuth.userCode);
+      showToast(`Код ${state.ymAuth.userCode} скопирован`);
+    };
+    document.getElementById("ymCodeCopyBox")?.addEventListener("click", copyCode);
+    document.getElementById("ymCopyCodeBtn")?.addEventListener("click", copyCode);
+    document.getElementById("ymOpenDeviceBtn")?.addEventListener("click", async () => {
+      await copyTextToClipboard(state.ymAuth.userCode);
+      const res = await api.openVkUrl(ymUrl).catch(() => ({ opened: false }));
+      if (!res?.opened) window.open(ymUrl, "_blank", "noopener,noreferrer");
+      showToast(`Код ${state.ymAuth.userCode} скопирован — вставьте его на странице Яндекс ID`, 4600);
+    });
+    document.getElementById("ymWebLoginBtn")?.addEventListener("click", () => openYandexWebLogin());
+    document.getElementById("ymRefreshCodeBtn")?.addEventListener("click", () => void startYandexDeviceAuth());
+    return;
+  }
+
+  // ===== SUB-VIEW: SPOTIFY (Official OAuth PKCE + Premium / Free Smart Mode) =====
+  if (sub === "spotify") {
+    if (!state.spUser && state.spAuth.status === "idle") {
+      void startSpotifyAuth();
+      return;
+    }
+    wrap.innerHTML = `
+      <div class="ios-modal vk-auth-modal" role="dialog" aria-modal="true" aria-label="Вход в Spotify">
+        <div class="provider-sub-bar">
+          <button class="btn-glass" id="hubBackBtn" type="button" style="padding:6px 12px;font-size:12px;min-height:32px">${SVG.back}<span>Все сервисы</span></button>
+          <button class="modal-close-btn" id="closeVkModalBtn" style="position:static">${SVG.close}</button>
+        </div>
+
+        <span class="provider-icon spotify" style="width:52px;height:52px;font-size:18px;border-radius:16px">SP</span>
+        <div style="text-align:center">
+          <h2 style="font-size:21px;font-weight:800;letter-spacing:-0.03em">Вход в Spotify</h2>
+          <p style="font-size:12.5px;color:var(--text-secondary);margin-top:4px;line-height:1.45">
+            ${
+              state.spConnecting
+                ? "Загружаем ваши треки и плейлисты из Spotify..."
+                : "Подтвердите вход в открывшемся браузере — после подтверждения RuzTune подключит аккаунт сам."
+            }
+          </p>
+        </div>
+
+        ${
+          state.spConnecting
+            ? `<div class="vk-2fa-card" style="align-items:center;text-align:center;padding:24px 16px">${renderEqWaves(true, true)}<div class="vk-2fa-title">Подключаем Spotify...</div></div>`
+            : `
+              <div class="vk-qr-panel">
+                <div class="vk-qr-status is-active">
+                  <span class="vk-qr-dot"></span>
+                  <span>${state.spAuth.status === "loading" ? "Открываем окно Spotify..." : "Ожидаем подтверждение в браузере..."}</span>
+                </div>
+                ${
+                  state.spAuth.authUrl
+                    ? `<button class="btn-lime" id="spReopenBtn" type="button" style="width:100%;padding:12px;border-radius:14px">Открыть страницу Spotify ↗</button>`
+                    : ""
+                }
+                <button class="btn-glass" id="spRetryBtn" type="button" style="padding:7px 14px;font-size:12px">${SVG.refresh}<span>Начать заново</span></button>
+              </div>
+            `
+        }
+
+        <div class="vk-safe-note">
+          <span style="color:var(--accent);display:inline-flex">${SVG.sparkles}</span>
+          <span>На Spotify Premium работает прямое воспроизведение. На Spotify Free — Умный режим (автоподбор полной версии из VK / Яндекс / SoundCloud).</span>
+        </div>
+
+        ${state.spAuth.error ? `<div class="error-box">${escapeHtml(state.spAuth.error)}</div>` : ""}
+      </div>
+    `;
+
+    document.getElementById("hubBackBtn")?.addEventListener("click", () => {
+      stopSpotifyPolling(true);
+      state.activeAuthProvider = null;
+      renderVkModal();
+    });
+    document.getElementById("closeVkModalBtn")?.addEventListener("click", () => {
+      state.vkModalOpen = false;
+      renderVkModal();
+    });
+    document.getElementById("spReopenBtn")?.addEventListener("click", async () => {
+      if (!state.spAuth.authUrl) return;
+      const res = await api.openVkUrl(state.spAuth.authUrl).catch(() => ({ opened: false }));
+      if (!res?.opened) window.open(state.spAuth.authUrl, "_blank", "noopener,noreferrer");
+    });
+    document.getElementById("spRetryBtn")?.addEventListener("click", () => void startSpotifyAuth());
+    return;
+  }
+
+  // ===== SUB-VIEW: VK МУЗЫКА (QR / Official VK App) =====
+  const isLoggedIn = Boolean(state.vkUser);
   if (!isLoggedIn && state.vkQrStatus === "idle") {
     void startVkQrAuth();
     return;
@@ -4016,7 +5110,10 @@ function renderVkModal() {
 
   wrap.innerHTML = `
     <div class="ios-modal vk-auth-modal" role="dialog" aria-modal="true" aria-label="${isLoggedIn ? "Аккаунт ВКонтакте" : "Вход в ВКонтакте"}">
-      <button class="modal-close-btn" id="closeVkModalBtn">${SVG.close}</button>
+      <div class="provider-sub-bar">
+        <button class="btn-glass" id="hubBackBtn" type="button" style="padding:6px 12px;font-size:12px;min-height:32px">${SVG.back}<span>Все сервисы</span></button>
+        <button class="modal-close-btn" id="closeVkModalBtn" style="position:static">${SVG.close}</button>
+      </div>
 
       ${
         isLoggedIn
@@ -4051,7 +5148,7 @@ function renderVkModal() {
             </div>
           `
           : `
-            <img src="/assets/logo.png" alt="RuzTune" style="width:54px;height:54px;object-fit:contain;filter:drop-shadow(0 8px 22px rgba(var(--accent-rgb),0.35))" />
+            <img src="/assets/logo.png" alt="RuzTune" style="width:52px;height:52px;object-fit:contain;filter:drop-shadow(0 8px 22px rgba(var(--accent-rgb),0.35))" />
 
             <div style="text-align:center">
               <h2 style="font-size:22px;font-weight:800;letter-spacing:-0.03em">Вход в ВКонтакте</h2>
@@ -4140,6 +5237,12 @@ function renderVkModal() {
     </div>
   `;
 
+  document.getElementById("hubBackBtn")?.addEventListener("click", () => {
+    stopVkQrPolling(true);
+    state.activeAuthProvider = null;
+    renderVkModal();
+  });
+
   document.getElementById("closeVkModalBtn").addEventListener("click", () => {
     state.vkModalOpen = false;
     renderVkModal();
@@ -4160,7 +5263,7 @@ function renderVkModal() {
 
   document.getElementById("modalSwitchVkBtn")?.addEventListener("click", async () => {
     await disconnectVk(true);
-    openVkLoginModalForSwitch();
+    openVkLoginModalForSwitch("vk");
   });
 
   document.getElementById("vkOpenAppBtn")?.addEventListener("click", async () => {
@@ -4530,8 +5633,9 @@ function renderAddToPlaylistModal() {
   }
   wrap.classList.add("open");
   wrap.setAttribute("aria-hidden", "false");
-  const isInVk = Boolean(findMyVkTrack(track));
-  const canVkOp = Boolean(track.vkOwnerId && track.vkAudioId);
+  const isInLib = Boolean(findInProviderLibrary(track));
+  const canProvOp = isStreamProviderTrack(track);
+  const provName = getSourceLabel(track.source);
   wrap.innerHTML = `
     <div class="ios-modal" role="dialog" aria-modal="true" style="max-width:430px">
       <button class="modal-close-btn" id="closeAddToPlBtn">${SVG.close}</button>
@@ -4541,10 +5645,10 @@ function renderAddToPlaylistModal() {
       </div>
 
       ${
-        canVkOp
+        canProvOp
           ? `
-            <button class="${isInVk ? "btn-glass" : "btn-lime"}" id="modalToggleVkBtn" style="width:100%;border-radius:14px;padding:12px 16px">
-              ${isInVk ? `${SVG.trash}<span>Убрать из Моей музыки ВК</span>` : `${SVG.plus}<span>Добавить в Мою музыку ВК</span>`}
+            <button class="${isInLib ? "btn-glass" : "btn-lime"}" id="modalToggleVkBtn" style="width:100%;border-radius:14px;padding:12px 16px">
+              ${isInLib ? `${SVG.trash}<span>Убрать из ${escapeHtml(provName)}</span>` : `${SVG.plus}<span>Добавить в ${escapeHtml(provName)}</span>`}
             </button>
           `
           : ""
@@ -4588,8 +5692,8 @@ function renderAddToPlaylistModal() {
       const pl = state.customPlaylists.find((p) => p.id === row.getAttribute("data-toggle-track-pl"));
       if (!pl) return;
       if (pl.source === "shared" && pl.sharedId) {
-        if (!track.vkOwnerId && !track.vkAudioId && track.source === "local") {
-          showToast("В общую папку можно добавлять треки из VK Музыки");
+        if (track.source === "local") {
+          showToast("В общую папку можно добавлять треки из VK, Яндекс, SoundCloud и Spotify");
           return;
         }
         const sharedList = state.sharedFolderTracks[pl.id] || [];
@@ -4626,7 +5730,7 @@ function renderAddToPlaylistModal() {
         showToast(`Убрано из «${pl.title}»`);
       } else {
         pl.trackIds = [track.id, ...list];
-        if (track.source === "vk") state.likedTracksCache[track.id] = track;
+        if (track.source && track.source !== "local") state.likedTracksCache[track.id] = track;
         showToast(`Добавлено в «${pl.title}»`);
       }
       await api.saveCustomPlaylists(state.customPlaylists).catch(() => {});
@@ -4877,6 +5981,7 @@ function bindTopBarEvents() {
   });
 
   topSlot.querySelector("#topUserBtn")?.addEventListener("click", () => {
+    state.activeAuthProvider = null;
     state.vkModalOpen = true;
     state.vkError = "";
     renderVkModal();
@@ -4916,7 +6021,12 @@ function bindTopBarEvents() {
 function syncTopBarActiveState() {
   const topSlot = document.getElementById("topbarSlot");
   if (!topSlot) return;
-  const authKey = state.vkUser ? `${state.vkUser.id}|${getVkFirstName(state.vkUser)}|${state.vkUser.photo || ""}` : "anon";
+  const authKey = [
+    state.vkUser ? `vk:${state.vkUser.id}:${getVkFirstName(state.vkUser)}` : "",
+    state.ymUser ? `ym:${state.ymUser.uid}:${state.ymUser.name}` : "",
+    state.scUser ? `sc:${state.scUser.id}:${state.scUser.name}` : "",
+    state.spUser ? `sp:${state.spUser.id}:${state.spUser.name}` : "",
+  ].join("|") || "anon";
   if (!topSlot.firstElementChild || lastTopBarAuthKey !== authKey) {
     lastTopBarAuthKey = authKey;
     topSlot.innerHTML = renderTopBar();
@@ -4982,6 +6092,7 @@ function bindSidebarEvents(sbSlot) {
     renderPlaylistModal();
   });
   sbSlot.querySelector("#sbVkCard")?.addEventListener("click", () => {
+    state.activeAuthProvider = null;
     state.vkModalOpen = true;
     state.vkError = "";
     renderVkModal();
@@ -5017,7 +6128,7 @@ function updateDockInPlace() {
   const dock = dockSlot?.querySelector("#playerIslandDock");
   const cur = state.currentItem;
   const isRadio = Boolean(cur?.isRadio);
-  const isVkTrack = Boolean(cur && !isRadio && cur.vkOwnerId && cur.vkAudioId);
+  const isVkTrack = Boolean(cur && !isRadio && isStreamProviderTrack(cur));
   const desiredMode = !cur ? "empty" : isRadio ? "radio" : isVkTrack ? "vk" : "local";
   if (!dock || dock.getAttribute("data-dock-mode") !== desiredMode) {
     renderDockSlot();
@@ -5078,7 +6189,7 @@ function updateDockInPlace() {
         likeBtn.title = isLiked ? "Убрать из избранного" : "В избранное";
       }
     }
-    const isInMyVk = Boolean(isVkTrack && findMyVkTrack(cur));
+    const isInMyVk = Boolean(isVkTrack && findInProviderLibrary(cur));
     const vkIcon = isInMyVk ? SVG.checkCurrent : SVG.plus;
     for (const sel of ["#dockVkToggleBtn", "#mobVkToggleBtn"]) {
       const vb = dock.querySelector(sel);
@@ -5088,7 +6199,7 @@ function updateDockInPlace() {
           vb.dataset.inVk = String(isInMyVk);
           vb.innerHTML = vkIcon;
         }
-        vb.title = isInMyVk ? "Убрать из Моей музыки ВК" : "Добавить в Мою музыку ВК";
+        vb.title = isInMyVk ? "Убрать из моей медиатеки" : "Добавить в мою медиатеку";
       }
     }
     dock.querySelectorAll("[data-add-pl-track]").forEach((b) => b.setAttribute("data-add-pl-track", cur.id));
@@ -5143,8 +6254,8 @@ function patchMobileFullPlayerInPlace() {
         likeBtn.classList.toggle("active", isLiked);
         likeBtn.innerHTML = isLiked ? SVG.heartFill : SVG.heart;
       }
-      const isVkTrack = Boolean(cur.vkOwnerId && cur.vkAudioId);
-      const isInMyVk = Boolean(isVkTrack && findMyVkTrack(cur));
+      const isVkTrack = Boolean(isStreamProviderTrack(cur));
+      const isInMyVk = Boolean(isVkTrack && findInProviderLibrary(cur));
       const addBtn = el.querySelector("#mfpPrimaryAddBtn");
       if (addBtn) {
         addBtn.classList.toggle("active", isInMyVk);
@@ -5290,9 +6401,9 @@ function updatePlaybackUIOnly(opts = {}) {
     }
     const addBtn = row.querySelector("[data-add-pl-track]");
     if (addBtn) {
-      const inVk = Boolean(tr && findMyVkTrack(tr));
-      if (addBtn.classList.contains("liked") !== inVk) {
-        addBtn.classList.toggle("liked", inVk);
+      const inProv = Boolean(tr && findInProviderLibrary(tr));
+      if (addBtn.classList.contains("liked") !== inProv) {
+        addBtn.classList.toggle("liked", inProv);
       }
     }
   });
@@ -5438,6 +6549,46 @@ function bindViewEvents(viewSlot) {
     updateSearchResultsInPlace();
   });
 
+  viewSlot.querySelectorAll("[data-toggle-search-src]").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      const id = chip.getAttribute("data-toggle-search-src");
+      const has = state.searchSources.includes(id);
+      if (has && state.searchSources.length === 1) return;
+      state.searchSources = has
+        ? state.searchSources.filter((s) => s !== id)
+        : [...state.searchSources, id];
+      chip.classList.toggle("active", state.searchSources.includes(id));
+      if (state.searchQuery.trim()) {
+        performMusicSearch(state.searchQuery);
+      } else {
+        updateSearchResultsInPlace();
+      }
+    });
+  });
+
+  // Yandex My Wave & SoundCloud Trends inside Collections
+  viewSlot.querySelector("#playYmWaveBtn")?.addEventListener("click", () => {
+    if (state.ymWave.length > 0) playTrack(state.ymWave[0], state.ymWave, true);
+  });
+  viewSlot.querySelector("#refreshYmWaveBtn")?.addEventListener("click", () => loadYandexWave(true));
+  viewSlot.querySelectorAll("[data-play-ymwave]").forEach((row) => {
+    row.addEventListener("click", (e) => {
+      if (e.target.closest("button")) return;
+      const tr = state.ymWave.find((t) => t.id === row.getAttribute("data-play-ymwave"));
+      if (tr) playTrack(tr, state.ymWave, true);
+    });
+  });
+  viewSlot.querySelector("#playScChartsBtn")?.addEventListener("click", () => {
+    if (state.scCharts.length > 0) playTrack(state.scCharts[0], state.scCharts, false);
+  });
+  viewSlot.querySelectorAll("[data-play-scchart]").forEach((row) => {
+    row.addEventListener("click", (e) => {
+      if (e.target.closest("button")) return;
+      const tr = state.scCharts.find((t) => t.id === row.getAttribute("data-play-scchart"));
+      if (tr) playTrack(tr, state.scCharts, false);
+    });
+  });
+
   // Smooth lag-free Radio search & genre tags
   const rSearch = viewSlot.querySelector("#radioSearchInput");
   if (rSearch) {
@@ -5568,14 +6719,47 @@ function bindViewEvents(viewSlot) {
     });
   });
 
-  // VK connect / logout / switch triggers
+  // Multi-source hub & Settings provider connect / logout / like sync
   for (const id of ["emptyVkConnectBtn", "mixVkLoginBtn", "searchVkBtn", "plVkBtn", "settingsVkConnectBtn"]) {
     viewSlot.querySelector(`#${id}`)?.addEventListener("click", () => {
+      state.activeAuthProvider = id === "mixVkLoginBtn" ? "vk" : null;
       state.vkModalOpen = true;
       state.vkError = "";
       renderVkModal();
     });
   }
+  viewSlot.querySelectorAll("[data-settings-prov-connect]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.getAttribute("data-settings-prov-connect");
+      if (id === "soundcloud") {
+        startSoundcloudLogin();
+        return;
+      }
+      state.activeAuthProvider = id;
+      state.vkModalOpen = true;
+      state.vkError = "";
+      renderVkModal();
+    });
+  });
+  viewSlot.querySelectorAll("[data-settings-prov-logout]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.getAttribute("data-settings-prov-logout");
+      if (id === "vk") disconnectVk(false);
+      else if (id === "yandex") disconnectYandex(false);
+      else if (id === "soundcloud") disconnectSoundcloud(false);
+      else if (id === "spotify") disconnectSpotify(false);
+    });
+  });
+  viewSlot.querySelector("#toggleSyncLikesBtn")?.addEventListener("click", () => {
+    state.settings.syncLikes = !state.settings.syncLikes;
+    persistSettings(true);
+    renderApp(false);
+    showToast(
+      state.settings.syncLikes
+        ? "Синхронизация лайков между сервисами включена"
+        : "Синхронизация лайков выключена"
+    );
+  });
   viewSlot.querySelector("#refreshVkBtn")?.addEventListener("click", () => {
     if (state.vkToken) {
       showToast("Обновляем медиатеку VK...", 0);
@@ -6006,10 +7190,16 @@ window.addEventListener("ruztune-download-done", (e) => {
   }
 });
 
-// Native Rust Desktop Event Bridges
+// Native Rust Desktop & Mobile Event Bridges
 window.addEventListener("ruztune-vk-token", (e) => {
   const token = e.detail?.token;
   if (token) connectVkWithToken(token, false);
+});
+window.addEventListener("ruztune-provider-auth", (e) => {
+  const { provider, token } = e.detail || {};
+  if (!token) return;
+  if (provider === "yandex") connectYandex(token, false);
+  else if (provider === "soundcloud") connectSoundcloud(token, false);
 });
 
 function handlePlayerCommand(e) {
@@ -6189,6 +7379,7 @@ window.matchMedia("(prefers-color-scheme: light)").addEventListener("change", ()
 
 // ===== Bootstrap =====
 async function init() {
+  let savedProviders = {};
   try {
     const res = await api.getState();
     state.isDesktop = Boolean(res.desktop);
@@ -6197,6 +7388,7 @@ async function init() {
     state.musicDir = res.musicDir || "";
     state.downloadsDir = res.downloadsDir || "";
     const saved = res.state || {};
+    savedProviders = saved.providers || {};
     if (saved.settings) {
       const migratedTheme = saved.settings.theme === "system" ? "dark" : saved.settings.theme;
       const defHk = getDefaultHotkeys();
@@ -6232,12 +7424,15 @@ async function init() {
   applyPlaybackRate();
   renderApp(true);
   loadRadioStations();
+  loadSoundcloudCharts();
 
-  if (state.vkToken) {
-    connectVkWithToken(state.vkToken, true);
-  } else {
-    loadDailyMixes(false);
-  }
+  const tasks = [];
+  if (state.vkToken) tasks.push(connectVkWithToken(state.vkToken, true));
+  else loadDailyMixes(false);
+  if (savedProviders?.yandex?.token) tasks.push(connectYandex("", true));
+  if (savedProviders?.soundcloud?.oauthToken) tasks.push(connectSoundcloud("", true));
+  if (savedProviders?.spotify?.refreshToken || savedProviders?.spotify?.accessToken) tasks.push(connectSpotify(true));
+  if (tasks.length > 0) Promise.allSettled(tasks);
 }
 
 init();

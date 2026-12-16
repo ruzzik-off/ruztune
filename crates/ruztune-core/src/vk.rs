@@ -372,6 +372,39 @@ pub struct Search {
     q: String,
 }
 
+pub async fn search_raw(a: &App, raw_token: &str, q: &str, count: usize) -> Api<Vec<Value>> {
+    let v = call(
+        a,
+        token(raw_token),
+        "audio.search",
+        json!({"q": q, "count": count.min(100), "auto_complete": 1, "sort": 2}),
+    )
+    .await?;
+    Ok(tracks(&v))
+}
+
+pub async fn modify_internal(
+    a: &App,
+    raw_token: &str,
+    owner_id: i64,
+    audio_id: i64,
+    add: bool,
+) -> bool {
+    let action = if add { "audio.add" } else { "audio.delete" };
+    let ok_res = call(
+        a,
+        token(raw_token),
+        action,
+        json!({"owner_id": owner_id, "audio_id": audio_id}),
+    )
+    .await
+    .is_ok();
+    if ok_res {
+        *a.vk_lib_cache.lock().await = None;
+    }
+    ok_res
+}
+
 pub async fn search(State(a): State<Shared>, Json(r): Json<Search>) -> Api {
     let v = call(
         &a,

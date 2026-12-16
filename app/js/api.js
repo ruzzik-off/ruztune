@@ -57,7 +57,57 @@ export const api = {
   openVkUrl: (url) =>
     jsonReq("/api/vk/open-url", { method: "POST", body: JSON.stringify({ url }) }),
   prefetchTrack: (url, cover = "") =>
-    jsonReq("/api/vk/prefetch", { method: "POST", body: JSON.stringify({ url: url || "", cover: cover || "" }) }),
+    jsonReq("/api/media/prefetch", { method: "POST", body: JSON.stringify({ url: url || "", cover: cover || "" }) }),
+
+  // Multi-source Unified Search & Cross-Service Like Sync
+  unifiedSearch: (q, sources = ["vk", "yandex", "soundcloud", "spotify"]) =>
+    jsonReq("/api/search/unified", { method: "POST", body: JSON.stringify({ q, sources }) }),
+
+  syncLike: (track, liked) =>
+    jsonReq("/api/sync/like", { method: "POST", body: JSON.stringify({ track, liked }) }),
+
+  // Yandex Music (Device Flow + WebView + My Wave + Library)
+  yandexAuthStart: () => jsonReq("/api/yandex/auth/start", { method: "POST", body: "{}" }),
+  yandexAuthOpen: () => jsonReq("/api/yandex/auth/open", { method: "POST", body: "{}" }),
+  yandexAuthPoll: () => jsonReq("/api/yandex/auth/poll", { method: "POST", body: "{}" }),
+  yandexAuthCancel: () => jsonReq("/api/yandex/auth/cancel", { method: "POST", body: "{}" }),
+  yandexConnect: (token = "") =>
+    jsonReq("/api/yandex/connect", { method: "POST", body: JSON.stringify({ token }) }),
+  yandexDisconnect: () => jsonReq("/api/yandex/disconnect", { method: "POST", body: "{}" }),
+  getYandexPlaylistTracks: (ownerUid, kind) =>
+    jsonReq("/api/yandex/playlist_tracks", { method: "POST", body: JSON.stringify({ ownerUid, kind }) }),
+  addYandexTrack: (trackId) =>
+    jsonReq("/api/yandex/audio/add", { method: "POST", body: JSON.stringify({ trackId: String(trackId) }) }),
+  deleteYandexTrack: (trackId) =>
+    jsonReq("/api/yandex/audio/delete", { method: "POST", body: JSON.stringify({ trackId: String(trackId) }) }),
+  getYandexWave: (refresh = false) =>
+    jsonReq("/api/yandex/wave", { method: "POST", body: JSON.stringify({ refresh }) }),
+
+  // SoundCloud (Native Login + Charts + Library)
+  soundcloudAuthLogin: () => jsonReq("/api/soundcloud/auth/login", { method: "POST", body: "{}" }),
+  soundcloudConnect: (oauthToken = "") =>
+    jsonReq("/api/soundcloud/connect", { method: "POST", body: JSON.stringify({ oauthToken }) }),
+  soundcloudDisconnect: () => jsonReq("/api/soundcloud/disconnect", { method: "POST", body: "{}" }),
+  getSoundcloudPlaylistTracks: (playlistId) =>
+    jsonReq("/api/soundcloud/playlist_tracks", { method: "POST", body: JSON.stringify({ playlistId: String(playlistId) }) }),
+  addSoundcloudTrack: (trackId) =>
+    jsonReq("/api/soundcloud/audio/add", { method: "POST", body: JSON.stringify({ trackId: String(trackId) }) }),
+  deleteSoundcloudTrack: (trackId) =>
+    jsonReq("/api/soundcloud/audio/delete", { method: "POST", body: JSON.stringify({ trackId: String(trackId) }) }),
+  getSoundcloudCharts: () => jsonReq("/api/soundcloud/charts"),
+
+  // Spotify (OAuth PKCE + Premium librespot / Free Smart Mode)
+  spotifyAuthStart: () => jsonReq("/api/spotify/auth/start", { method: "POST", body: "{}" }),
+  spotifyAuthPoll: () => jsonReq("/api/spotify/auth/poll", { method: "POST", body: "{}" }),
+  spotifyAuthCancel: () => jsonReq("/api/spotify/auth/cancel", { method: "POST", body: "{}" }),
+  spotifyConnect: () => jsonReq("/api/spotify/connect", { method: "POST", body: "{}" }),
+  spotifyDisconnect: () => jsonReq("/api/spotify/disconnect", { method: "POST", body: "{}" }),
+  getSpotifyPlaylistTracks: (playlistId) =>
+    jsonReq("/api/spotify/playlist_tracks", { method: "POST", body: JSON.stringify({ playlistId: String(playlistId) }) }),
+  addSpotifyTrack: (trackId) =>
+    jsonReq("/api/spotify/audio/add", { method: "POST", body: JSON.stringify({ trackId: String(trackId) }) }),
+  deleteSpotifyTrack: (trackId) =>
+    jsonReq("/api/spotify/audio/delete", { method: "POST", body: JSON.stringify({ trackId: String(trackId) }) }),
 
   getVkPlaylistTracks: (token, ownerId, playlistId, accessKey = "") =>
     jsonReq("/api/vk/playlist_tracks", {

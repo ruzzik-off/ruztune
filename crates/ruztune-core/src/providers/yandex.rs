@@ -1,0 +1,911 @@
+use super::super::*;
+use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
+use ctr::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
+use futures_util::StreamExt;
+use hmac::{Hmac, Mac};
+use md5::{Digest as Md5Digest, Md5};
+use sha2::Sha256;
+use std::collections::HashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+type HmacSha256 = Hmac<Sha256>;
+type Aes128Ctr = ctr::Ctr128BE<aes::Aes128>;
+
+pub const YM_API: &str = "https://api.music.yandex.net";
+pub const YM_OAUTH_BASE: &str = "https://oauth.yandex.ru";
+pub const YM_CLIENT_ID: &str = "23cabbbdc6cd418abb4b39c32c41195d";
+pub const YM_CLIENT_SECRET: &str = "53bc75238f0c4d08a118e51fe9203300";
+pub const YM_FILE_SECRET: &str = "p93jhgh689SBReK6ghtw62";
+pub const YM_MD5_SALT: &str = "XGRlBW9FXlekgbPrRHuSiA";
+pub const YM_UA: &str = "Yandex-Music-API";
+pub const YM_CLIENT_HDR: &str = "YandexMusicAndroid/24023621";
+
+#[derive(Clone, Debug)]
+pub struct YandexDeviceSession {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_url: String,
+    pub expires_at: Instant,
+}
+
+#[derive(Clone, Debug)]
+struct CachedStreamInfo {
+    url: String,
+    content_type: String,
+    encraw_key: Option<[u8; 16]>,
+    expires_at: Instant,
+}
+
+static YM_STREAM_CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, CachedStreamInfo>>> =
+    std::sync::OnceLock::new();
+
+fn ym_stream_cache() -> &'static std::sync::Mutex<HashMap<String, CachedStreamInfo>> {
+    YM_STREAM_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+pub fn sign_file_info(
+    ts: u64,
+    track_id: &str,
+    quality: &str,
+    codecs: &str,
+    transports: &str,
+) -> String {
+    let payload = format!(
+        "{ts}{track_id}{quality}{}{transports}",
+        codecs.replace(',', "")
+    );
+    let mut mac =
+        HmacSha256::new_from_slice(YM_FILE_SECRET.as_bytes()).expect("valid HMAC key");
+    mac.update(payload.as_bytes());
+    let digest = mac.finalize().into_bytes();
+    STANDARD_NO_PAD.encode(digest)
+}
+
+pub fn sign_download_md5(path: &str, s: &str) -> String {
+    let trimmed = path.strip_prefix('/').unwrap_or(path);
+    let mut hasher = Md5::new();
+    hasher.update(YM_MD5_SALT.as_bytes());
+    hasher.update(trimmed.as_bytes());
+    hasher.update(s.as_bytes());
+    let out = hasher.finalize();
+    let mut hex = String::with_capacity(32);
+    for b in out {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    hex
+}
+
+pub fn parse_hex_key16(hex_str: &str) -> Option<[u8; 16]> {
+    let clean = hex_str.trim();
+    if clean.len() != 32 {
+        return None;
+    }
+    let mut key = [0u8; 16];
+    for (i, slot) in key.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&clean[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(key)
+}
+
+pub fn decrypt_encraw_slice(data: &[u8], key: &[u8; 16], byte_offset: u64) -> Vec<u8> {
+    let iv = [0u8; 16];
+    let mut cipher = Aes128Ctr::new(key.into(), &iv.into());
+    cipher.seek(byte_offset);
+    let mut out = data.to_vec();
+    cipher.apply_keystream(&mut out);
+    out
+}
+
+fn cover_url_from_uri(uri: Option<&str>) -> Value {
+    let Some(u) = uri.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Value::Null;
+    };
+    let clean = u.trim_start_matches("https://").trim_start_matches("http://");
+    let sized = clean.replace("%%", "400x400");
+    json!(format!("https://{sized}"))
+}
+
+fn normalize_track(t: &Value) -> Option<Value> {
+    let id_val = t.get("id")?;
+    let id = if let Some(s) = id_val.as_str() {
+        s.to_owned()
+    } else if let Some(n) = id_val.as_i64() {
+        n.to_string()
+    } else {
+        return None;
+    };
+    let title = t["title"].as_str().unwrap_or("").trim();
+    if title.is_empty() {
+        return None;
+    }
+    let version = t["version"].as_str().unwrap_or("").trim();
+    let full_title = if !version.is_empty() && !title.to_lowercase().contains(&version.to_lowercase())
+    {
+        format!("{title} ({version})")
+    } else {
+        title.to_owned()
+    };
+    let artist = t["artists"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| a["name"].as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Неизвестный исполнитель".into());
+    let album_obj = t["albums"].as_array().and_then(|a| a.first());
+    let album = album_obj
+        .and_then(|a| a["title"].as_str())
+        .unwrap_or("Яндекс Музыка");
+    let album_id = album_obj.and_then(|a| a["id"].as_i64()).unwrap_or(0);
+    let cover = cover_url_from_uri(
+        t["coverUri"]
+            .as_str()
+            .or_else(|| album_obj.and_then(|a| a["coverUri"].as_str())),
+    );
+    let duration_ms = t["durationMs"].as_u64().unwrap_or(0);
+    let available = t["available"].as_bool().unwrap_or(true);
+    let url = if available {
+        format!("/api/yandex/stream?id={}", library::encode(&id))
+    } else {
+        String::new()
+    };
+    Some(json!({
+        "id": format!("ym_{id}"),
+        "source": "yandex",
+        "nativeId": id,
+        "artist": artist,
+        "title": full_title,
+        "album": album,
+        "cover": cover,
+        "duration": duration_ms / 1000,
+        "url": url,
+        "rawUrl": "",
+        "canDownload": available,
+        "isPreviewOnly": false,
+        "providerMeta": { "albumId": album_id }
+    }))
+}
+
+async fn get_saved_token(a: &App) -> (String, i64, bool) {
+    let s = a.state.lock().await;
+    let ym = &s["providers"]["yandex"];
+    (
+        ym["token"].as_str().unwrap_or("").to_owned(),
+        ym["uid"].as_i64().unwrap_or(0),
+        ym["hasPlus"].as_bool().unwrap_or(false),
+    )
+}
+
+async fn ym_get(a: &App, token: &str, path: &str, query: &[(&str, String)]) -> Api<Value> {
+    if token.is_empty() {
+        return Err(bad("Сначала войдите в аккаунт Яндекс Музыки"));
+    }
+    let res = a
+        .client
+        .get(format!("{YM_API}{path}"))
+        .header(header::AUTHORIZATION, format!("OAuth {token}"))
+        .header(header::USER_AGENT, YM_UA)
+        .header("X-Yandex-Music-Client", YM_CLIENT_HDR)
+        .query(query)
+        .send()
+        .await?;
+    let status = res.status();
+    let val = res.json::<Value>().await.unwrap_or_else(|_| json!({}));
+    if !status.is_success() {
+        let msg = val["error"]["message"]
+            .as_str()
+            .or_else(|| val["error"]["name"].as_str())
+            .unwrap_or("Ошибка Яндекс Музыки");
+        return Err(Error(
+            if status.is_client_error() {
+                status
+            } else {
+                StatusCode::BAD_GATEWAY
+            },
+            msg.to_owned(),
+        ));
+    }
+    Ok(val["result"].clone())
+}
+
+async fn ym_post_form(a: &App, token: &str, path: &str, form: &[(&str, String)]) -> Api<Value> {
+    if token.is_empty() {
+        return Err(bad("Сначала войдите в аккаунт Яндекс Музыки"));
+    }
+    let res = a
+        .client
+        .post(format!("{YM_API}{path}"))
+        .header(header::AUTHORIZATION, format!("OAuth {token}"))
+        .header(header::USER_AGENT, YM_UA)
+        .header("X-Yandex-Music-Client", YM_CLIENT_HDR)
+        .form(form)
+        .send()
+        .await?;
+    let status = res.status();
+    let val = res.json::<Value>().await.unwrap_or_else(|_| json!({}));
+    if !status.is_success() {
+        let msg = val["error"]["message"]
+            .as_str()
+            .unwrap_or("Ошибка Яндекс Музыки");
+        return Err(Error(
+            if status.is_client_error() {
+                status
+            } else {
+                StatusCode::BAD_GATEWAY
+            },
+            msg.to_owned(),
+        ));
+    }
+    Ok(val["result"].clone())
+}
+
+pub async fn auth_start(State(a): State<Shared>) -> Api {
+    let oauth_url = format!(
+        "{YM_OAUTH_BASE}/authorize?response_type=token&client_id={YM_CLIENT_ID}"
+    );
+    // Try Yandex OAuth Device Flow first (QR + 8-char code, zero password entry!)
+    if let Ok(res) = a
+        .client
+        .post(format!("{YM_OAUTH_BASE}/device/code"))
+        .form(&[
+            ("client_id", YM_CLIENT_ID),
+            ("device_id", "ruztune-player"),
+            ("device_name", "RuzTune"),
+        ])
+        .send()
+        .await
+    {
+        if res.status().is_success() {
+            if let Ok(v) = res.json::<Value>().await {
+                if let (Some(dc), Some(uc), Some(vu)) = (
+                    v["device_code"].as_str(),
+                    v["user_code"].as_str(),
+                    v["verification_url"].as_str(),
+                ) {
+                    let ttl = v["expires_in"].as_u64().unwrap_or(300).min(600);
+                    let interval = v["interval"].as_u64().unwrap_or(5).clamp(2, 10);
+                    let qr_url = format!("{vu}?user_code={}", library::encode(uc));
+                    *a.ym_auth.lock().await = Some(YandexDeviceSession {
+                        device_code: dc.to_owned(),
+                        user_code: uc.to_owned(),
+                        verification_url: vu.to_owned(),
+                        expires_at: Instant::now() + Duration::from_secs(ttl),
+                    });
+                    return Ok(Json(json!({
+                        "ok": true,
+                        "mode": "device",
+                        "userCode": uc,
+                        "verificationUrl": vu,
+                        "qrUrl": qr_url,
+                        "oauthUrl": oauth_url,
+                        "interval": interval
+                    })));
+                }
+            }
+        }
+    }
+    // Seamless fallback: native Яндекс ID OAuth login window
+    *a.ym_auth.lock().await = None;
+    Ok(Json(json!({
+        "ok": true,
+        "mode": "oauth_window",
+        "oauthUrl": oauth_url
+    })))
+}
+
+pub async fn auth_open_window(State(a): State<Shared>) -> Api {
+    let oauth_url = format!(
+        "{YM_OAUTH_BASE}/authorize?response_type=token&client_id={YM_CLIENT_ID}"
+    );
+    a.bridge.open_provider_login("yandex", &oauth_url);
+    Ok(Json(json!({ "ok": true, "url": oauth_url })))
+}
+
+pub async fn auth_poll(State(a): State<Shared>) -> Api {
+    let session = { a.ym_auth.lock().await.clone() };
+    let Some(s) = session else {
+        return Ok(Json(json!({ "status": "idle" })));
+    };
+    if Instant::now() >= s.expires_at {
+        *a.ym_auth.lock().await = None;
+        return Ok(Json(json!({
+            "status": "expired",
+            "message": "Код Яндекс ID истёк. Нажмите «Обновить»."
+        })));
+    }
+    let res = a
+        .client
+        .post(format!("{YM_OAUTH_BASE}/token"))
+        .form(&[
+            ("grant_type", "device_code"),
+            ("code", s.device_code.as_str()),
+            ("client_id", YM_CLIENT_ID),
+            ("client_secret", YM_CLIENT_SECRET),
+        ])
+        .send()
+        .await?;
+    let v = res.json::<Value>().await.unwrap_or_else(|_| json!({}));
+    if let Some(tok) = v["access_token"].as_str().filter(|t| !t.is_empty()) {
+        *a.ym_auth.lock().await = None;
+        let refresh = v["refresh_token"].as_str().unwrap_or("").to_owned();
+        let _ = a
+            .update(|st| {
+                if !st["providers"].is_object() {
+                    st["providers"] = json!({});
+                }
+                if !st["providers"]["yandex"].is_object() {
+                    st["providers"]["yandex"] = json!({});
+                }
+                st["providers"]["yandex"]["token"] = json!(tok);
+                if !refresh.is_empty() {
+                    st["providers"]["yandex"]["refreshToken"] = json!(refresh);
+                }
+            })
+            .await;
+        return Ok(Json(json!({
+            "status": "authorized",
+            "token": tok
+        })));
+    }
+    match v["error"].as_str().unwrap_or("") {
+        "authorization_pending" | "slow_down" => Ok(Json(json!({ "status": "waiting" }))),
+        "expired_token" => {
+            *a.ym_auth.lock().await = None;
+            Ok(Json(json!({
+                "status": "expired",
+                "message": "Код Яндекс ID истёк. Создайте новый."
+            })))
+        }
+        "access_denied" => {
+            *a.ym_auth.lock().await = None;
+            Ok(Json(json!({
+                "status": "declined",
+                "message": "Вход отменён в Яндекс ID."
+            })))
+        }
+        _ => Ok(Json(json!({ "status": "waiting" }))),
+    }
+}
+
+pub async fn auth_cancel(State(a): State<Shared>) -> Api {
+    *a.ym_auth.lock().await = None;
+    Ok(ok())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct YandexConnectReq {
+    pub token: String,
+}
+
+async fn fetch_tracks_by_ids(a: &App, token: &str, ids: &[String]) -> Vec<Value> {
+    let mut out = Vec::with_capacity(ids.len());
+    for chunk in ids.chunks(180) {
+        let joined = chunk.join(",");
+        if let Ok(res) = ym_post_form(
+            a,
+            token,
+            "/tracks",
+            &[("track-ids", joined), ("with-positions", "false".into())],
+        )
+        .await
+        {
+            if let Some(arr) = res.as_array() {
+                for item in arr {
+                    if let Some(norm) = normalize_track(item) {
+                        out.push(norm);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub async fn connect(State(a): State<Shared>, Json(req): Json<YandexConnectReq>) -> Api {
+    let saved = get_saved_token(&a).await.0;
+    let tok = if !req.token.trim().is_empty() {
+        req.token.trim().to_owned()
+    } else {
+        saved
+    };
+    if tok.is_empty() {
+        return Err(bad("Сначала войдите в аккаунт Яндекс Музыки"));
+    }
+
+    let status = ym_get(&a, &tok, "/account/status", &[]).await?;
+    let acc = &status["account"];
+    let uid = acc["uid"]
+        .as_i64()
+        .ok_or_else(|| bad("Не удалось получить профиль Яндекс Музыки"))?;
+    let login = acc["login"].as_str().unwrap_or("").to_owned();
+    let display_name = acc["displayName"]
+        .as_str()
+        .or_else(|| acc["fullName"].as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if login.is_empty() { "Яндекс" } else { &login })
+        .to_owned();
+    let has_plus = status["plus"]["hasPlus"].as_bool().unwrap_or(false)
+        || status["subscription"]["autoRenewable"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty());
+
+    let user = json!({
+        "uid": uid,
+        "login": login,
+        "displayName": display_name,
+        "hasPlus": has_plus,
+        "avatar": Value::Null
+    });
+
+    a.update(|s| {
+        if !s["providers"].is_object() {
+            s["providers"] = json!({});
+        }
+        let refresh = s["providers"]["yandex"]["refreshToken"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        s["providers"]["yandex"] = json!({
+            "token": tok,
+            "refreshToken": refresh,
+            "uid": uid,
+            "login": login,
+            "displayName": display_name,
+            "hasPlus": has_plus
+        });
+    })
+    .await?;
+
+    let (likes_res, pls_res) = tokio::join!(
+        ym_get(&a, &tok, &format!("/users/{uid}/likes/tracks"), &[]),
+        ym_get(&a, &tok, &format!("/users/{uid}/playlists/list"), &[])
+    );
+
+    let track_ids: Vec<String> = likes_res
+        .ok()
+        .and_then(|v| v["library"]["tracks"].as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|t| {
+            let id = t["id"]
+                .as_str()
+                .map(String::from)
+                .or_else(|| t["id"].as_i64().map(|n| n.to_string()))?;
+            let alb = t["albumId"]
+                .as_str()
+                .map(String::from)
+                .or_else(|| t["albumId"].as_i64().map(|n| n.to_string()));
+            Some(match alb {
+                Some(a_id) if !a_id.is_empty() => format!("{id}:{a_id}"),
+                _ => id,
+            })
+        })
+        .collect();
+    let total_count = track_ids.len();
+    let tracks = fetch_tracks_by_ids(&a, &tok, &track_ids).await;
+
+    let playlists: Vec<Value> = pls_res
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|p| {
+            let kind = p["kind"].as_i64()?;
+            let owner_uid = p["owner"]["uid"].as_i64().unwrap_or(uid);
+            let title = p["title"].as_str().unwrap_or("Плейлист").to_owned();
+            let count = p["trackCount"].as_u64().unwrap_or(0);
+            let cover = cover_url_from_uri(
+                p["ogImage"]
+                    .as_str()
+                    .or_else(|| p["cover"]["uri"].as_str())
+                    .or_else(|| p["cover"]["itemsUri"][0].as_str()),
+            );
+            Some(json!({
+                "id": format!("ympl_{owner_uid}_{kind}"),
+                "source": "yandex",
+                "ymOwnerUid": owner_uid,
+                "ymKind": kind,
+                "title": title,
+                "count": count,
+                "cover": cover
+            }))
+        })
+        .collect();
+
+    Ok(Json(json!({
+        "ok": true,
+        "user": user,
+        "tracks": tracks,
+        "totalCount": total_count,
+        "playlists": playlists
+    })))
+}
+
+pub async fn disconnect(State(a): State<Shared>) -> Api {
+    *a.ym_auth.lock().await = None;
+    a.bridge.clear_provider_session("yandex");
+    a.update(|s| {
+        if let Some(obj) = s["providers"].as_object_mut() {
+            obj.remove("yandex");
+        }
+    })
+    .await
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct YandexPlReq {
+    pub owner_uid: i64,
+    pub kind: i64,
+}
+
+pub async fn playlist_tracks(State(a): State<Shared>, Json(req): Json<YandexPlReq>) -> Api {
+    let (tok, my_uid, _) = get_saved_token(&a).await;
+    let uid = if req.owner_uid > 0 {
+        req.owner_uid
+    } else {
+        my_uid
+    };
+    let res = ym_get(
+        &a,
+        &tok,
+        &format!("/users/{uid}/playlists/{}", req.kind),
+        &[],
+    )
+    .await?;
+    let mut tracks = Vec::new();
+    let mut missing_ids = Vec::new();
+    if let Some(arr) = res["tracks"].as_array() {
+        for entry in arr {
+            if let Some(t) = entry.get("track").and_then(normalize_track) {
+                tracks.push(t);
+            } else if let Some(id) = entry["id"]
+                .as_str()
+                .map(String::from)
+                .or_else(|| entry["id"].as_i64().map(|n| n.to_string()))
+            {
+                missing_ids.push(id);
+            }
+        }
+    }
+    if !missing_ids.is_empty() {
+        tracks.extend(fetch_tracks_by_ids(&a, &tok, &missing_ids).await);
+    }
+    Ok(Json(json!({ "ok": true, "tracks": tracks })))
+}
+
+pub async fn search_internal(a: &App, query: &str, limit: usize) -> Vec<Value> {
+    let (tok, _, _) = get_saved_token(a).await;
+    if tok.is_empty() || query.trim().is_empty() {
+        return vec![];
+    }
+    let Ok(res) = ym_get(
+        a,
+        &tok,
+        "/search",
+        &[
+            ("text", query.trim().to_owned()),
+            ("type", "track".into()),
+            ("page", "0".into()),
+            ("nocorrect", "false".into()),
+        ],
+    )
+    .await
+    else {
+        return vec![];
+    };
+    res["tracks"]["results"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(normalize_track)
+                .take(limit)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub async fn like_internal(a: &App, track_id: &str, liked: bool) -> bool {
+    let (tok, uid, _) = get_saved_token(a).await;
+    if tok.is_empty() || uid <= 0 || track_id.trim().is_empty() {
+        return false;
+    }
+    let action = if liked { "add-multiple" } else { "remove" };
+    ym_post_form(
+        a,
+        &tok,
+        &format!("/users/{uid}/likes/tracks/{action}"),
+        &[("track-ids", track_id.trim().to_owned())],
+    )
+    .await
+    .is_ok()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct YandexTrackReq {
+    pub track_id: String,
+}
+
+pub async fn modify_like(
+    State(a): State<Shared>,
+    Path(action): Path<String>,
+    Json(req): Json<YandexTrackReq>,
+) -> Api {
+    let liked = match action.as_str() {
+        "add" => true,
+        "delete" | "remove" => false,
+        _ => return Err(bad("Unknown action")),
+    };
+    if !like_internal(&a, &req.track_id, liked).await {
+        return Err(bad("Не удалось обновить медиатеку Яндекс Музыки"));
+    }
+    Ok(ok())
+}
+
+pub async fn wave(State(a): State<Shared>) -> Api {
+    let (tok, _, _) = get_saved_token(&a).await;
+    if tok.is_empty() {
+        return Ok(Json(json!({ "ok": true, "tracks": [] })));
+    }
+    let res = ym_get(
+        &a,
+        &tok,
+        "/rotor/station/user:onyourwave/tracks",
+        &[("settings2", "true".into())],
+    )
+    .await?;
+    let tracks: Vec<Value> = res["sequence"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("track").and_then(normalize_track))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(Json(json!({
+        "ok": true,
+        "batchId": res["batchId"],
+        "tracks": tracks
+    })))
+}
+
+fn xml_tag(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let (_, after) = xml.split_once(&open)?;
+    let (val, _) = after.split_once(&close)?;
+    Some(val.trim().to_owned())
+}
+
+async fn resolve_stream_info(a: &App, track_id: &str) -> Api<CachedStreamInfo> {
+    let clean_id = track_id.trim();
+    if clean_id.is_empty() {
+        return Err(bad("Invalid Yandex track id"));
+    }
+    let now = Instant::now();
+    if let Ok(map) = ym_stream_cache().lock() {
+        if let Some(hit) = map.get(clean_id) {
+            if now < hit.expires_at {
+                return Ok(hit.clone());
+            }
+        }
+    }
+
+    let (tok, _, has_plus) = get_saved_token(a).await;
+    if tok.is_empty() {
+        return Err(bad("Сначала войдите в аккаунт Яндекс Музыки"));
+    }
+
+    // 1. Try modern /get-file-info (supports high-bitrate AAC/MP3/FLAC-MP4 & encraw)
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let quality = if has_plus { "lossless" } else { "normal" };
+    let codecs = if has_plus {
+        "flac-mp4,aac-mp4,aac,mp3"
+    } else {
+        "aac-mp4,aac,mp3"
+    };
+    let transports = "raw,encraw";
+    let sign = sign_file_info(ts, clean_id, quality, codecs, transports);
+    if let Ok(fi) = ym_get(
+        a,
+        &tok,
+        "/get-file-info",
+        &[
+            ("ts", ts.to_string()),
+            ("trackId", clean_id.to_owned()),
+            ("quality", quality.into()),
+            ("codecs", codecs.into()),
+            ("transports", transports.into()),
+            ("sign", sign),
+        ],
+    )
+    .await
+    {
+        let dl = &fi["downloadInfo"];
+        if let Some(url) = dl["url"].as_str().filter(|u| u.starts_with("https://")) {
+            let codec = dl["codec"].as_str().unwrap_or("mp3").to_lowercase();
+            let ct = if codec.contains("mp4") || codec.contains("aac") {
+                "audio/mp4"
+            } else if codec.contains("flac") {
+                "audio/flac"
+            } else {
+                "audio/mpeg"
+            };
+            let transport = dl["transport"].as_str().unwrap_or("raw");
+            let encraw_key = if transport == "encraw" {
+                dl["key"].as_str().and_then(parse_hex_key16)
+            } else {
+                None
+            };
+            if transport != "encraw" || encraw_key.is_some() {
+                let info = CachedStreamInfo {
+                    url: url.to_owned(),
+                    content_type: ct.to_owned(),
+                    encraw_key,
+                    expires_at: Instant::now() + Duration::from_secs(180),
+                };
+                if let Ok(mut map) = ym_stream_cache().lock() {
+                    if map.len() > 128 {
+                        map.retain(|_, v| now < v.expires_at);
+                    }
+                    map.insert(clean_id.to_owned(), info.clone());
+                }
+                return Ok(info);
+            }
+        }
+    }
+
+    // 2. Classic reliable fallback: /tracks/{id}/download-info -> XML -> MD5 signed MP3
+    let infos = ym_get(a, &tok, &format!("/tracks/{clean_id}/download-info"), &[]).await?;
+    let best = infos
+        .as_array()
+        .and_then(|arr| {
+            arr.iter()
+                .filter(|v| v["codec"].as_str() == Some("mp3"))
+                .max_by_key(|v| v["bitrateInKbps"].as_u64().unwrap_or(0))
+                .or_else(|| {
+                    arr.iter()
+                        .max_by_key(|v| v["bitrateInKbps"].as_u64().unwrap_or(0))
+                })
+        })
+        .ok_or_else(|| bad("Аудиопоток Яндекс Музыки недоступен"))?;
+    let info_url = best["downloadInfoUrl"]
+        .as_str()
+        .ok_or_else(|| bad("Нет ссылки на поток Яндекс Музыки"))?;
+    let xml = a
+        .client
+        .get(info_url)
+        .header(header::USER_AGENT, YM_UA)
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    let host = xml_tag(&xml, "host").ok_or_else(|| bad("Некорректный XML Яндекс Музыки"))?;
+    let path = xml_tag(&xml, "path").ok_or_else(|| bad("Некорректный XML Яндекс Музыки"))?;
+    let xts = xml_tag(&xml, "ts").ok_or_else(|| bad("Некорректный XML Яндекс Музыки"))?;
+    let s = xml_tag(&xml, "s").ok_or_else(|| bad("Некорректный XML Яндекс Музыки"))?;
+    let md5_sign = sign_download_md5(&path, &s);
+    let direct_url = format!("https://{host}/get-mp3/{md5_sign}/{xts}{path}");
+    let codec = best["codec"].as_str().unwrap_or("mp3");
+    let ct = if codec == "aac" {
+        "audio/aac"
+    } else {
+        "audio/mpeg"
+    };
+    let info = CachedStreamInfo {
+        url: direct_url,
+        content_type: ct.to_owned(),
+        encraw_key: None,
+        expires_at: Instant::now() + Duration::from_secs(180),
+    };
+    if let Ok(mut map) = ym_stream_cache().lock() {
+        if map.len() > 128 {
+            map.retain(|_, v| now < v.expires_at);
+        }
+        map.insert(clean_id.to_owned(), info.clone());
+    }
+    Ok(info)
+}
+
+fn parse_range_start(headers: &HeaderMap) -> u64 {
+    headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("bytes="))
+        .and_then(|s| s.split('-').next())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+#[derive(Deserialize)]
+pub struct YandexStreamQuery {
+    pub id: String,
+}
+
+pub async fn stream(
+    State(a): State<Shared>,
+    headers: HeaderMap,
+    Query(q): Query<YandexStreamQuery>,
+) -> Api<Response> {
+    let info = resolve_stream_info(&a, &q.id).await?;
+    let Some(key) = info.encraw_key else {
+        return media::proxy_url(&info.url, &headers, false).await;
+    };
+    let start_offset = parse_range_start(&headers);
+    let res = media::fetch_remote_url(&info.url, &headers).await?;
+    let status = res.status();
+    let mut out = Response::builder()
+        .status(status)
+        .header("x-content-type-options", "nosniff")
+        .header(header::CONTENT_TYPE, info.content_type);
+    for k in [
+        header::CONTENT_LENGTH,
+        header::CONTENT_RANGE,
+        header::ACCEPT_RANGES,
+    ] {
+        if let Some(v) = res.headers().get(&k) {
+            out = out.header(k, v);
+        }
+    }
+    let iv = [0u8; 16];
+    let mut cipher = Aes128Ctr::new(&key.into(), &iv.into());
+    cipher.seek(start_offset);
+    let decrypted_stream = res.bytes_stream().map(move |chunk_res| {
+        chunk_res.map(|chunk| {
+            let mut buf = chunk.to_vec();
+            cipher.apply_keystream(&mut buf);
+            axum::body::Bytes::from(buf)
+        })
+    });
+    Ok(out.body(Body::from_stream(decrypted_stream)).unwrap())
+}
+
+pub async fn fetch_download_bytes(a: &App, track_id: &str) -> Api<Vec<u8>> {
+    let info = resolve_stream_info(a, track_id).await?;
+    let res = media::fetch_remote_url(&info.url, &HeaderMap::new()).await?;
+    let bytes = media::read_bounded(res).await?;
+    if let Some(key) = info.encraw_key {
+        Ok(decrypt_encraw_slice(&bytes, &key, 0))
+    } else {
+        Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn yandex_hmac_md5_and_encraw_roundtrip() {
+        let sig = sign_file_info(
+            1700000000,
+            "117708948",
+            "lossless",
+            "flac-mp4,aac,mp3",
+            "raw,encraw",
+        );
+        assert_eq!(sig.len(), 43);
+        assert!(!sig.ends_with('='));
+
+        let md5_sig = sign_download_md5("/get-mp3/test/file.mp3", "abc123");
+        assert_eq!(md5_sig.len(), 32);
+
+        let key = parse_hex_key16("00112233445566778899aabbccddeeff").unwrap();
+        let plain = b"RuzTune Yandex Music encraw streaming AES-CTR test payload 1234567890!";
+        let encrypted = decrypt_encraw_slice(plain, &key, 0);
+        assert_ne!(encrypted.as_slice(), plain);
+        assert_eq!(decrypt_encraw_slice(&encrypted, &key, 0).as_slice(), plain);
+        // Verify seeking into middle of encrypted stream matches plaintext slice!
+        let mid_plain = decrypt_encraw_slice(&encrypted[17..45], &key, 17);
+        assert_eq!(mid_plain.as_slice(), &plain[17..45]);
+    }
+}

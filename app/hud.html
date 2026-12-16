@@ -294,7 +294,7 @@
               <button class="ibtn" id="btnPrev" title="Предыдущий">${SVG.prev}</button>
               <button class="pbtn" id="btnPlay" title="Пауза / Старт">${SVG.play}</button>
               <button class="ibtn" id="btnNext" title="Следующий">${SVG.next}</button>
-              <button class="vk-add-btn" id="btnVkToggle" title="Добавить в Мою музыку ВК">${SVG.plus}</button>
+              <button class="vk-add-btn" id="btnVkToggle" title="Добавить в мою медиатеку">${SVG.plus}</button>
               <button class="close-btn" id="btnClose" title="Закрыть HUD">${SVG.close}</button>
             </div>
           </div>
@@ -310,7 +310,7 @@
                 <div class="album" id="hudAlbum">RuzTune</div>
               </div>
               <div class="top-actions">
-                <button class="vk-add-btn" id="btnVkToggle" title="Добавить в Мою музыку ВК">${SVG.plus}</button>
+                <button class="vk-add-btn" id="btnVkToggle" title="Добавить в мою медиатеку">${SVG.plus}</button>
                 <button class="close-btn" id="btnClose" title="Закрыть HUD">${SVG.close}</button>
               </div>
             </div>
@@ -418,8 +418,8 @@
           vkBtn.classList.toggle("in-vk", Boolean(np.inVkLibrary));
           vkBtn.innerHTML = np.inVkLibrary ? SVG.check : SVG.plus;
           vkBtn.title = np.inVkLibrary
-            ? "Убрать из Моей музыки ВК"
-            : "Добавить в Мою музыку ВК";
+            ? "Убрать из моей медиатеки"
+            : "Добавить в мою медиатеку";
         }
       } catch (e) {}
     }

@@ -14,6 +14,8 @@ extern "C" {
     fn ruztune_login();
     fn ruztune_open_url(url: *const c_char);
     fn ruztune_clear_vk();
+    fn ruztune_provider_login(provider: *const c_char, url: *const c_char);
+    fn ruztune_clear_provider(provider: *const c_char);
     fn ruztune_download(url: *const c_char, filename: *const c_char);
 }
 
@@ -68,6 +70,20 @@ impl PlatformBridge for Ios {
 
     fn clear_vk_session(&self) {
         unsafe { ruztune_clear_vk() }
+    }
+
+    fn open_provider_login(&self, provider: &str, url: &str) {
+        let (Ok(p), Ok(u)) = (CString::new(provider), CString::new(url)) else {
+            return;
+        };
+        unsafe { ruztune_provider_login(p.as_ptr(), u.as_ptr()) }
+    }
+
+    fn clear_provider_session(&self, provider: &str) {
+        let Ok(p) = CString::new(provider) else {
+            return;
+        };
+        unsafe { ruztune_clear_provider(p.as_ptr()) }
     }
 
     fn download_track(&self, path: &str, filename: &str) -> bool {

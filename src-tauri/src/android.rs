@@ -84,6 +84,27 @@ impl PlatformBridge for Android {
         self.dispatch("vk-logout".into());
     }
 
+    fn open_provider_login(&self, provider: &str, url: &str) {
+        self.dispatch(
+            serde_json::json!({
+                "type": "provider-login",
+                "provider": provider,
+                "url": url
+            })
+            .to_string(),
+        );
+    }
+
+    fn clear_provider_session(&self, provider: &str) {
+        self.dispatch(
+            serde_json::json!({
+                "type": "provider-logout",
+                "provider": provider
+            })
+            .to_string(),
+        );
+    }
+
     fn download_track(&self, path: &str, filename: &str) -> bool {
         let Some(base) = BASE_URL.get() else {
             return false;

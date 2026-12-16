@@ -397,6 +397,22 @@ async fn relay(res: reqwest::Response, image: bool) -> Api<Response> {
         .unwrap())
 }
 
+pub(crate) async fn proxy_url(raw: &str, h: &HeaderMap, image: bool) -> Api<Response> {
+    proxy(raw, h, image).await
+}
+
+pub(crate) async fn fetch_remote_url(raw: &str, h: &HeaderMap) -> Api<reqwest::Response> {
+    remote(parse(raw)?, h).await
+}
+
+pub(crate) async fn read_bounded(res: reqwest::Response) -> Api<Vec<u8>> {
+    bounded(res).await
+}
+
+pub(crate) async fn fetch_download_url(raw: &str) -> Api<Vec<u8>> {
+    fetch_download_bytes(raw).await
+}
+
 pub async fn stream(uri: Uri, headers: HeaderMap, Query(src): Query<Source>) -> Api<Response> {
     proxy(&src.url, &headers, uri.path() == "/api/cover-proxy").await
 }
@@ -1021,6 +1037,13 @@ async fn local(a: &App, src: &str) -> Api<PathBuf> {
     Ok(path)
 }
 
+fn extract_query_param(raw: &str, prefix: &str, param: &str) -> Option<String> {
+    let q = raw.strip_prefix(prefix)?;
+    url::form_urlencoded::parse(q.as_bytes())
+        .find(|(k, _)| k == param)
+        .map(|(_, v)| v.into_owned())
+}
+
 pub async fn download(
     State(a): State<Shared>,
     Query(src): Query<Source>,
@@ -1032,6 +1055,24 @@ pub async fn download(
             .await
             .unwrap()
             .into_response()
+    } else if let Some(ym_id) = extract_query_param(&src.url, "/api/yandex/stream?", "id") {
+        let bytes = providers::yandex::fetch_download_bytes(&a, &ym_id).await?;
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "audio/mpeg")
+            .header(header::CONTENT_LENGTH, bytes.len())
+            .header("x-content-type-options", "nosniff")
+            .body(Body::from(bytes))
+            .unwrap()
+    } else if let Some(sc_id) = extract_query_param(&src.url, "/api/soundcloud/stream?", "id") {
+        let bytes = providers::soundcloud::fetch_download_bytes(&a, &sc_id).await?;
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "audio/mpeg")
+            .header(header::CONTENT_LENGTH, bytes.len())
+            .header("x-content-type-options", "nosniff")
+            .body(Body::from(bytes))
+            .unwrap()
     } else {
         let parsed = parse(&src.url)?;
         if parsed.path().ends_with(".m3u8") {
@@ -1082,6 +1123,10 @@ pub async fn download(
 pub async fn save(State(a): State<Shared>, Json(src): Json<Source>) -> Api {
     let bytes = if src.url.starts_with("/music/") {
         fs::read(local(&a, &src.url).await?).await?
+    } else if let Some(ym_id) = extract_query_param(&src.url, "/api/yandex/stream?", "id") {
+        providers::yandex::fetch_download_bytes(&a, &ym_id).await?
+    } else if let Some(sc_id) = extract_query_param(&src.url, "/api/soundcloud/stream?", "id") {
+        providers::soundcloud::fetch_download_bytes(&a, &sc_id).await?
     } else {
         fetch_download_bytes(&src.url).await?
     };

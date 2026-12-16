@@ -36,6 +36,33 @@ public func clearVkSession() {
     }
 }
 
+@_cdecl("ruztune_provider_login")
+public func openProviderLogin(_ providerPtr: UnsafePointer<CChar>, _ urlPtr: UnsafePointer<CChar>) {
+    let provider = String(cString: providerPtr)
+    let urlStr = String(cString: urlPtr)
+    DispatchQueue.main.async {
+        guard let url = URL(string: urlStr), url.scheme == "https" else { return }
+        if provider == "spotify" {
+            UIApplication.shared.open(url, options: [:], completionHandler: nil)
+            return
+        }
+        guard let view = Player.shared.view,
+              let root = view.window?.rootViewController,
+              root.presentedViewController == nil else { return }
+        let vc = ProviderLogin(player: view, provider: provider, startUrl: url)
+        root.present(UINavigationController(rootViewController: vc), animated: true)
+    }
+}
+
+@_cdecl("ruztune_clear_provider")
+public func clearProviderSession(_ providerPtr: UnsafePointer<CChar>) {
+    _ = String(cString: providerPtr)
+    DispatchQueue.main.async {
+        let store = WKWebsiteDataStore.default()
+        store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: Date(timeIntervalSince1970: 0)) {}
+    }
+}
+
 @_cdecl("ruztune_open_url")
 public func openExternalVkUrl(_ urlPtr: UnsafePointer<CChar>) {
     let urlStr = String(cString: urlPtr)
@@ -43,7 +70,13 @@ public func openExternalVkUrl(_ urlPtr: UnsafePointer<CChar>) {
         guard let url = URL(string: urlStr),
               url.scheme == "https",
               let host = url.host?.lowercased(),
-              ["qr.vk.ru", "id.vk.ru", "vk.ru", "qr.vk.com", "id.vk.com", "vk.com"].contains(host) else { return }
+              [
+                "qr.vk.ru", "id.vk.ru", "vk.ru",
+                "qr.vk.com", "id.vk.com", "vk.com",
+                "ya.ru", "oauth.yandex.ru", "passport.yandex.ru", "id.yandex.ru", "music.yandex.ru",
+                "accounts.spotify.com",
+                "soundcloud.com", "secure.soundcloud.com"
+              ].contains(host) else { return }
         UIApplication.shared.open(url, options: [:], completionHandler: nil)
     }
 }

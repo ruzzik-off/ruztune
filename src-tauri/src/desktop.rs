@@ -80,6 +80,21 @@ fn captured(url: &Url) -> Option<String> {
         .find(|(k, v)| k == "access_token" && !v.is_empty())
         .map(|(_, v)| v.into_owned())
 }
+fn captured_yandex(url: &Url) -> Option<String> {
+    if url.scheme() != "https" {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    if !matches!(
+        host.as_str(),
+        "music.yandex.ru" | "oauth.yandex.ru" | "music.yandex.com" | "oauth.yandex.com"
+    ) {
+        return None;
+    }
+    url::form_urlencoded::parse(url.fragment()?.as_bytes())
+        .find(|(k, v)| k == "access_token" && !v.is_empty())
+        .map(|(_, v)| v.into_owned())
+}
 fn dispatch(main: &WebviewWindow, name: &str, detail: serde_json::Value) {
     let _ = main.eval(format!(
         "window.dispatchEvent(new CustomEvent('ruztune-{name}',{{detail:{detail}}}))"
@@ -244,6 +259,102 @@ impl PlatformBridge for Desktop {
         if let Some(w) = self.app.get_webview_window("vk-login") {
             let _ = w.clear_all_browsing_data();
             let _ = w.destroy();
+        }
+    }
+    fn clear_provider_session(&self, provider: &str) {
+        let label = format!("provider-login-{provider}");
+        if let Some(w) = self.app.get_webview_window(&label) {
+            let _ = w.clear_all_browsing_data();
+            let _ = w.destroy();
+        }
+    }
+    fn open_provider_login(&self, provider: &str, url: &str) {
+        let Ok(parsed) = Url::parse(url) else {
+            return;
+        };
+        if parsed.scheme() != "https" {
+            return;
+        }
+        // Spotify PKCE uses system browser -> http://127.0.0.1:<port>/login loopback callback
+        // so Google/Apple SSO inside Spotify never hits embedded-WebView restrictions.
+        if provider == "spotify" {
+            let _ = self.open_external_url(url);
+            return;
+        }
+        let label = format!("provider-login-{provider}");
+        if let Some(w) = self.app.get_webview_window(&label) {
+            let _ = w.show();
+            let _ = w.unminimize();
+            let _ = w.set_focus();
+            return;
+        }
+        let title = match provider {
+            "yandex" => "Яндекс ID",
+            "soundcloud" => "SoundCloud",
+            _ => "Вход",
+        };
+        let app = self.app.clone();
+        let prov = provider.to_owned();
+        let lbl = label.clone();
+        let builder = WebviewWindowBuilder::new(&self.app, &label, WebviewUrl::External(parsed))
+            .incognito(true)
+            .title(title)
+            .inner_size(510., 710.)
+            .on_navigation(move |nav_url| {
+                if prov == "yandex" {
+                    if let Some(token) = captured_yandex(nav_url) {
+                        if let Some(main) = app.get_webview_window("main") {
+                            dispatch(
+                                &main,
+                                "provider-auth",
+                                serde_json::json!({"provider": "yandex", "token": token}),
+                            );
+                        }
+                        let handle = app.clone();
+                        let close_lbl = lbl.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(w) = handle.get_webview_window(&close_lbl) {
+                                let _ = w.destroy();
+                            }
+                        });
+                        return false;
+                    }
+                }
+                nav_url.scheme() == "https"
+            });
+        if builder.build().is_ok() && provider == "soundcloud" {
+            // Read cookies from a dedicated thread (never inside on_navigation) to avoid WebView2 deadlock on Windows.
+            let poll_app = self.app.clone();
+            let poll_lbl = label;
+            std::thread::spawn(move || {
+                let sc_url = Url::parse("https://soundcloud.com").unwrap();
+                for _ in 0..600 {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    let Some(win) = poll_app.get_webview_window(&poll_lbl) else {
+                        break;
+                    };
+                    let cookies_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        win.cookies_for_url(sc_url.clone())
+                    }));
+                    if let Ok(Ok(cookies)) = cookies_res {
+                        if let Some(tok) = cookies
+                            .into_iter()
+                            .find(|c| c.name() == "oauth_token" && !c.value().trim().is_empty())
+                            .map(|c| c.value().trim().to_owned())
+                        {
+                            if let Some(main) = poll_app.get_webview_window("main") {
+                                dispatch(
+                                    &main,
+                                    "provider-auth",
+                                    serde_json::json!({"provider": "soundcloud", "token": tok}),
+                                );
+                            }
+                            let _ = win.destroy();
+                            break;
+                        }
+                    }
+                }
+            });
         }
     }
     fn open_vk_login(&self) {

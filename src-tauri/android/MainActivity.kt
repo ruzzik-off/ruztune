@@ -245,6 +245,16 @@ class MainActivity : TauriActivity() {
                     val url = obj.optString("url", "")
                     openExternalVkUrl(url)
                 }
+                "provider-login" -> {
+                    val provider = obj.optString("provider", "")
+                    val url = obj.optString("url", "")
+                    if (provider.isNotBlank() && url.isNotBlank()) {
+                        openProviderLogin(provider, url)
+                    }
+                }
+                "provider-logout" -> {
+                    clearVkSession()
+                }
                 else -> MediaPlaybackService.sync(this, obj)
             }
         } catch (error: Throwable) {
@@ -257,11 +267,18 @@ class MainActivity : TauriActivity() {
             val uri = Uri.parse(urlStr)
             val host = uri.host?.lowercase() ?: return
             if (uri.scheme != "https") return
-            if (host !in setOf("qr.vk.ru", "id.vk.ru", "vk.ru", "qr.vk.com", "id.vk.com", "vk.com")) return
+            if (host !in setOf(
+                    "qr.vk.ru", "id.vk.ru", "vk.ru",
+                    "qr.vk.com", "id.vk.com", "vk.com",
+                    "ya.ru", "oauth.yandex.ru", "passport.yandex.ru", "id.yandex.ru", "music.yandex.ru",
+                    "accounts.spotify.com",
+                    "soundcloud.com", "secure.soundcloud.com"
+                )
+            ) return
             val intent = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             startActivity(intent)
         } catch (error: Throwable) {
-            Log.w("RuzTune", "Failed to open external VK URL", error)
+            Log.w("RuzTune", "Failed to open external auth URL", error)
         }
     }
 
@@ -417,5 +434,134 @@ class MainActivity : TauriActivity() {
         }
         dialog.show()
         browser.loadUrl("https://oauth.vk.com/authorize?client_id=6463690&display=page&redirect_uri=https://oauth.vk.com/blank.html&scope=audio,offline&response_type=token&revoke=1&v=5.131")
+    }
+
+    private fun extractCookie(cookieStr: String?, name: String): String? {
+        if (cookieStr.isNullOrBlank()) return null
+        for (part in cookieStr.split(";")) {
+            val idx = part.indexOf('=')
+            if (idx > 0) {
+                val k = part.substring(0, idx).trim()
+                if (k == name) {
+                    val v = part.substring(idx + 1).trim()
+                    if (v.isNotEmpty()) return v
+                }
+            }
+        }
+        return null
+    }
+
+    private fun openProviderLogin(provider: String, urlStr: String) {
+        if (provider == "spotify") {
+            openExternalVkUrl(urlStr)
+            return
+        }
+        if (login != null) return
+        val main = player ?: return
+        val origin = Uri.parse(main.url ?: return)
+        if (origin.scheme != "http" || origin.host != "127.0.0.1") return
+
+        val dialog = Dialog(this, android.R.style.Theme_Material_Light_NoActionBar)
+        login = dialog
+        val browser = WebView(this)
+        browser.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            allowFileAccess = false
+            allowContentAccess = false
+        }
+        val cm = CookieManager.getInstance()
+        cm.setAcceptCookie(true)
+        cm.setAcceptThirdPartyCookies(browser, true)
+        if (provider == "soundcloud") {
+            cm.removeAllCookies(null)
+            cm.flush()
+        }
+
+        var finished = false
+        fun deliverToken(token: String) {
+            if (finished || login !== dialog) return
+            finished = true
+            dialog.dismiss()
+            val detail = JSONObject()
+                .put("provider", provider)
+                .put("token", token)
+            main.evaluateJavascript(
+                "if(location.origin === 'http://127.0.0.1:${origin.port}') " +
+                    "window.dispatchEvent(new CustomEvent('ruztune-provider-auth',{detail:$detail}));",
+                null
+            )
+        }
+
+        fun checkSoundCloudCookie(): Boolean {
+            if (provider != "soundcloud" || finished) return false
+            val tok = extractCookie(cm.getCookie("https://soundcloud.com"), "oauth_token")
+                ?: extractCookie(cm.getCookie("https://m.soundcloud.com"), "oauth_token")
+            if (!tok.isNullOrBlank()) {
+                deliverToken(tok)
+                return true
+            }
+            return false
+        }
+
+        val pollTask = object : Runnable {
+            override fun run() {
+                if (finished || login !== dialog) return
+                if (!checkSoundCloudCookie()) {
+                    mainHandler.postDelayed(this, 650)
+                }
+            }
+        }
+
+        browser.webViewClient = object : WebViewClient() {
+            private fun intercept(uri: Uri): Boolean {
+                if (uri.scheme != "https") return true
+                if (provider == "yandex") {
+                    val host = uri.host?.lowercase() ?: ""
+                    if (host in setOf("music.yandex.ru", "oauth.yandex.ru", "music.yandex.com", "oauth.yandex.com")) {
+                        val frag = uri.encodedFragment
+                        if (!frag.isNullOrBlank() && frag.contains("access_token=")) {
+                            val token = Uri.Builder().scheme("https").authority(host)
+                                .encodedQuery(frag).build().getQueryParameter("access_token")
+                            if (!token.isNullOrBlank()) {
+                                deliverToken(token)
+                                return true
+                            }
+                        }
+                    }
+                } else if (provider == "soundcloud") {
+                    if (checkSoundCloudCookie()) return true
+                }
+                return false
+            }
+
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) =
+                request.isForMainFrame && intercept(request.url)
+
+            override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+                if (intercept(Uri.parse(url))) view.stopLoading()
+            }
+
+            override fun onPageFinished(view: WebView, url: String) {
+                if (provider == "soundcloud") checkSoundCloudCookie()
+            }
+
+            override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
+                intercept(Uri.parse(url))
+            }
+        }
+        dialog.setContentView(browser)
+        dialog.setOnDismissListener {
+            finished = true
+            mainHandler.removeCallbacks(pollTask)
+            login = null
+            (browser.parent as? ViewGroup)?.removeView(browser)
+            browser.destroy()
+        }
+        dialog.show()
+        browser.loadUrl(urlStr)
+        if (provider == "soundcloud") {
+            mainHandler.postDelayed(pollTask, 1200)
+        }
     }
 }

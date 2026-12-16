@@ -109,7 +109,7 @@ pub async fn join(State(a): State<Shared>, Json(req): Json<JoinReq>) -> Api {
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let resolved = vk::resolve_tracks(&a, &req.token, metas).await;
+    let resolved = providers::resolve_shared_tracks(&a, &req.token, metas).await;
     Ok(Json(json!({
         "ok": true,
         "folder": data["folder"],
@@ -138,7 +138,7 @@ pub async fn fetch(State(a): State<Shared>, Json(req): Json<FetchReq>) -> Api {
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let resolved = vk::resolve_tracks(&a, &req.token, metas).await;
+    let resolved = providers::resolve_shared_tracks(&a, &req.token, metas).await;
     Ok(Json(json!({
         "ok": true,
         "folder": data["folder"],

@@ -51,6 +51,34 @@ pub fn valid_vk_url(value: &str) -> bool {
     })
 }
 
+pub fn valid_auth_url(value: &str) -> bool {
+    if valid_vk_url(value) {
+        return true;
+    }
+    if value.len() > 4096 {
+        return false;
+    }
+    Url::parse(value).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.port_or_known_default() == Some(443)
+            && u.host_str().is_some_and(|h| {
+                matches!(
+                    h,
+                    "ya.ru"
+                        | "oauth.yandex.ru"
+                        | "passport.yandex.ru"
+                        | "id.yandex.ru"
+                        | "music.yandex.ru"
+                        | "accounts.spotify.com"
+                        | "soundcloud.com"
+                        | "secure.soundcloud.com"
+                )
+            })
+    })
+}
+
 fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -720,8 +748,8 @@ pub struct OpenUrlReq {
 
 pub async fn open_url(State(a): State<Shared>, Json(req): Json<OpenUrlReq>) -> Api {
     let url = req.url.trim();
-    if !valid_vk_url(url) {
-        return Err(bad("Недопустимая ссылка VK"));
+    if !valid_auth_url(url) {
+        return Err(bad("Недопустимая ссылка авторизации"));
     }
     let opened = a.bridge.open_external_url(url);
     Ok(Json(json!({ "ok": true, "opened": opened })))
