@@ -484,7 +484,8 @@ async fn connect_via_spclient(a: &App, tok: &str) -> Result<(Value, Vec<Value>, 
         "product": product,
         "isPremium": product == "premium"
     });
-    Ok((user, tracks, total_count.max(tracks.len() as u64), playlists))
+    let final_total = total_count.max(tracks.len() as u64);
+    Ok((user, tracks, final_total, playlists))
 }
 
 /// Fetch Spotify's native synced lyrics via spclient (ZERO Web API rate limit!).

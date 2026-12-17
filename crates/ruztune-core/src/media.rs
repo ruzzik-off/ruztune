@@ -1355,7 +1355,7 @@ pub async fn download(
                     .body(Body::from(bytes))
                     .unwrap()
             } else {
-                relay(res, false).await?
+                relay(res, false, &HeaderMap::new(), None).await?
             }
         }
     };
