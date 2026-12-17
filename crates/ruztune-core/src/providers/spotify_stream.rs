@@ -48,7 +48,7 @@ fn wav_header_streaming(sample_rate: u32, channels: u16) -> [u8; 44] {
     h
 }
 
-async fn get_or_connect_session(a: &App, access_token: &str) -> Result<Session, String> {
+pub(crate) async fn get_or_connect_session(a: &App, access_token: &str) -> Result<Session, String> {
     let mut guard = a.sp_session.lock().await;
     if let Some(existing) = guard.as_ref() {
         if !existing.is_invalid() {
@@ -249,6 +249,22 @@ pub async fn stream(
     // 1. Direct native Spotify streaming for Premium accounts
     if let Ok((tok, product)) = super::spotify::get_valid_access_token(&a).await {
         if product == "premium" && !q.id.trim().is_empty() {
+            // Answer Apple CoreMedia's `Range: bytes=0-1` probe on WAV streams immediately
+            if q.fmt == "wav" {
+                if let Some(r) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+                    if r.trim() == "bytes=0-1" {
+                        return Ok(Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(header::CONTENT_TYPE, "audio/wav")
+                            .header(header::CONTENT_LENGTH, 2)
+                            .header(header::CONTENT_RANGE, "bytes 0-1/2147479595")
+                            .header(header::ACCEPT_RANGES, "bytes")
+                            .header("x-ruztune-playback-via", "spotify")
+                            .body(Body::from(&b"RI"[..]))
+                            .unwrap());
+                    }
+                }
+            }
             if let Ok(decrypted) = open_premium_decrypted(&a, &tok, q.id.trim()).await {
                 return Ok(if q.fmt == "wav" {
                     stream_premium_wav(decrypted)

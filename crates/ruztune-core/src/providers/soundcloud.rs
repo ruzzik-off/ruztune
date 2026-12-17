@@ -1048,7 +1048,12 @@ pub async fn stream(
     Query(q): Query<ScStreamQuery>,
 ) -> Api<Response> {
     let cdn = resolve_cdn_url(&a, &q.id).await?;
-    media::proxy_url(&cdn, &headers, false).await
+    let hint = if cdn.contains(".m3u8") || cdn.contains("/hls/") {
+        Some("application/vnd.apple.mpegurl")
+    } else {
+        Some("audio/mpeg")
+    };
+    media::proxy_url_with_mime(&cdn, &headers, false, hint).await
 }
 
 pub async fn fetch_download_bytes(a: &App, track_id: &str) -> Api<Vec<u8>> {

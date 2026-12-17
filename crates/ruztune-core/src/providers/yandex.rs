@@ -1293,17 +1293,14 @@ async fn resolve_stream_info(a: &App, track_id: &str) -> Api<CachedStreamInfo> {
         return Err(bad("Сначала войдите в аккаунт Яндекс Музыки"));
     }
 
-    // 1. Try modern /get-file-info (supports high-bitrate AAC/MP3/FLAC-MP4 & encraw)
+    // 1. Try modern /get-file-info with universal Apple+Android+Desktop codecs (aac-mp4, mp3).
+    // Avoid flac-mp4 because Apple WebKit / AVFoundation <audio> on iOS & macOS cannot decode FLAC-in-MP4!
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let quality = if has_plus { "lossless" } else { "normal" };
-    let codecs = if has_plus {
-        "flac-mp4,aac-mp4,aac,mp3"
-    } else {
-        "aac-mp4,aac,mp3"
-    };
+    let quality = if has_plus { "high" } else { "normal" };
+    let codecs = "mp3,aac-mp4";
     let transports = "raw,encraw";
     let sign = sign_file_info(ts, clean_id, quality, codecs, transports);
     if let Ok(fi) = ym_get(
@@ -1324,8 +1321,10 @@ async fn resolve_stream_info(a: &App, track_id: &str) -> Api<CachedStreamInfo> {
         let dl = &fi["downloadInfo"];
         if let Some(url) = dl["url"].as_str().filter(|u| u.starts_with("https://")) {
             let codec = dl["codec"].as_str().unwrap_or("mp3").to_lowercase();
-            let ct = if codec.contains("mp4") || codec.contains("aac") {
+            let ct = if codec.contains("mp4") || codec.contains("m4a") {
                 "audio/mp4"
+            } else if codec.contains("aac") {
+                "audio/aac"
             } else if codec.contains("flac") {
                 "audio/flac"
             } else {
@@ -1337,7 +1336,8 @@ async fn resolve_stream_info(a: &App, track_id: &str) -> Api<CachedStreamInfo> {
             } else {
                 None
             };
-            if transport != "encraw" || encraw_key.is_some() {
+            // Skip flac-mp4 if Yandex forced it despite codecs filter; classic MP3 fallback is 100% compatible everywhere!
+            if !codec.contains("flac") && (transport != "encraw" || encraw_key.is_some()) {
                 let info = CachedStreamInfo {
                     url: url.to_owned(),
                     content_type: ct.to_owned(),
@@ -1418,9 +1418,29 @@ fn parse_range_start(headers: &HeaderMap) -> u64 {
         .unwrap_or(0)
 }
 
+fn parse_range_bounds(headers: &HeaderMap) -> Option<(u64, Option<u64>)> {
+    let raw = headers.get(header::RANGE)?.to_str().ok()?.trim();
+    let spec = raw.strip_prefix("bytes=")?.split(',').next()?.trim();
+    let (s, e) = spec.split_once('-')?;
+    let start = s.trim().parse::<u64>().ok()?;
+    let end = if e.trim().is_empty() {
+        None
+    } else {
+        Some(e.trim().parse::<u64>().ok()?)
+    };
+    Some((start, end))
+}
+
 #[derive(Deserialize)]
 pub struct YandexStreamQuery {
     pub id: String,
+}
+
+fn parse_content_range_start(headers: &HeaderMap) -> Option<u64> {
+    let raw = headers.get(header::CONTENT_RANGE)?.to_str().ok()?.trim();
+    let rest = raw.strip_prefix("bytes ")?.trim();
+    let (start_s, _) = rest.split_once('-')?;
+    start_s.trim().parse::<u64>().ok()
 }
 
 pub async fn stream(
@@ -1430,23 +1450,66 @@ pub async fn stream(
 ) -> Api<Response> {
     let info = resolve_stream_info(&a, &q.id).await?;
     let Some(key) = info.encraw_key else {
-        return media::proxy_url(&info.url, &headers, false).await;
+        return media::proxy_url_with_mime(&info.url, &headers, false, Some(&info.content_type))
+            .await;
     };
-    let start_offset = parse_range_start(&headers);
     let res = media::fetch_remote_url(&info.url, &headers).await?;
     let status = res.status();
+    let start_offset = if status == StatusCode::PARTIAL_CONTENT {
+        parse_content_range_start(res.headers()).unwrap_or_else(|| parse_range_start(&headers))
+    } else {
+        0
+    };
+    let content_len = res
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok());
+    let content_range = res.headers().get(header::CONTENT_RANGE).cloned();
+
+    // Synthesize exact 206 Partial Content if Apple AVFoundation sent `Range: bytes=0-1` and upstream sent 200 OK
+    if status == StatusCode::OK {
+        if let Some((0, Some(req_end))) = parse_range_bounds(&headers) {
+            if req_end <= 65535 {
+                let need = (req_end as usize) + 1;
+                let mut probe = Vec::with_capacity(need);
+                let mut s = res.bytes_stream();
+                while probe.len() < need {
+                    match s.next().await {
+                        Some(Ok(c)) => probe.extend_from_slice(&c),
+                        _ => break,
+                    }
+                }
+                probe.truncate(probe.len().min(need));
+                let dec = decrypt_encraw_slice(&probe, &key, 0);
+                let end_idx = dec.len().saturating_sub(1) as u64;
+                let total_str = content_len
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "*".to_owned());
+                return Ok(Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::CONTENT_TYPE, info.content_type)
+                    .header(header::CONTENT_LENGTH, dec.len())
+                    .header(
+                        header::CONTENT_RANGE,
+                        format!("bytes 0-{end_idx}/{total_str}"),
+                    )
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .body(Body::from(dec))
+                    .unwrap());
+            }
+        }
+    }
+
     let mut out = Response::builder()
         .status(status)
-        .header("x-content-type-options", "nosniff")
-        .header(header::CONTENT_TYPE, info.content_type);
-    for k in [
-        header::CONTENT_LENGTH,
-        header::CONTENT_RANGE,
-        header::ACCEPT_RANGES,
-    ] {
-        if let Some(v) = res.headers().get(&k) {
-            out = out.header(k, v);
-        }
+        .header(header::CONTENT_TYPE, info.content_type)
+        .header(header::ACCEPT_RANGES, "bytes");
+    if let Some(cl) = content_len {
+        out = out.header(header::CONTENT_LENGTH, cl);
+    }
+    if let Some(cr) = content_range {
+        out = out.header(header::CONTENT_RANGE, cr);
     }
     let iv = [0u8; 16];
     let mut cipher = Aes128Ctr::new(&key.into(), &iv.into());

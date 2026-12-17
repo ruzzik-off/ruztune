@@ -6,7 +6,10 @@ Dir.chdir(File.expand_path('../../gen/apple', __dir__)) do
   target = project.fetch('targets').fetch('ruztune_iOS')
   properties = target.fetch('info').fetch('properties')
   properties['UIBackgroundModes'] = ['audio']
-  properties['NSAppTransportSecurity'] = { 'NSAllowsLocalNetworking' => true }
+  properties['NSAppTransportSecurity'] = {
+    'NSAllowsLocalNetworking' => true,
+    'NSAllowsArbitraryLoadsInMedia' => true
+  }
   target.fetch('settings').fetch('base')['SWIFT_VERSION'] = '5.0'
   %w[AVFoundation MediaPlayer WebKit].each do |name|
     sdk = { 'sdk' => "#{name}.framework" }

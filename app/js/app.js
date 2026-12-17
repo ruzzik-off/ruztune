@@ -293,6 +293,7 @@ const SVG = {
   logout: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>`,
   sparkles: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3L12 3Z"/></svg>`,
   lyrics: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><line x1="8" y1="9" x2="16" y2="9"/><line x1="8" y1="13" x2="13" y2="13"/></svg>`,
+  expand: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>`,
 };
 
 function renderCoverImg(coverUrl, extraAttrs = "") {
@@ -626,6 +627,7 @@ function ensureEqGraph() {
   const Ctx = window.AudioContext || window.webkitAudioContext;
   if (!Ctx || !audioEl) return false;
   try {
+    if (!audioEl.crossOrigin) audioEl.crossOrigin = "anonymous";
     eqAudioCtx = new Ctx();
     eqSourceNode = eqAudioCtx.createMediaElementSource(audioEl);
     eqFilterNodes = EQ_BANDS.map((b) => {
@@ -1375,12 +1377,21 @@ function canPlayNativeHls() {
   }
 }
 
-function prepareAudioSource(url, rawUrl = "", startAt = 0) {
+function needsHlsJs(url, rawUrl = "", forceHls = false) {
+  return (
+    (forceHls || isHlsStream(url, rawUrl)) &&
+    !canPlayNativeHls() &&
+    typeof window.Hls === "function" &&
+    window.Hls.isSupported()
+  );
+}
+
+function prepareAudioSource(url, rawUrl = "", startAt = 0, forceHls = false) {
   const seq = ++audioLoadSeq;
   detachHls();
   if (!url) return Promise.reject(new Error("Empty audio URL"));
 
-  if (isHlsStream(url, rawUrl) && !canPlayNativeHls() && typeof window.Hls === "function" && window.Hls.isSupported()) {
+  if (needsHlsJs(url, rawUrl, forceHls)) {
     return new Promise((resolve, reject) => {
       let settled = false;
       const done = (ok, err) => {
@@ -1592,34 +1603,65 @@ function playTrack(track, queueList = null, fromMix = false, opts = {}) {
   updatePlaybackUIOnly({ skipFullPlayer: Boolean(opts.deferFullPlayerRender) });
   if (!same) onTrackChangedForLyrics(track);
 
-  const mySeq = audioLoadSeq + (same ? 0 : 1);
   const playableUrl = resolvePlayableTrackUrl(track);
-  const readyPromise = same
-    ? Promise.resolve(audioLoadSeq)
-    : prepareAudioSource(playableUrl, track.rawUrl || "", 0);
+  const rawUrl = track.rawUrl || "";
+  const useHlsNow = !same && needsHlsJs(playableUrl, rawUrl, false);
 
-  readyPromise
-    .then((seq) => {
-      if (seq !== audioLoadSeq) return;
-      return audioEl.play().then(() => {
+  const onStarted = (seq) => {
+    if (seq !== audioLoadSeq) return;
+    isTransitioningTrack = false;
+    state.isPlaying = true;
+    audioEl.volume = targetVol;
+    pushNowPlayingToBackend(true);
+    // Immediately warm the next track & cover into Rust RAM for instant zero-gap transitions
+    prefetchUpcomingTracks(true);
+  };
+
+  const onFailed = (err, mySeq, triedHlsFallback = false) => {
+    if (err?.message === "Superseded" || mySeq !== audioLoadSeq) return;
+    // If a non-native-HLS browser failed on SoundCloud/VK because the stream turned out to be HLS .m3u8, retry once via Hls.js
+    if (
+      !triedHlsFallback &&
+      !canPlayNativeHls() &&
+      typeof window.Hls === "function" &&
+      window.Hls.isSupported() &&
+      (track.source === "soundcloud" || track.source === "vk")
+    ) {
+      const fbSeq = audioLoadSeq + 1;
+      prepareAudioSource(playableUrl, rawUrl, 0, true)
+        .then((seq) => {
+          if (seq !== audioLoadSeq) return;
+          return audioEl.play().then(() => onStarted(seq));
+        })
+        .catch((fbErr) => onFailed(fbErr, fbSeq, true));
+      return;
+    }
+    isTransitioningTrack = false;
+    state.isPlaying = false;
+    audioEl.volume = targetVol;
+    pushNowPlayingToBackend(true);
+    showToast("Не удалось воспроизвести трек");
+    updatePlaybackUIOnly();
+  };
+
+  if (same) {
+    const seq = audioLoadSeq;
+    audioEl.play().then(() => onStarted(seq)).catch((err) => onFailed(err, seq, true));
+  } else if (!useHlsNow) {
+    // Synchronous src assignment + play() keeps user-gesture activation intact on iOS & macOS WKWebView!
+    const seq = ++audioLoadSeq;
+    detachHls();
+    audioEl.src = playableUrl;
+    audioEl.play().then(() => onStarted(seq)).catch((err) => onFailed(err, seq, false));
+  } else {
+    const mySeq = audioLoadSeq + 1;
+    prepareAudioSource(playableUrl, rawUrl, 0, false)
+      .then((seq) => {
         if (seq !== audioLoadSeq) return;
-        isTransitioningTrack = false;
-        state.isPlaying = true;
-        audioEl.volume = targetVol;
-        pushNowPlayingToBackend(true);
-        // Immediately warm the next track & cover into Rust RAM for instant zero-gap transitions
-        prefetchUpcomingTracks(true);
-      });
-    })
-    .catch((err) => {
-      if (err?.message === "Superseded" || mySeq !== audioLoadSeq) return;
-      isTransitioningTrack = false;
-      state.isPlaying = false;
-      audioEl.volume = targetVol;
-      pushNowPlayingToBackend(true);
-      showToast("Не удалось воспроизвести трек");
-      updatePlaybackUIOnly();
-    });
+        return audioEl.play().then(() => onStarted(seq));
+      })
+      .catch((err) => onFailed(err, mySeq, true));
+  }
 }
 
 function playRadioStation(station) {
@@ -1740,8 +1782,11 @@ function resumePlayback(immediate = false) {
       return;
     }
     const savedPos = state.currentItem.isRadio ? 0 : (state.currentTime || 0);
+    const recoverUrl = state.currentItem.isRadio
+      ? state.currentItem.url
+      : resolvePlayableTrackUrl(state.currentItem);
     isTransitioningTrack = true;
-    prepareAudioSource(state.currentItem.url, state.currentItem.rawUrl || "", savedPos)
+    prepareAudioSource(recoverUrl, state.currentItem.rawUrl || "", savedPos)
       .then((seq) => {
         if (seq !== audioLoadSeq) return;
         audioEl.volume = targetVol;
@@ -2449,7 +2494,7 @@ async function startSpotifyAuth() {
     spPollTimer = setTimeout(() => pollSpotifyAuth(seq), 1400);
   } catch (err) {
     if (seq !== spPollSeq) return;
-    state.spAuth = { status: "error", authUrl: "", error: err.message || "Ошибка входа в Spotify" };
+    state.spAuth = { status: "error", authUrl: "", error: sanitizeSpotifyError(err.message) };
     renderVkModal();
   }
 }
@@ -2468,13 +2513,22 @@ async function pollSpotifyAuth(seq) {
       spPollTimer = setTimeout(() => pollSpotifyAuth(seq), 1400);
       return;
     }
-    state.spAuth = { ...state.spAuth, status: res.status || "error", error: res.message || "Вход в Spotify не завершён" };
+    state.spAuth = { ...state.spAuth, status: res.status || "error", error: sanitizeSpotifyError(res.message || "Вход в Spotify не завершён") };
     renderVkModal();
   } catch {
     if (seq === spPollSeq && state.vkModalOpen && !state.spUser) {
       spPollTimer = setTimeout(() => pollSpotifyAuth(seq), 2200);
     }
   }
+}
+
+function sanitizeSpotifyError(msg) {
+  const raw = String(msg || "").trim();
+  if (!raw) return "Ошибка подключения Spotify";
+  if (/rate\s*limit|\bapi\b/i.test(raw)) {
+    return "Spotify временно ограничил число запросов — попробуйте чуть позже";
+  }
+  return raw;
 }
 
 async function connectSpotify(silent = false) {
@@ -2500,9 +2554,10 @@ async function connectSpotify(silent = false) {
   } catch (err) {
     state.spConnecting = false;
     if (!silent) {
-      state.spAuth = { ...state.spAuth, error: err.message || "Ошибка подключения Spotify" };
+      const cleanErr = sanitizeSpotifyError(err.message);
+      state.spAuth = { ...state.spAuth, error: cleanErr };
       renderVkModal();
-      showToast(`Spotify: ${err.message}`);
+      showToast(`Spotify: ${cleanErr}`);
     }
   }
 }
@@ -3415,7 +3470,15 @@ function renderLyricsInnerHtml(compact = false) {
     `;
   }
   const synced = Boolean(data.synced);
-  const srcLabel = data.source === "yandex" ? "Яндекс Музыка" : data.source === "vk" ? "VK Музыка" : "LRCLIB";
+  const srcMap = {
+    yandex: "Яндекс Музыка",
+    spotify: "Spotify",
+    lrclib: "LRCLIB",
+    netease: "NetEase",
+    genius: "Genius",
+    vk: "VK Музыка",
+  };
+  const srcLabel = srcMap[data.source] || "RuzTune";
   return `
     ${data.lines
       .map((line, idx) => {
@@ -3472,6 +3535,19 @@ function refreshVisibleLyricsContainers() {
     el.innerHTML = renderLyricsInnerHtml(compact);
     bindLyricsScrollContainer(el);
   }
+  requestAnimationFrame(() => syncLyricsPlayback(true));
+}
+
+function scrollActiveLyricIntoView(box, activeNode, instant = false) {
+  if (!box || !activeNode) return;
+  const boxRect = box.getBoundingClientRect();
+  const nodeRect = activeNode.getBoundingClientRect();
+  if (boxRect.height <= 0 || box.clientHeight <= 0) return;
+  const nodeTopInContent = box.scrollTop + (nodeRect.top - boxRect.top);
+  const anchorOffset = Math.max(24, box.clientHeight * 0.3 - nodeRect.height * 0.35);
+  const maxScroll = Math.max(0, box.scrollHeight - box.clientHeight);
+  const targetTop = Math.max(0, Math.min(maxScroll, nodeTopInContent - anchorOffset));
+  box.scrollTo({ top: targetTop, behavior: instant ? "auto" : "smooth" });
 }
 
 function syncLyricsPlayback(forceScroll = false) {
@@ -3503,9 +3579,12 @@ function syncLyricsPlayback(forceScroll = false) {
       node.classList.toggle("past", isPast);
       if (isActive) activeNode = node;
     });
-    if (activeNode && allowAutoScroll) {
-      const targetTop = Math.max(0, activeNode.offsetTop - box.clientHeight * 0.3);
-      box.scrollTo({ top: targetTop, behavior: forceScroll ? "auto" : "smooth" });
+    if (allowAutoScroll) {
+      if (activeNode) {
+        scrollActiveLyricIntoView(box, activeNode, forceScroll);
+      } else if (forceScroll) {
+        box.scrollTo({ top: 0, behavior: "auto" });
+      }
     }
   }
 }
@@ -3514,14 +3593,6 @@ function openDesktopLyricsModal() {
   const cur = state.currentItem;
   if (!cur || cur.isRadio) {
     showToast("Включите трек, чтобы посмотреть его текст");
-    return;
-  }
-  // If desktop right Now Playing pane is currently visible, switch it straight to Lyrics OR open full modal if already on Lyrics
-  const npPane = !mobileLayout() ? document.querySelector("#viewSlot .np-pane") : null;
-  if (npPane && state.desktopNpTab !== "lyrics" && !state.lyricsModalOpen) {
-    state.desktopNpTab = "lyrics";
-    updateRightNowPlayingPaneInPlace(true);
-    ensureLyricsForCurrentTrack(false);
     return;
   }
   state.lyricsModalOpen = !state.lyricsModalOpen;
@@ -3533,13 +3604,16 @@ function renderLyricsModal() {
   const wrap = document.getElementById("lyricsModalBackdrop");
   if (!wrap) return;
   const cur = state.currentItem;
+  const lyrBtn = document.getElementById("btnDockLyrics");
   if (!state.lyricsModalOpen || !cur || cur.isRadio) {
     state.lyricsModalOpen = false;
     wrap.classList.remove("open");
     wrap.setAttribute("aria-hidden", "true");
     wrap.innerHTML = "";
+    if (lyrBtn) lyrBtn.classList.toggle("active", Boolean(state.desktopNpTab === "lyrics"));
     return;
   }
+  if (lyrBtn) lyrBtn.classList.add("active");
   wrap.classList.add("open");
   wrap.setAttribute("aria-hidden", "false");
   wrap.innerHTML = `
@@ -3572,7 +3646,7 @@ function renderLyricsModal() {
   };
   bindLyricsScrollContainer(wrap.querySelector("#modalLyricsScroll"));
   syncOverflowMarquees(wrap);
-  syncLyricsPlayback(true);
+  requestAnimationFrame(() => syncLyricsPlayback(true));
 }
 
 // ============================================================================
@@ -4168,13 +4242,14 @@ function renderRightNowPlayingPane(listForQueue) {
         ${cur && !isRadio ? `<button class="row-act-btn dl" data-dl-track="${cur.id}" title="Скачать на компьютер">${SVG.download}</button>` : ""}
       </div>
 
-      <div class="queue-card">
+      <div class="queue-card ${showLyricsTab ? "is-lyrics" : ""}">
         ${
           !isRadio
             ? `
               <div class="np-tab-bar">
                 <button class="np-tab-btn ${!showLyricsTab ? "active" : ""}" type="button" data-np-switch="queue">Очередь</button>
                 <button class="np-tab-btn ${showLyricsTab ? "active" : ""}" type="button" data-np-switch="lyrics">Текст</button>
+                ${cur ? `<button class="np-expand-lyrics-btn" type="button" id="npExpandLyricsBtn" title="Открыть текст по центру экрана">${SVG.expand}</button>` : ""}
               </div>
             `
             : `<div class="ios-eyebrow" style="color:var(--text-muted);margin:0">ДРУГИЕ СТАНЦИИ</div>`
@@ -4218,6 +4293,12 @@ function bindRightNowPlayingPaneEvents(npEl, queue) {
       if (nextTab === "lyrics") ensureLyricsForCurrentTrack(false);
     });
   });
+  npEl.querySelector("#npExpandLyricsBtn")?.addEventListener("click", () => {
+    if (!state.currentItem || state.currentItem.isRadio) return;
+    state.lyricsModalOpen = true;
+    renderLyricsModal();
+    ensureLyricsForCurrentTrack(false);
+  });
   npEl.querySelectorAll("[data-dl-track]").forEach((btn) => {
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -4240,7 +4321,7 @@ function bindRightNowPlayingPaneEvents(npEl, queue) {
   });
   bindLyricsScrollContainer(npEl.querySelector("#npLyricsScroll"));
   syncOverflowMarquees(npEl);
-  if (state.desktopNpTab === "lyrics") syncLyricsPlayback(true);
+  if (state.desktopNpTab === "lyrics") requestAnimationFrame(() => syncLyricsPlayback(true));
 }
 
 function updateRightNowPlayingPaneInPlace(forceRebuild = false) {
@@ -5523,7 +5604,7 @@ function renderMobileFullPlayer() {
   syncOverflowMarquees(el);
   if (state.fullPlayerQueueOpen && state.fullPlayerSheetTab === "lyrics") {
     ensureLyricsForCurrentTrack(false);
-    syncLyricsPlayback(true);
+    requestAnimationFrame(() => syncLyricsPlayback(true));
   }
 }
 

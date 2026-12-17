@@ -316,8 +316,20 @@ async fn serve(
                     let origin = hdr(header::ORIGIN);
                     let is_oauth_callback = req.method() == axum::http::Method::GET
                         && req.uri().path() == "/login";
+                    let p = req.uri().path();
+                    let is_media_get = matches!(
+                        *req.method(),
+                        axum::http::Method::GET | axum::http::Method::HEAD
+                    ) && (p.starts_with("/music/")
+                        || p == "/api/vk/stream"
+                        || p == "/api/yandex/stream"
+                        || p == "/api/soundcloud/stream"
+                        || p == "/api/spotify/stream"
+                        || p == "/api/radio/stream"
+                        || p == "/api/cover-proxy");
                     if (host != addr.to_string() && host != format!("localhost:{}", addr.port()))
                         || (!is_oauth_callback
+                            && !is_media_get
                             && !origin.is_empty()
                             && origin != format!("http://{host}"))
                     {
@@ -326,11 +338,28 @@ async fn serve(
                     }
                 }
                 let path = req.uri().path();
+                let is_media_route = path.starts_with("/music/")
+                    || path == "/api/vk/stream"
+                    || path == "/api/yandex/stream"
+                    || path == "/api/soundcloud/stream"
+                    || path == "/api/spotify/stream"
+                    || path == "/api/radio/stream"
+                    || path == "/api/cover-proxy";
                 let is_static = matches!(
                     path.rsplit('.').next(),
                     Some("css" | "js" | "png" | "svg" | "webp" | "ico" | "woff2")
                 );
                 let mut res = next.run(req).await;
+                if is_media_route {
+                    res.headers_mut()
+                        .entry(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                        .or_insert(axum::http::HeaderValue::from_static("*"));
+                    res.headers_mut()
+                        .entry(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+                        .or_insert(axum::http::HeaderValue::from_static(
+                            "Content-Type, Content-Length, Content-Range, Accept-Ranges",
+                        ));
+                }
                 if res.status().is_client_error()
                     && !res.headers().contains_key(header::CONTENT_RANGE)
                     && !res

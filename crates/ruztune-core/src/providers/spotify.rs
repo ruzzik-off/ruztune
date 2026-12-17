@@ -1,6 +1,11 @@
 use super::super::*;
 use axum::response::Html;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use librespot_core::{Session, SpotifyUri};
+use librespot_metadata::{
+    lyrics::{Lyrics as SpLyrics, SyncType as SpSyncType},
+    Metadata as SpMetadata, Playlist as SpPlaylist, Track as SpTrack,
+};
 use sha2::{Digest as Sha2Digest, Sha256};
 use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -252,29 +257,286 @@ async fn sp_get(a: &App, token: &str, path: &str, query: &[(&str, String)]) -> A
     } else {
         format!("{SP_API}{path}")
     };
-    let res = a
-        .client
-        .get(url)
-        .bearer_auth(token)
-        .query(query)
-        .send()
-        .await?;
-    let status = res.status();
-    let val = res.json::<Value>().await.unwrap_or_else(|_| json!({}));
-    if !status.is_success() {
-        let msg = val["error"]["message"]
-            .as_str()
-            .unwrap_or("Ошибка Spotify");
-        return Err(Error(
-            if status.is_client_error() {
-                status
+    for attempt in 0..2 {
+        let res = a
+            .client
+            .get(&url)
+            .bearer_auth(token)
+            .query(query)
+            .send()
+            .await?;
+        let status = res.status();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            let wait_secs = res
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(5);
+            if attempt == 0 && wait_secs <= 2 {
+                tokio::time::sleep(Duration::from_secs(wait_secs.max(1))).await;
+                continue;
+            }
+            return Err(Error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Spotify временно ограничил число запросов — попробуйте чуть позже".into(),
+            ));
+        }
+        let val = res.json::<Value>().await.unwrap_or_else(|_| json!({}));
+        if !status.is_success() {
+            let raw_msg = val["error"]["message"]
+                .as_str()
+                .unwrap_or("Ошибка Spotify");
+            let low = raw_msg.to_lowercase();
+            let msg = if low.contains("rate limit") || low.contains("api") {
+                "Spotify временно ограничил число запросов — попробуйте чуть позже"
             } else {
-                StatusCode::BAD_GATEWAY
-            },
-            msg.to_owned(),
-        ));
+                raw_msg
+            };
+            return Err(Error(
+                if status.is_client_error() {
+                    status
+                } else {
+                    StatusCode::BAD_GATEWAY
+                },
+                msg.to_owned(),
+            ));
+        }
+        return Ok(val);
     }
-    Ok(val)
+    Err(Error(
+        StatusCode::TOO_MANY_REQUESTS,
+        "Spotify временно ограничил число запросов — попробуйте чуть позже".into(),
+    ))
+}
+
+fn normalize_librespot_track(t: &SpTrack) -> Option<Value> {
+    let id = t.id.to_id().ok()?;
+    let title = t.name.trim();
+    if id.is_empty() || title.is_empty() {
+        return None;
+    }
+    let artist = t
+        .artists
+        .iter()
+        .map(|a| a.name.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let artist = if artist.is_empty() {
+        "Spotify".to_owned()
+    } else {
+        artist
+    };
+    let album = if t.album.name.trim().is_empty() {
+        "Spotify"
+    } else {
+        t.album.name.trim()
+    };
+    let cover = t
+        .album
+        .covers
+        .iter()
+        .find(|img| img.width > 0 && img.width <= 400)
+        .or_else(|| t.album.covers.first())
+        .map(|img| json!(format!("https://i.scdn.co/image/{}", img.id)))
+        .unwrap_or(Value::Null);
+    let duration = (t.duration.max(0) as u64) / 1000;
+    let url = format!(
+        "/api/spotify/stream?id={}&artist={}&title={}&duration={}",
+        library::encode(&id),
+        library::encode(&artist),
+        library::encode(title),
+        duration
+    );
+    Some(json!({
+        "id": format!("sp_{id}"),
+        "source": "spotify",
+        "nativeId": id,
+        "artist": artist,
+        "title": title,
+        "album": album,
+        "cover": cover,
+        "duration": duration,
+        "url": url,
+        "rawUrl": "",
+        "canDownload": false,
+        "isPreviewOnly": false
+    }))
+}
+
+async fn hydrate_spclient_uris(session: &Session, uris: &[String], max_tracks: usize) -> Vec<Value> {
+    let mut parsed: Vec<SpotifyUri> = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in uris {
+        if let Ok(u) = SpotifyUri::from_uri(raw) {
+            if matches!(u, SpotifyUri::Track { .. }) && seen.insert(raw.clone()) {
+                parsed.push(u);
+                if parsed.len() >= max_tracks {
+                    break;
+                }
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(parsed.len());
+    for batch in parsed.chunks(12) {
+        let futs = batch.iter().map(|u| async move {
+            tokio::time::timeout(Duration::from_secs(5), SpTrack::get(session, u))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|tr| normalize_librespot_track(&tr))
+        });
+        for item in futures_util::future::join_all(futs).await.into_iter().flatten() {
+            out.push(item);
+        }
+    }
+    out
+}
+
+async fn connect_via_spclient(a: &App, tok: &str) -> Result<(Value, Vec<Value>, u64, Vec<Value>), String> {
+    let session = super::spotify_stream::get_or_connect_session(a, tok).await?;
+    let uid = session.username();
+    if uid.is_empty() {
+        return Err("Не удалось получить профиль Spotify".into());
+    }
+    let raw_type = session
+        .get_user_attribute("type")
+        .unwrap_or_else(|| "free".into())
+        .to_lowercase();
+    let product = if raw_type.contains("premium") || raw_type == "employee" {
+        "premium".to_owned()
+    } else {
+        "free".to_owned()
+    };
+
+    let mut display_name = uid.clone();
+    let mut avatar: Option<String> = None;
+    let mut playlists: Vec<Value> = Vec::new();
+
+    if let Ok(Ok(prof_bytes)) = tokio::time::timeout(
+        Duration::from_secs(8),
+        session.spclient().get_user_profile(&uid, Some(50), Some(10)),
+    )
+    .await
+    {
+        if let Ok(pv) = serde_json::from_slice::<Value>(&prof_bytes) {
+            if let Some(nm) = pv["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                display_name = nm.to_owned();
+            }
+            if let Some(img) = pv["image_url"].as_str().filter(|s| s.starts_with("http")) {
+                avatar = Some(img.to_owned());
+            }
+            if let Some(arr) = pv["public_playlists"].as_array() {
+                for p in arr {
+                    let uri = p["uri"].as_str().unwrap_or("");
+                    let Some(pid) = uri.rsplit(':').next().filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    let title = p["name"].as_str().unwrap_or("Плейлист").to_owned();
+                    let cover = p["image_url"]
+                        .as_str()
+                        .filter(|s| s.starts_with("http"))
+                        .map(Value::from)
+                        .unwrap_or(Value::Null);
+                    playlists.push(json!({
+                        "id": format!("sppl_{pid}"),
+                        "source": "spotify",
+                        "nativeId": pid,
+                        "spPlaylistId": pid,
+                        "title": title,
+                        "count": p["followers_count"].as_u64().unwrap_or(0),
+                        "cover": cover
+                    }));
+                }
+            }
+        }
+    }
+
+    let mut tracks = Vec::new();
+    let mut total_count = 0u64;
+    if let Ok(Ok(ctx)) = tokio::time::timeout(
+        Duration::from_secs(8),
+        session
+            .spclient()
+            .get_context(&format!("spotify:user:{uid}:collection")),
+    )
+    .await
+    {
+        let mut uris = Vec::new();
+        for page in &ctx.pages {
+            for t in &page.tracks {
+                let u = t.uri();
+                if u.starts_with("spotify:track:") {
+                    uris.push(u.to_owned());
+                }
+            }
+        }
+        total_count = uris.len() as u64;
+        tracks = hydrate_spclient_uris(&session, &uris, 80).await;
+    }
+
+    let user = json!({
+        "id": uid,
+        "name": display_name,
+        "displayName": display_name,
+        "avatar": avatar,
+        "product": product,
+        "isPremium": product == "premium"
+    });
+    Ok((user, tracks, total_count.max(tracks.len() as u64), playlists))
+}
+
+/// Fetch Spotify's native synced lyrics via spclient (ZERO Web API rate limit!).
+pub async fn fetch_lyrics_internal(
+    a: &App,
+    native_track_id: &str,
+    artist: &str,
+    title: &str,
+    duration: u64,
+) -> Option<(bool, Vec<crate::lyrics::LyricLine>)> {
+    let (tok, _) = get_valid_access_token(a).await.ok()?;
+    let session = super::spotify_stream::get_or_connect_session(a, &tok)
+        .await
+        .ok()?;
+    let mut track_id = native_track_id.trim().to_owned();
+    if track_id.is_empty() {
+        let q = format!("{artist} {title}").trim().to_owned();
+        if q.is_empty() {
+            return None;
+        }
+        let cands = search_internal(a, &q, 6).await;
+        let matched = super::pick_best_match(artist, title, duration, &cands)?;
+        track_id = matched["nativeId"].as_str()?.to_owned();
+    }
+    let SpotifyUri::Track { id: sp_id } =
+        SpotifyUri::from_uri(&format!("spotify:track:{track_id}")).ok()?
+    else {
+        return None;
+    };
+    let lyr = tokio::time::timeout(Duration::from_secs(6), SpLyrics::get(&session, &sp_id))
+        .await
+        .ok()?
+        .ok()?;
+    let synced = lyr.lyrics.sync_type == SpSyncType::LineSynced;
+    let lines: Vec<crate::lyrics::LyricLine> = lyr
+        .lyrics
+        .lines
+        .into_iter()
+        .filter_map(|l| {
+            let text = l.words.trim().to_owned();
+            if text.is_empty() || text == "♪" {
+                return None;
+            }
+            let time_ms = l.start_time_ms.trim().parse::<u64>().unwrap_or(0);
+            Some(crate::lyrics::LyricLine { time_ms, text })
+        })
+        .collect();
+    if lines.is_empty() {
+        None
+    } else {
+        Some((synced, lines))
+    }
 }
 
 fn normalize_track(t: &Value) -> Option<Value> {
@@ -373,6 +635,11 @@ pub async fn library_cached(a: &App) -> Vec<Value> {
             None => break,
         }
     }
+    if tracks.is_empty() {
+        if let Ok((_, native_tracks, _, _)) = connect_via_spclient(a, &tok).await {
+            tracks = native_tracks;
+        }
+    }
     if !tracks.is_empty() {
         if let Ok(mut guard) = sp_lib_cache().lock() {
             *guard = Some((tok, Instant::now(), tracks.clone()));
@@ -383,31 +650,128 @@ pub async fn library_cached(a: &App) -> Vec<Value> {
 
 pub async fn connect(State(a): State<Shared>) -> Api {
     let (tok, _) = get_valid_access_token(&a).await?;
-    let me = sp_get(&a, &tok, "/me", &[]).await?;
-    let uid = me["id"]
+
+    // Try standard Web API first; if Spotify rate-limits (429), seamlessly fall back to native spclient!
+    let (user, tracks, total_count, playlists) = match sp_get(&a, &tok, "/me", &[]).await {
+        Ok(me) => {
+            let uid = me["id"]
+                .as_str()
+                .ok_or_else(|| bad("Не удалось получить профиль Spotify"))?
+                .to_owned();
+            let display_name = me["display_name"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&uid)
+                .to_owned();
+            let avatar = me["images"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|img| img["url"].as_str())
+                .map(String::from);
+            let product = me["product"].as_str().unwrap_or("free").to_lowercase();
+
+            let user = json!({
+                "id": uid,
+                "name": display_name,
+                "displayName": display_name,
+                "avatar": avatar,
+                "product": product,
+                "isPremium": product == "premium"
+            });
+
+            let mut tracks = Vec::new();
+            let mut total_count = 0u64;
+            let mut next_url = format!("{SP_API}/me/tracks?limit=50&offset=0");
+            for page_idx in 0..8 {
+                if page_idx > 0 {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+                let Ok(page) = sp_get(&a, &tok, &next_url, &[]).await else {
+                    break;
+                };
+                if total_count == 0 {
+                    total_count = page["total"].as_u64().unwrap_or(0);
+                }
+                if let Some(items) = page["items"].as_array() {
+                    for item in items {
+                        if let Some(t) = item.get("track").and_then(normalize_track) {
+                            tracks.push(t);
+                        }
+                    }
+                }
+                match page["next"].as_str().filter(|s| !s.is_empty()) {
+                    Some(n) => next_url = n.to_owned(),
+                    None => break,
+                }
+            }
+
+            let mut playlists: Vec<Value> = Vec::new();
+            let mut pl_next = format!("{SP_API}/me/playlists?limit=50&offset=0");
+            for page_idx in 0..2 {
+                if page_idx > 0 {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+                let Ok(page) = sp_get(&a, &tok, &pl_next, &[]).await else {
+                    break;
+                };
+                if let Some(items) = page["items"].as_array() {
+                    for p in items {
+                        let Some(pid) = p["id"].as_str() else {
+                            continue;
+                        };
+                        let title = p["name"].as_str().unwrap_or("Плейлист").to_owned();
+                        let count = p["tracks"]["total"].as_u64().unwrap_or(0);
+                        let cover = p["images"]
+                            .as_array()
+                            .and_then(|imgs| imgs.first())
+                            .and_then(|i| i["url"].as_str())
+                            .map(Value::from)
+                            .unwrap_or(Value::Null);
+                        playlists.push(json!({
+                            "id": format!("sppl_{pid}"),
+                            "source": "spotify",
+                            "nativeId": pid,
+                            "spPlaylistId": pid,
+                            "title": title,
+                            "count": count,
+                            "cover": cover
+                        }));
+                    }
+                }
+                match page["next"].as_str().filter(|s| !s.is_empty()) {
+                    Some(n) => pl_next = n.to_owned(),
+                    None => break,
+                }
+            }
+
+            if tracks.is_empty() {
+                if let Ok((_, sp_tracks, sp_total, sp_pls)) = connect_via_spclient(&a, &tok).await {
+                    if !sp_tracks.is_empty() {
+                        tracks = sp_tracks;
+                        total_count = total_count.max(sp_total);
+                    }
+                    if playlists.is_empty() && !sp_pls.is_empty() {
+                        playlists = sp_pls;
+                    }
+                }
+            }
+
+            (user, tracks, total_count, playlists)
+        }
+        Err(web_err) => match connect_via_spclient(&a, &tok).await {
+            Ok(native) => native,
+            Err(_) => return Err(web_err),
+        },
+    };
+
+    let uid = user["id"].as_str().unwrap_or("").to_owned();
+    let display_name = user["displayName"]
         .as_str()
-        .ok_or_else(|| bad("Не удалось получить профиль Spotify"))?
-        .to_owned();
-    let display_name = me["display_name"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
+        .or_else(|| user["name"].as_str())
         .unwrap_or(&uid)
         .to_owned();
-    let avatar = me["images"]
-        .as_array()
-        .and_then(|arr| arr.first())
-        .and_then(|img| img["url"].as_str())
-        .map(String::from);
-    let product = me["product"].as_str().unwrap_or("free").to_lowercase();
-
-    let user = json!({
-        "id": uid,
-        "name": display_name,
-        "displayName": display_name,
-        "avatar": avatar,
-        "product": product,
-        "isPremium": product == "premium"
-    });
+    let avatar = user["avatar"].as_str().map(String::from);
+    let product = user["product"].as_str().unwrap_or("free").to_owned();
 
     let _ = a
         .update(|st| {
@@ -424,67 +788,9 @@ pub async fn connect(State(a): State<Shared>) -> Api {
         })
         .await?;
 
-    let mut tracks = Vec::new();
-    let mut total_count = 0u64;
-    let mut next_url = format!("{SP_API}/me/tracks?limit=50&offset=0");
-    for _ in 0..20 {
-        let Ok(page) = sp_get(&a, &tok, &next_url, &[]).await else {
-            break;
-        };
-        if total_count == 0 {
-            total_count = page["total"].as_u64().unwrap_or(0);
-        }
-        if let Some(items) = page["items"].as_array() {
-            for item in items {
-                if let Some(t) = item.get("track").and_then(normalize_track) {
-                    tracks.push(t);
-                }
-            }
-        }
-        match page["next"].as_str().filter(|s| !s.is_empty()) {
-            Some(n) => next_url = n.to_owned(),
-            None => break,
-        }
-    }
     if !tracks.is_empty() {
         if let Ok(mut guard) = sp_lib_cache().lock() {
             *guard = Some((tok.clone(), Instant::now(), tracks.clone()));
-        }
-    }
-
-    let mut playlists: Vec<Value> = Vec::new();
-    let mut pl_next = format!("{SP_API}/me/playlists?limit=50&offset=0");
-    for _ in 0..2 {
-        let Ok(page) = sp_get(&a, &tok, &pl_next, &[]).await else {
-            break;
-        };
-        if let Some(items) = page["items"].as_array() {
-            for p in items {
-                let Some(pid) = p["id"].as_str() else {
-                    continue;
-                };
-                let title = p["name"].as_str().unwrap_or("Плейлист").to_owned();
-                let count = p["tracks"]["total"].as_u64().unwrap_or(0);
-                let cover = p["images"]
-                    .as_array()
-                    .and_then(|imgs| imgs.first())
-                    .and_then(|i| i["url"].as_str())
-                    .map(Value::from)
-                    .unwrap_or(Value::Null);
-                playlists.push(json!({
-                    "id": format!("sppl_{pid}"),
-                    "source": "spotify",
-                    "nativeId": pid,
-                    "spPlaylistId": pid,
-                    "title": title,
-                    "count": count,
-                    "cover": cover
-                }));
-            }
-        }
-        match page["next"].as_str().filter(|s| !s.is_empty()) {
-            Some(n) => pl_next = n.to_owned(),
-            None => break,
         }
     }
 
@@ -525,7 +831,10 @@ pub async fn playlist_tracks(State(a): State<Shared>, Json(req): Json<SpPlReq>) 
     let (tok, _) = get_valid_access_token(&a).await?;
     let mut tracks: Vec<Value> = Vec::new();
     let mut next_url = format!("{SP_API}/playlists/{}/tracks?limit=100", req.playlist_id.trim());
-    for _ in 0..5 {
+    for page_idx in 0..5 {
+        if page_idx > 0 {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
         let Ok(res) = sp_get(&a, &tok, &next_url, &[]).await else {
             break;
         };
@@ -539,6 +848,20 @@ pub async fn playlist_tracks(State(a): State<Shared>, Json(req): Json<SpPlReq>) 
         match res["next"].as_str().filter(|s| !s.is_empty()) {
             Some(n) => next_url = n.to_owned(),
             None => break,
+        }
+    }
+    if tracks.is_empty() {
+        if let Ok(session) = super::spotify_stream::get_or_connect_session(&a, &tok).await {
+            if let Ok(uri) = SpotifyUri::from_uri(&format!("spotify:playlist:{}", req.playlist_id.trim())) {
+                if let Ok(pl) = SpPlaylist::get(&session, &uri).await {
+                    let uris: Vec<String> = pl
+                        .tracks()
+                        .filter_map(|u| u.to_uri().ok())
+                        .take(80)
+                        .collect();
+                    tracks = hydrate_spclient_uris(&session, &uris, 80).await;
+                }
+            }
         }
     }
     Ok(Json(json!({ "ok": true, "tracks": tracks })))
@@ -678,26 +1001,59 @@ pub async fn discover_internal(
 }
 
 pub async fn search_checked(a: &App, query: &str, limit: usize) -> Result<Vec<Value>, String> {
-    if query.trim().is_empty() {
+    let q = query.trim();
+    if q.is_empty() {
         return Ok(vec![]);
     }
     let (tok, _) = get_valid_access_token(a).await.map_err(|e| e.1)?;
-    let res = sp_get(
+    match sp_get(
         a,
         &tok,
         "/search",
         &[
-            ("q", query.trim().to_owned()),
+            ("q", q.to_owned()),
             ("type", "track".into()),
             ("limit", limit.min(50).to_string()),
         ],
     )
     .await
-    .map_err(|e| e.1)?;
-    Ok(res["tracks"]["items"]
-        .as_array()
-        .map(|arr| arr.iter().filter_map(normalize_track).take(limit).collect())
-        .unwrap_or_default())
+    {
+        Ok(res) => Ok(res["tracks"]["items"]
+            .as_array()
+            .map(|arr| arr.iter().filter_map(normalize_track).take(limit).collect())
+            .unwrap_or_default()),
+        Err(web_err) => {
+            // Native spclient search fallback if Spotify Web API is rate-limited (429)!
+            if let Ok(session) = super::spotify_stream::get_or_connect_session(a, &tok).await {
+                let encoded_q = library::encode(&q.replace(' ', "+"));
+                if let Ok(Ok(ctx)) = tokio::time::timeout(
+                    Duration::from_secs(7),
+                    session
+                        .spclient()
+                        .get_context(&format!("spotify:search:{encoded_q}")),
+                )
+                .await
+                {
+                    let mut uris = Vec::new();
+                    for page in &ctx.pages {
+                        for t in &page.tracks {
+                            let u = t.uri();
+                            if u.starts_with("spotify:track:") {
+                                uris.push(u.to_owned());
+                            }
+                        }
+                    }
+                    if !uris.is_empty() {
+                        let list = hydrate_spclient_uris(&session, &uris, limit.min(25)).await;
+                        if !list.is_empty() {
+                            return Ok(list);
+                        }
+                    }
+                }
+            }
+            Err(web_err.1)
+        }
+    }
 }
 
 pub async fn search_internal(a: &App, query: &str, limit: usize) -> Vec<Value> {

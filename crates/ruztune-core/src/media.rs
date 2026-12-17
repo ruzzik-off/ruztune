@@ -279,30 +279,178 @@ fn playlist(body: &str, base: &Url) -> String {
         + "\n"
 }
 
-fn cached_response(content_type: String, bytes: Vec<u8>, image: bool) -> Response {
+fn parse_byte_range(h: &HeaderMap, total: u64) -> Option<(u64, u64)> {
+    let raw = h.get(header::RANGE)?.to_str().ok()?.trim();
+    let spec = raw.strip_prefix("bytes=")?.split(',').next()?.trim();
+    let (start_s, end_s) = spec.split_once('-')?;
+    if total == 0 {
+        return None;
+    }
+    if start_s.is_empty() {
+        let suffix: u64 = end_s.trim().parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total.saturating_sub(suffix);
+        return Some((start, total - 1));
+    }
+    let start: u64 = start_s.trim().parse().ok()?;
+    if start >= total {
+        return None;
+    }
+    let end = if end_s.trim().is_empty() {
+        total - 1
+    } else {
+        end_s.trim().parse::<u64>().ok()?.min(total - 1)
+    };
+    (start <= end).then_some((start, end))
+}
+
+fn parse_requested_range_bounds(h: &HeaderMap) -> Option<(u64, Option<u64>)> {
+    let raw = h.get(header::RANGE)?.to_str().ok()?.trim();
+    let spec = raw.strip_prefix("bytes=")?.split(',').next()?.trim();
+    let (start_s, end_s) = spec.split_once('-')?;
+    let start: u64 = start_s.trim().parse().ok()?;
+    let end = if end_s.trim().is_empty() {
+        None
+    } else {
+        Some(end_s.trim().parse::<u64>().ok()?)
+    };
+    Some((start, end))
+}
+
+pub(crate) fn detect_audio_mime(
+    url: &Url,
+    upstream_mime: &str,
+    hint: Option<&str>,
+    first_bytes: &[u8],
+) -> String {
+    let up = upstream_mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    if let Some(h) = hint.map(str::trim).filter(|s| !s.is_empty()) {
+        if h.starts_with("audio/") || h.starts_with("video/") || h.contains("mpegurl") {
+            return h.to_owned();
+        }
+    }
+    if up.contains("mpegurl") {
+        return "application/vnd.apple.mpegurl".into();
+    }
+    if up == "audio/mp3" || up == "audio/x-mp3" {
+        return "audio/mpeg".into();
+    }
+    if up == "audio/x-m4a" || up == "audio/m4a" {
+        return "audio/mp4".into();
+    }
+    if up.starts_with("audio/") || up.starts_with("video/") {
+        return up;
+    }
+    // Sniff magic bytes (critical for Apple WebKit/AVFoundation when CDN returns application/octet-stream!)
+    if first_bytes.starts_with(b"#EXTM3U") {
+        return "application/vnd.apple.mpegurl".into();
+    }
+    if first_bytes.starts_with(b"ID3")
+        || (first_bytes.len() >= 2 && first_bytes[0] == 0xFF && (first_bytes[1] & 0xE6) == 0xE2)
+    {
+        return "audio/mpeg".into();
+    }
+    if first_bytes.len() >= 8 && &first_bytes[4..8] == b"ftyp" {
+        return "audio/mp4".into();
+    }
+    if first_bytes.len() >= 2 && first_bytes[0] == 0xFF && (first_bytes[1] & 0xF6) == 0xF0 {
+        return "audio/aac".into();
+    }
+    if first_bytes.starts_with(b"OggS") {
+        return "audio/ogg".into();
+    }
+    if first_bytes.starts_with(b"fLaC") {
+        return "audio/flac".into();
+    }
+    if first_bytes.len() >= 12 && &first_bytes[0..4] == b"RIFF" && &first_bytes[8..12] == b"WAVE" {
+        return "audio/wav".into();
+    }
+    let path_low = url.path().to_lowercase();
+    if (first_bytes.len() >= 189 && first_bytes[0] == 0x47 && first_bytes[188] == 0x47)
+        || (first_bytes.len() >= 4 && first_bytes[0] == 0x47 && path_low.ends_with(".ts"))
+    {
+        return "video/mp2t".into();
+    }
+    if path_low.ends_with(".m3u8") {
+        return "application/vnd.apple.mpegurl".into();
+    }
+    if path_low.ends_with(".ts") {
+        return "video/mp2t".into();
+    }
+    if path_low.ends_with(".m4a") || path_low.ends_with(".mp4") || path_low.ends_with(".m4s") {
+        return "audio/mp4".into();
+    }
+    if path_low.ends_with(".aac") {
+        return "audio/aac".into();
+    }
+    if path_low.ends_with(".mp3") {
+        return "audio/mpeg".into();
+    }
+    if path_low.ends_with(".ogg") {
+        return "audio/ogg".into();
+    }
+    if path_low.ends_with(".wav") {
+        return "audio/wav".into();
+    }
+    if path_low.ends_with(".key") || first_bytes.len() == 16 {
+        return "application/octet-stream".into();
+    }
+    "audio/mpeg".into()
+}
+
+fn cached_response(content_type: String, bytes: Vec<u8>, image: bool, h: &HeaderMap) -> Response {
+    if !image {
+        if let Some((start, end)) = parse_byte_range(h, bytes.len() as u64) {
+            let slice = bytes[start as usize..=end as usize].to_vec();
+            return Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(header::CONTENT_TYPE, content_type)
+                .header(header::CONTENT_LENGTH, slice.len())
+                .header(
+                    header::CONTENT_RANGE,
+                    format!("bytes {start}-{end}/{}", bytes.len()),
+                )
+                .header(header::ACCEPT_RANGES, "bytes")
+                .body(Body::from(slice))
+                .unwrap();
+        }
+    }
     let mut out = Response::builder()
         .status(StatusCode::OK)
-        .header("x-content-type-options", "nosniff")
         .header(header::CONTENT_LENGTH, bytes.len())
         .header(header::CONTENT_TYPE, content_type);
     if image {
-        out = out.header(header::CACHE_CONTROL, "public, max-age=86400");
+        out = out
+            .header("x-content-type-options", "nosniff")
+            .header(header::CACHE_CONTROL, "public, max-age=86400");
     } else {
         out = out.header(header::ACCEPT_RANGES, "bytes");
     }
     out.body(Body::from(bytes)).unwrap()
 }
 
-async fn proxy(raw: &str, h: &HeaderMap, image: bool) -> Api<Response> {
+async fn proxy_with_mime(
+    raw: &str,
+    h: &HeaderMap,
+    image: bool,
+    mime_hint: Option<&str>,
+) -> Api<Response> {
     let parsed = parse(raw)?;
     let cache_key = format!(
         "{}:{}",
         if image { "cover" } else { "media" },
         parsed.as_str()
     );
-    if (image || !h.contains_key(header::RANGE)) && !cache_key.is_empty() {
+    if !cache_key.is_empty() {
         if let Some((ct, bytes)) = prefetch_get(&cache_key) {
-            return Ok(cached_response(ct, bytes, image));
+            return Ok(cached_response(ct, bytes, image, h));
         }
     }
     let res = remote(parsed.clone(), h).await?;
@@ -326,7 +474,7 @@ async fn proxy(raw: &str, h: &HeaderMap, image: bool) -> Api<Response> {
             return Err(bad("Not an image"));
         };
         prefetch_put(cache_key, final_mime.clone(), bytes.clone(), PREFETCH_COVER_TTL);
-        return Ok(cached_response(final_mime, bytes, true));
+        return Ok(cached_response(final_mime, bytes, true, h));
     }
     let mime = res
         .headers()
@@ -334,71 +482,174 @@ async fn proxy(raw: &str, h: &HeaderMap, image: bool) -> Api<Response> {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_lowercase();
-    if mime.contains("mpegurl") || res.url().path().ends_with(".m3u8") {
+    if mime.contains("mpegurl")
+        || res.url().path().ends_with(".m3u8")
+        || mime_hint.is_some_and(|m| m.contains("mpegurl"))
+    {
         let base = res.url().clone();
         let body = bounded(res).await?;
-        let rewritten = playlist(&String::from_utf8_lossy(&body), &base);
-        let ct = "application/vnd.apple.mpegurl".to_owned();
-        prefetch_put(cache_key, ct.clone(), rewritten.as_bytes().to_vec(), PREFETCH_MEDIA_TTL);
-        return Ok(cached_response(ct, rewritten.into_bytes(), false));
+        let text = String::from_utf8_lossy(&body);
+        if text.trim_start().starts_with("#EXTM3U") {
+            let rewritten = playlist(&text, &base);
+            let ct = "application/vnd.apple.mpegurl".to_owned();
+            prefetch_put(
+                cache_key,
+                ct.clone(),
+                rewritten.as_bytes().to_vec(),
+                PREFETCH_MEDIA_TTL,
+            );
+            return Ok(cached_response(ct, rewritten.into_bytes(), false, h));
+        }
+        let detected = detect_audio_mime(&base, &mime, mime_hint, &body);
+        return Ok(cached_response(detected, body, false, h));
     }
-    relay(res, false).await
+    relay(res, false, h, mime_hint).await
 }
 
-async fn relay(res: reqwest::Response, image: bool) -> Api<Response> {
-    let mime = res
+async fn relay(
+    res: reqwest::Response,
+    image: bool,
+    req_headers: &HeaderMap,
+    mime_hint: Option<&str>,
+) -> Api<Response> {
+    let final_url = res.url().clone();
+    let status = res.status();
+    let upstream_mime = res
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_lowercase();
-    if image && (!mime.starts_with("image/") || mime.contains("svg")) {
+    if image && (!upstream_mime.starts_with("image/") || upstream_mime.contains("svg")) {
         let bytes = bounded_limit(res, PREFETCH_MAX_ENTRY).await?;
         if let Some(detected) = detect_image_mime(&bytes) {
-            return Ok(cached_response(detected.to_owned(), bytes, true));
+            return Ok(cached_response(detected.to_owned(), bytes, true, req_headers));
         }
         return Err(bad("Not an image"));
     }
-    if !image && (mime.contains("mpegurl") || res.url().path().ends_with(".m3u8")) {
-        let base = res.url().clone();
+    if !image && (upstream_mime.contains("mpegurl") || final_url.path().ends_with(".m3u8")) {
         let body = bounded(res).await?;
         return Ok((
             [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
-            playlist(&String::from_utf8_lossy(&body), &base),
+            playlist(&String::from_utf8_lossy(&body), &final_url),
         )
             .into_response());
     }
-    let mut out = Response::builder()
-        .status(res.status())
-        .header("x-content-type-options", "nosniff");
-    if image {
-        out = out.header(header::CACHE_CONTROL, "public, max-age=86400")
+
+    let content_len = res
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok());
+    let content_range = res.headers().get(header::CONTENT_RANGE).cloned();
+    let accept_ranges = res.headers().get(header::ACCEPT_RANGES).cloned();
+
+    // Peek first chunk to sniff exact audio MIME & handle Apple CoreMedia's 2-byte Range probe cleanly!
+    let mut byte_stream = res.bytes_stream();
+    let first_chunk = match byte_stream.next().await {
+        Some(Ok(b)) => b,
+        Some(Err(e)) => return Err(e.into()),
+        None => axum::body::Bytes::new(),
+    };
+
+    // If first chunk reveals an HLS playlist served without .m3u8 extension (e.g. SoundCloud), rewrite it!
+    if !image && first_chunk.starts_with(b"#EXTM3U") {
+        let mut full = first_chunk.to_vec();
+        while let Some(chunk) = byte_stream.next().await {
+            let chunk = chunk?;
+            if full.len() + chunk.len() > 2 * 1024 * 1024 {
+                break;
+            }
+            full.extend_from_slice(&chunk);
+        }
+        let rewritten = playlist(&String::from_utf8_lossy(&full), &final_url);
+        return Ok(cached_response(
+            "application/vnd.apple.mpegurl".into(),
+            rewritten.into_bytes(),
+            false,
+            req_headers,
+        ));
     }
-    for key in [
-        header::CONTENT_LENGTH,
-        header::CONTENT_RANGE,
-        header::ACCEPT_RANGES,
-    ] {
-        if let Some(v) = res.headers().get(&key) {
-            out = out.header(key, v)
+
+    let resolved_mime = if image {
+        upstream_mime
+    } else {
+        detect_audio_mime(&final_url, &upstream_mime, mime_hint, &first_chunk)
+    };
+
+    // Apple iOS/macOS CoreMedia sends `Range: bytes=0-1` first. If upstream ignored Range and sent 200 OK,
+    // synthesize a clean 206 Partial Content for bytes 0..=end so AVFoundation starts playing immediately!
+    if !image && status == StatusCode::OK {
+        if let Some((0, Some(req_end))) = parse_requested_range_bounds(req_headers) {
+            if req_end <= 65535 && !first_chunk.is_empty() {
+                let mut probe = first_chunk.to_vec();
+                let need = (req_end as usize) + 1;
+                while probe.len() < need {
+                    match byte_stream.next().await {
+                        Some(Ok(c)) => probe.extend_from_slice(&c),
+                        _ => break,
+                    }
+                }
+                let take = probe.len().min(need);
+                probe.truncate(take);
+                let end_idx = probe.len().saturating_sub(1) as u64;
+                let total_str = content_len
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "*".to_owned());
+                return Ok(Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::CONTENT_TYPE, resolved_mime)
+                    .header(header::CONTENT_LENGTH, probe.len())
+                    .header(
+                        header::CONTENT_RANGE,
+                        format!("bytes 0-{end_idx}/{total_str}"),
+                    )
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .body(Body::from(probe))
+                    .unwrap());
+            }
         }
     }
-    let mime = if mime.starts_with("audio/")
-        || mime.starts_with("video/")
-        || (image && mime.starts_with("image/") && !mime.contains("svg"))
-    {
-        mime.as_str()
-    } else {
-        "application/octet-stream"
-    };
+
+    let mut out = Response::builder().status(status);
+    if image {
+        out = out
+            .header("x-content-type-options", "nosniff")
+            .header(header::CACHE_CONTROL, "public, max-age=86400");
+    } else if resolved_mime != "application/vnd.apple.mpegurl" {
+        out = out.header(
+            header::ACCEPT_RANGES,
+            accept_ranges
+                .as_ref()
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("bytes"),
+        );
+    }
+    if let Some(cl) = content_len {
+        out = out.header(header::CONTENT_LENGTH, cl);
+    }
+    if let Some(cr) = content_range {
+        out = out.header(header::CONTENT_RANGE, cr);
+    }
+    let chained = futures_util::stream::once(async move { Ok::<_, reqwest::Error>(first_chunk) })
+        .chain(byte_stream);
     Ok(out
-        .header(header::CONTENT_TYPE, mime)
-        .body(Body::from_stream(res.bytes_stream()))
+        .header(header::CONTENT_TYPE, resolved_mime)
+        .body(Body::from_stream(chained))
         .unwrap())
 }
 
 pub(crate) async fn proxy_url(raw: &str, h: &HeaderMap, image: bool) -> Api<Response> {
-    proxy(raw, h, image).await
+    proxy_with_mime(raw, h, image, None).await
+}
+
+pub(crate) async fn proxy_url_with_mime(
+    raw: &str,
+    h: &HeaderMap,
+    image: bool,
+    mime_hint: Option<&str>,
+) -> Api<Response> {
+    proxy_with_mime(raw, h, image, mime_hint).await
 }
 
 pub(crate) async fn fetch_remote_url(raw: &str, h: &HeaderMap) -> Api<reqwest::Response> {
@@ -414,7 +665,7 @@ pub(crate) async fn fetch_download_url(raw: &str) -> Api<Vec<u8>> {
 }
 
 pub async fn stream(uri: Uri, headers: HeaderMap, Query(src): Query<Source>) -> Api<Response> {
-    proxy(&src.url, &headers, uri.path() == "/api/cover-proxy").await
+    proxy_with_mime(&src.url, &headers, uri.path() == "/api/cover-proxy", None).await
 }
 
 #[derive(Deserialize)]
@@ -1185,6 +1436,7 @@ mod tests {
     }
     #[tokio::test]
     async fn relay_ranges_and_cover_cache() {
+        let empty = HeaderMap::new();
         let response = axum::http::Response::builder()
             .status(206)
             .header(header::CONTENT_RANGE, "bytes 3-5/10")
@@ -1192,23 +1444,42 @@ mod tests {
             .header(header::CONTENT_TYPE, "audio/mpeg")
             .body("345")
             .unwrap();
-        let out = relay(response.into(), false).await.unwrap();
+        let out = relay(response.into(), false, &empty, None).await.unwrap();
         assert_eq!(out.status(), 206);
         assert_eq!(out.headers()[header::CONTENT_RANGE], "bytes 3-5/10");
         assert_eq!(
             axum::body::to_bytes(out.into_body(), 3).await.unwrap(),
             "345"
         );
+        // Apple CoreMedia Range: bytes=0-1 probe on upstream 200 OK octet-stream MP3 -> 206 + audio/mpeg!
+        let mut range_hdr = HeaderMap::new();
+        range_hdr.insert(header::RANGE, "bytes=0-1".parse().unwrap());
+        let mp3_200 = axum::http::Response::builder()
+            .status(200)
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::CONTENT_LENGTH, "10")
+            .body("ID3xxxxxxx")
+            .unwrap();
+        let probed = relay(mp3_200.into(), false, &range_hdr, None).await.unwrap();
+        assert_eq!(probed.status(), 206);
+        assert_eq!(probed.headers()[header::CONTENT_TYPE], "audio/mpeg");
+        assert_eq!(probed.headers()[header::CONTENT_RANGE], "bytes 0-1/10");
+        assert_eq!(probed.headers()[header::ACCEPT_RANGES], "bytes");
+        assert_eq!(
+            axum::body::to_bytes(probed.into_body(), 4).await.unwrap(),
+            "ID"
+        );
+
         let image = axum::http::Response::builder()
             .header(header::CONTENT_TYPE, "image/png")
             .body("data")
             .unwrap();
-        let out = relay(image.into(), true).await.unwrap();
+        let out = relay(image.into(), true, &empty, None).await.unwrap();
         assert_eq!(
             out.headers()[header::CACHE_CONTROL],
             "public, max-age=86400"
         );
-        assert!(relay(axum::http::Response::new("html").into(), true)
+        assert!(relay(axum::http::Response::new("html").into(), true, &empty, None)
             .await
             .is_err());
     }
