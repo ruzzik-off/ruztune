@@ -22,7 +22,9 @@ use tokio::{
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 use url::Url;
+mod artist;
 mod library;
+mod lyrics;
 mod media;
 mod providers;
 mod radio;
@@ -249,6 +251,10 @@ async fn serve(
         .route("/api/radio/stations", get(radio::stations))
         .route("/api/search/unified", post(providers::unified_search))
         .route("/api/sync/like", post(providers::sync_like))
+        .route("/api/lyrics", post(lyrics::fetch))
+        .route("/api/artist/page", post(artist::page))
+        .route("/api/artist/release", post(artist::release_tracks))
+        .route("/api/artist/avatars", post(artist::resolve_avatars))
         .route("/api/yandex/auth/start", post(providers::yandex::auth_start))
         .route("/api/yandex/auth/open", post(providers::yandex::auth_open_window))
         .route("/api/yandex/auth/poll", post(providers::yandex::auth_poll))

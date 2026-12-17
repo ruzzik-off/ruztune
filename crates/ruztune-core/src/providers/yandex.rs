@@ -1,5 +1,5 @@
 use super::super::*;
-use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
+use base64::{engine::general_purpose::{STANDARD, STANDARD_NO_PAD}, Engine as _};
 use ctr::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
 use futures_util::StreamExt;
 use hmac::{Hmac, Mac};
@@ -97,13 +97,17 @@ pub fn decrypt_encraw_slice(data: &[u8], key: &[u8; 16], byte_offset: u64) -> Ve
     out
 }
 
-fn cover_url_from_uri(uri: Option<&str>) -> Value {
+fn cover_url_sized(uri: Option<&str>, size: &str) -> Value {
     let Some(u) = uri.map(str::trim).filter(|s| !s.is_empty()) else {
         return Value::Null;
     };
     let clean = u.trim_start_matches("https://").trim_start_matches("http://");
-    let sized = clean.replace("%%", "400x400");
+    let sized = clean.replace("%%", size);
     json!(format!("https://{sized}"))
+}
+
+fn cover_url_from_uri(uri: Option<&str>) -> Value {
+    cover_url_sized(uri, "400x400")
 }
 
 fn normalize_track(t: &Value) -> Option<Value> {
@@ -656,12 +660,15 @@ pub async fn playlist_tracks(State(a): State<Shared>, Json(req): Json<YandexPlRe
     Ok(Json(json!({ "ok": true, "tracks": tracks })))
 }
 
-pub async fn search_internal(a: &App, query: &str, limit: usize) -> Vec<Value> {
+pub async fn search_checked(a: &App, query: &str, limit: usize) -> Result<Vec<Value>, String> {
     let (tok, _, _) = get_saved_token(a).await;
-    if tok.is_empty() || query.trim().is_empty() {
-        return vec![];
+    if tok.is_empty() {
+        return Err("Не выполнен вход в аккаунт Яндекс Музыки".into());
     }
-    let Ok(res) = ym_get(
+    if query.trim().is_empty() {
+        return Ok(vec![]);
+    }
+    let res = ym_get(
         a,
         &tok,
         "/search",
@@ -673,10 +680,8 @@ pub async fn search_internal(a: &App, query: &str, limit: usize) -> Vec<Value> {
         ],
     )
     .await
-    else {
-        return vec![];
-    };
-    res["tracks"]["results"]
+    .map_err(|e| e.1)?;
+    Ok(res["tracks"]["results"]
         .as_array()
         .map(|arr| {
             arr.iter()
@@ -684,7 +689,330 @@ pub async fn search_internal(a: &App, query: &str, limit: usize) -> Vec<Value> {
                 .take(limit)
                 .collect()
         })
+        .unwrap_or_default())
+}
+
+pub async fn search_internal(a: &App, query: &str, limit: usize) -> Vec<Value> {
+    search_checked(a, query, limit).await.unwrap_or_default()
+}
+
+pub fn sign_lyrics(track_id: &str, ts: u64) -> String {
+    let payload = format!("{track_id}{ts}");
+    let mut mac =
+        HmacSha256::new_from_slice(YM_FILE_SECRET.as_bytes()).expect("valid HMAC key");
+    mac.update(payload.as_bytes());
+    let digest = mac.finalize().into_bytes();
+    STANDARD.encode(digest)
+}
+
+async fn fetch_text_with_redirects(client: &reqwest::Client, start_url: &str) -> Option<String> {
+    let mut cur = start_url.to_owned();
+    for _ in 0..4 {
+        let res = client
+            .get(&cur)
+            .header(header::USER_AGENT, YM_UA)
+            .send()
+            .await
+            .ok()?;
+        if res.status().is_redirection() {
+            if let Some(loc) = res.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()) {
+                cur = if loc.starts_with("http") {
+                    loc.to_owned()
+                } else {
+                    Url::parse(&cur).ok()?.join(loc).ok()?.to_string()
+                };
+                continue;
+            }
+        }
+        if !res.status().is_success() {
+            return None;
+        }
+        return res.text().await.ok();
+    }
+    None
+}
+
+/// Fetch official Yandex Music lyrics (prefers synced LRC, falls back to TEXT).
+pub async fn fetch_lyrics_internal(
+    a: &App,
+    native_track_id: &str,
+    artist: &str,
+    title: &str,
+    duration: u64,
+) -> Option<(bool, String)> {
+    let (tok, _, _) = get_saved_token(a).await;
+    if tok.is_empty() {
+        return None;
+    }
+    let mut track_id = native_track_id.trim().to_owned();
+    if track_id.is_empty() {
+        let q = format!("{artist} {title}").trim().to_owned();
+        if q.is_empty() {
+            return None;
+        }
+        let cands = search_internal(a, &q, 6).await;
+        let matched = super::pick_best_match(artist, title, duration, &cands)?;
+        track_id = matched["nativeId"].as_str()?.to_owned();
+    }
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
+        .as_secs();
+    let sign = sign_lyrics(&track_id, ts);
+    for (fmt, is_synced) in [("LRC", true), ("TEXT", false)] {
+        let path = format!("/tracks/{track_id}/lyrics");
+        let params = [
+            ("format", fmt.to_owned()),
+            ("timeStamp", ts.to_string()),
+            ("sign", sign.clone()),
+        ];
+        if let Ok(res) = ym_get(a, &tok, &path, &params).await {
+            if let Some(dl_url) = res["downloadUrl"].as_str().filter(|u| u.starts_with("http")) {
+                if let Some(body) = fetch_text_with_redirects(&a.client, dl_url).await {
+                    let trimmed = body.trim();
+                    if !trimmed.is_empty() {
+                        return Some((is_synced, trimmed.to_owned()));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn ym_album_to_release(alb: &Value) -> Option<Value> {
+    let id = alb["id"]
+        .as_i64()
+        .map(|n| n.to_string())
+        .or_else(|| alb["id"].as_str().map(str::to_owned))?;
+    let title = alb["title"].as_str().unwrap_or("").trim();
+    if title.is_empty() {
+        return None;
+    }
+    let artists = alb["artists"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x["name"].as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    let cover = cover_url_sized(alb["coverUri"].as_str(), "400x400");
+    let year = alb["year"].as_u64().unwrap_or(0);
+    let track_count = alb["trackCount"].as_u64().unwrap_or(0);
+    let release_date = alb["releaseDate"].as_str().unwrap_or("").to_owned();
+    let raw_type = alb["type"].as_str().unwrap_or("").to_lowercase();
+    let kind = if raw_type == "compilation" || raw_type == "various" {
+        "compilation"
+    } else if raw_type == "single" || (raw_type.is_empty() && track_count <= 2 && track_count > 0) {
+        "single"
+    } else if raw_type == "ep" || (track_count > 2 && track_count <= 6 && raw_type != "album") {
+        "ep"
+    } else {
+        "album"
+    };
+    Some(json!({
+        "id": id,
+        "source": "yandex",
+        "title": title,
+        "artist": artists,
+        "cover": cover,
+        "year": year,
+        "releaseDate": release_date,
+        "trackCount": track_count,
+        "kind": kind
+    }))
+}
+
+pub async fn find_artist_id(a: &App, tok: &str, name: &str) -> Option<(String, Value)> {
+    let res = ym_get(
+        a,
+        tok,
+        "/search",
+        &[
+            ("text", name.trim().to_owned()),
+            ("type", "artist".into()),
+            ("page", "0".into()),
+            ("nocorrect", "false".into()),
+        ],
+    )
+    .await
+    .ok()?;
+    let results = res["artists"]["results"].as_array()?;
+    let mut best: Option<(i32, String, Value)> = None;
+    for item in results.iter().take(8) {
+        let cname = item["name"].as_str().unwrap_or("");
+        let score = crate::artist::artist_match_score(name, cname);
+        if score >= 75 {
+            let aid = item["id"]
+                .as_i64()
+                .map(|n| n.to_string())
+                .or_else(|| item["id"].as_str().map(str::to_owned))
+                .unwrap_or_default();
+            if !aid.is_empty() && best.as_ref().is_none_or(|(b, _, _)| score > *b) {
+                best = Some((score, aid, item.clone()));
+            }
+        }
+    }
+    best.map(|(_, id, v)| (id, v))
+}
+
+pub async fn fetch_artist_avatar(a: &App, name: &str) -> Option<String> {
+    let (tok, _, _) = get_saved_token(a).await;
+    if tok.is_empty() {
+        return None;
+    }
+    let (_, item) = find_artist_id(a, &tok, name).await?;
+    let uri = item["cover"]["uri"]
+        .as_str()
+        .or_else(|| item["ogImage"].as_str());
+    cover_url_sized(uri, "200x200").as_str().map(str::to_owned)
+}
+
+pub async fn fetch_artist_page(a: &App, name: &str, known_id: &str) -> Option<Value> {
+    let (tok, _, _) = get_saved_token(a).await;
+    if tok.is_empty() {
+        return None;
+    }
+    let aid = if !known_id.trim().is_empty() {
+        known_id.trim().to_owned()
+    } else {
+        find_artist_id(a, &tok, name).await?.0
+    };
+    let brief = ym_get(a, &tok, &format!("/artists/{aid}/brief-info"), &[])
+        .await
+        .ok()?;
+    let art = &brief["artist"];
+    let artist_name = art["name"].as_str().unwrap_or(name).trim().to_owned();
+    if artist_name.is_empty() {
+        return None;
+    }
+    let cover_uri = art["cover"]["uri"]
+        .as_str()
+        .or_else(|| art["ogImage"].as_str())
+        .or_else(|| {
+            brief["allCovers"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|c| c["uri"].as_str())
+        });
+    let avatar = cover_url_sized(cover_uri, "400x400");
+    let banner = cover_url_sized(cover_uri, "1000x1000");
+
+    let popular_tracks: Vec<Value> = brief["popularTracks"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(normalize_track).take(30).collect())
+        .unwrap_or_default();
+
+    let mut releases: Vec<Value> = Vec::new();
+    let mut compilations: Vec<Value> = Vec::new();
+    let mut appears_on: Vec<Value> = Vec::new();
+    let mut seen_rel = HashSet::new();
+
+    if let Some(arr) = brief["albums"].as_array() {
+        for alb in arr {
+            if let Some(r) = ym_album_to_release(alb) {
+                if seen_rel.insert(r["id"].clone()) {
+                    if r["kind"].as_str() == Some("compilation") {
+                        compilations.push(r);
+                    } else {
+                        releases.push(r);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(arr) = brief["alsoAlbums"].as_array() {
+        for alb in arr {
+            if let Some(r) = ym_album_to_release(alb) {
+                if seen_rel.insert(r["id"].clone()) {
+                    if r["kind"].as_str() == Some("compilation") {
+                        compilations.push(r);
+                    } else {
+                        appears_on.push(r);
+                    }
+                }
+            }
+        }
+    }
+    releases.sort_by(|a, b| {
+        b["releaseDate"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(a["releaseDate"].as_str().unwrap_or(""))
+            .then_with(|| b["year"].as_u64().unwrap_or(0).cmp(&a["year"].as_u64().unwrap_or(0)))
+    });
+    compilations.sort_by(|a, b| b["year"].as_u64().unwrap_or(0).cmp(&a["year"].as_u64().unwrap_or(0)));
+    appears_on.sort_by(|a, b| b["year"].as_u64().unwrap_or(0).cmp(&a["year"].as_u64().unwrap_or(0)));
+
+    let latest_release = releases.first().cloned().unwrap_or(Value::Null);
+
+    let similar_artists: Vec<Value> = brief["similarArtists"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|sa| {
+                    let sname = sa["name"].as_str()?.trim();
+                    if sname.is_empty() {
+                        return None;
+                    }
+                    let sid = sa["id"]
+                        .as_i64()
+                        .map(|n| n.to_string())
+                        .or_else(|| sa["id"].as_str().map(str::to_owned))
+                        .unwrap_or_default();
+                    let sav = cover_url_sized(
+                        sa["cover"]["uri"].as_str().or_else(|| sa["ogImage"].as_str()),
+                        "300x300",
+                    );
+                    Some(json!({
+                        "id": sid,
+                        "name": sname,
+                        "avatar": sav,
+                        "source": "yandex"
+                    }))
+                })
+                .take(18)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Some(json!({
+        "source": "yandex",
+        "artist": {
+            "id": aid,
+            "name": artist_name,
+            "avatar": avatar,
+            "banner": banner,
+            "followers": art["likesCount"].as_u64().unwrap_or(0),
+            "trackCount": art["counts"]["tracks"].as_u64().unwrap_or(popular_tracks.len() as u64)
+        },
+        "popularTracks": popular_tracks,
+        "latestRelease": latest_release,
+        "releases": releases,
+        "compilations": compilations,
+        "appearsOn": appears_on,
+        "similarArtists": similar_artists
+    }))
+}
+
+pub async fn fetch_release_tracks(a: &App, release_id: &str) -> Api<Vec<Value>> {
+    let (tok, _, _) = get_saved_token(a).await;
+    let alb = ym_get(a, &tok, &format!("/albums/{}/with-tracks", release_id.trim()), &[]).await?;
+    let mut tracks = Vec::new();
+    if let Some(vols) = alb["volumes"].as_array() {
+        for vol in vols {
+            if let Some(items) = vol.as_array() {
+                for item in items {
+                    if let Some(t) = normalize_track(item) {
+                        tracks.push(t);
+                    }
+                }
+            }
+        }
+    }
+    Ok(tracks)
 }
 
 pub async fn like_internal(a: &App, track_id: &str, liked: bool) -> bool {

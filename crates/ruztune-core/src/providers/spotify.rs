@@ -677,14 +677,12 @@ pub async fn discover_internal(
     out
 }
 
-pub async fn search_internal(a: &App, query: &str, limit: usize) -> Vec<Value> {
+pub async fn search_checked(a: &App, query: &str, limit: usize) -> Result<Vec<Value>, String> {
     if query.trim().is_empty() {
-        return vec![];
+        return Ok(vec![]);
     }
-    let Ok((tok, _)) = get_valid_access_token(a).await else {
-        return vec![];
-    };
-    let Ok(res) = sp_get(
+    let (tok, _) = get_valid_access_token(a).await.map_err(|e| e.1)?;
+    let res = sp_get(
         a,
         &tok,
         "/search",
@@ -695,13 +693,293 @@ pub async fn search_internal(a: &App, query: &str, limit: usize) -> Vec<Value> {
         ],
     )
     .await
-    else {
-        return vec![];
-    };
-    res["tracks"]["items"]
+    .map_err(|e| e.1)?;
+    Ok(res["tracks"]["items"]
         .as_array()
         .map(|arr| arr.iter().filter_map(normalize_track).take(limit).collect())
+        .unwrap_or_default())
+}
+
+pub async fn search_internal(a: &App, query: &str, limit: usize) -> Vec<Value> {
+    search_checked(a, query, limit).await.unwrap_or_default()
+}
+
+async fn find_artist_match(a: &App, tok: &str, name: &str) -> Option<Value> {
+    let q = [
+        ("q", name.trim().to_owned()),
+        ("type", "artist".into()),
+        ("limit", "6".into()),
+    ];
+    let res = sp_get(a, tok, "/search", &q).await.ok()?;
+    let items = res["artists"]["items"].as_array()?;
+    let mut best: Option<(i32, Value)> = None;
+    for item in items {
+        let cname = item["name"].as_str().unwrap_or("");
+        let sc = crate::artist::artist_match_score(name, cname);
+        if sc >= 75 && best.as_ref().is_none_or(|(b, _)| sc > *b) {
+            best = Some((sc, item.clone()));
+        }
+    }
+    best.map(|(_, v)| v)
+}
+
+pub async fn fetch_artist_avatar(a: &App, name: &str) -> Option<String> {
+    let (tok, _) = get_valid_access_token(a).await.ok()?;
+    let art = find_artist_match(a, &tok, name).await?;
+    art["images"]
+        .as_array()
+        .and_then(|imgs| {
+            imgs.iter()
+                .find(|i| i["width"].as_u64().unwrap_or(0) <= 350)
+                .or_else(|| imgs.first())
+                .and_then(|i| i["url"].as_str())
+        })
+        .map(str::to_owned)
+}
+
+pub async fn fetch_artist_page(a: &App, name: &str, known_id: &str) -> Option<Value> {
+    let (tok, _) = get_valid_access_token(a).await.ok()?;
+    let art = if !known_id.trim().is_empty() {
+        let path = format!("/artists/{}", known_id.trim());
+        sp_get(a, &tok, &path, &[]).await.ok()?
+    } else {
+        find_artist_match(a, &tok, name).await?
+    };
+    let aid = art["id"].as_str()?.to_owned();
+    let artist_name = art["name"].as_str().unwrap_or(name).trim().to_owned();
+    let imgs = art["images"].as_array();
+    let banner = imgs
+        .and_then(|arr| arr.first())
+        .and_then(|i| i["url"].as_str())
+        .map(Value::from)
+        .unwrap_or(Value::Null);
+    let avatar = imgs
+        .and_then(|arr| {
+            arr.iter()
+                .find(|i| i["width"].as_u64().unwrap_or(0) <= 450)
+                .or_else(|| arr.first())
+                .and_then(|i| i["url"].as_str())
+        })
+        .map(Value::from)
+        .unwrap_or_else(|| banner.clone());
+    let primary_genre = art["genres"]
+        .as_array()
+        .and_then(|g| g.first())
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+
+    let top_path = format!("/artists/{aid}/top-tracks");
+    let alb_path = format!("/artists/{aid}/albums");
+    let rel_path = format!("/artists/{aid}/related-artists");
+    let alb_q = [
+        (
+            "include_groups",
+            "album,single,appears_on,compilation".to_owned(),
+        ),
+        ("limit", "50".to_owned()),
+    ];
+    let (top_res, alb_res, rel_res) = tokio::join!(
+        sp_get(a, &tok, &top_path, &[]),
+        sp_get(a, &tok, &alb_path, &alb_q),
+        sp_get(a, &tok, &rel_path, &[])
+    );
+
+    let popular_tracks: Vec<Value> = top_res
+        .ok()
+        .and_then(|v| v["tracks"].as_array().cloned())
         .unwrap_or_default()
+        .iter()
+        .filter_map(normalize_track)
+        .take(25)
+        .collect();
+
+    let mut releases: Vec<Value> = Vec::new();
+    let mut compilations: Vec<Value> = Vec::new();
+    let mut appears_on: Vec<Value> = Vec::new();
+    let mut seen_rel = HashSet::new();
+
+    if let Ok(albs) = alb_res {
+        if let Some(items) = albs["items"].as_array() {
+            for alb in items {
+                let Some(rid) = alb["id"].as_str() else {
+                    continue;
+                };
+                let rtitle = alb["name"].as_str().unwrap_or("").trim();
+                if rtitle.is_empty() {
+                    continue;
+                }
+                let dedup_key = format!(
+                    "{}|{}",
+                    alb["album_group"].as_str().unwrap_or(""),
+                    rtitle.to_lowercase()
+                );
+                if !seen_rel.insert(dedup_key) {
+                    continue;
+                }
+                let rartists = alb["artists"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x["name"].as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_else(|| artist_name.clone());
+                let rcover = alb["images"]
+                    .as_array()
+                    .and_then(|arr| {
+                        arr.iter()
+                            .find(|i| i["width"].as_u64().unwrap_or(0) <= 400)
+                            .or_else(|| arr.first())
+                            .and_then(|i| i["url"].as_str())
+                    })
+                    .map(Value::from)
+                    .unwrap_or(Value::Null);
+                let rdate = alb["release_date"].as_str().unwrap_or("").to_owned();
+                let year = rdate
+                    .get(0..4)
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let tc = alb["total_tracks"].as_u64().unwrap_or(0);
+                let grp = alb["album_group"].as_str().unwrap_or("");
+                let atype = alb["album_type"].as_str().unwrap_or("");
+                let kind = if grp == "compilation" || atype == "compilation" {
+                    "compilation"
+                } else if atype == "single" && tc > 2 {
+                    "ep"
+                } else if atype == "single" {
+                    "single"
+                } else {
+                    "album"
+                };
+                let entry = json!({
+                    "id": rid,
+                    "source": "spotify",
+                    "title": rtitle,
+                    "artist": rartists,
+                    "cover": rcover,
+                    "year": year,
+                    "releaseDate": rdate,
+                    "trackCount": tc,
+                    "kind": kind
+                });
+                match grp {
+                    "compilation" => compilations.push(entry),
+                    "appears_on" => appears_on.push(entry),
+                    _ => releases.push(entry),
+                }
+            }
+        }
+    }
+    releases.sort_by(|a, b| {
+        b["releaseDate"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(a["releaseDate"].as_str().unwrap_or(""))
+    });
+    let latest_release = releases.first().cloned().unwrap_or(Value::Null);
+
+    let mut similar_artists: Vec<Value> = rel_res
+        .ok()
+        .and_then(|v| v["artists"].as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|sa| {
+            let sid = sa["id"].as_str()?.to_owned();
+            let sname = sa["name"].as_str()?.trim().to_owned();
+            if sname.is_empty() || sid == aid {
+                return None;
+            }
+            let sav = sa["images"]
+                .as_array()
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|i| i["width"].as_u64().unwrap_or(0) <= 350)
+                        .or_else(|| arr.first())
+                        .and_then(|i| i["url"].as_str())
+                })
+                .map(Value::from)
+                .unwrap_or(Value::Null);
+            Some(json!({
+                "id": sid,
+                "name": sname,
+                "avatar": sav,
+                "source": "spotify"
+            }))
+        })
+        .take(18)
+        .collect();
+
+    if similar_artists.is_empty() && !primary_genre.is_empty() {
+        let gq = [
+            ("q", format!("genre:\"{primary_genre}\"")),
+            ("type", "artist".into()),
+            ("limit", "14".into()),
+        ];
+        if let Ok(gv) = sp_get(a, &tok, "/search", &gq).await {
+            if let Some(items) = gv["artists"]["items"].as_array() {
+                for sa in items {
+                    if let (Some(sid), Some(sname)) = (sa["id"].as_str(), sa["name"].as_str()) {
+                        if sid == aid || sname.eq_ignore_ascii_case(&artist_name) {
+                            continue;
+                        }
+                        let sav = sa["images"]
+                            .as_array()
+                            .and_then(|arr| arr.first())
+                            .and_then(|i| i["url"].as_str())
+                            .map(Value::from)
+                            .unwrap_or(Value::Null);
+                        similar_artists.push(json!({
+                            "id": sid,
+                            "name": sname,
+                            "avatar": sav,
+                            "source": "spotify"
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    Some(json!({
+        "source": "spotify",
+        "artist": {
+            "id": aid,
+            "name": artist_name,
+            "avatar": avatar,
+            "banner": banner,
+            "followers": art["followers"]["total"].as_u64().unwrap_or(0),
+            "trackCount": popular_tracks.len() as u64
+        },
+        "popularTracks": popular_tracks,
+        "latestRelease": latest_release,
+        "releases": releases,
+        "compilations": compilations,
+        "appearsOn": appears_on,
+        "similarArtists": similar_artists
+    }))
+}
+
+pub async fn fetch_release_tracks(a: &App, release_id: &str) -> Api<Vec<Value>> {
+    let (tok, _) = get_valid_access_token(a).await?;
+    let alb = sp_get(a, &tok, &format!("/albums/{}", release_id.trim()), &[]).await?;
+    let alb_name = alb["name"].as_str().unwrap_or("Spotify").to_owned();
+    let alb_images = alb["images"].clone();
+    let mut tracks = Vec::new();
+    if let Some(items) = alb["tracks"]["items"].as_array() {
+        for item in items {
+            let mut full = item.clone();
+            full["album"] = json!({
+                "name": alb_name.as_str(),
+                "images": alb_images.clone()
+            });
+            if let Some(t) = normalize_track(&full) {
+                tracks.push(t);
+            }
+        }
+    }
+    Ok(tracks)
 }
 
 pub async fn like_internal(a: &App, track_id: &str, liked: bool) -> bool {

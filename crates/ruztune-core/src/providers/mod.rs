@@ -249,18 +249,63 @@ pub async fn resolve_cross_source(
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UnifiedSearchReq {
-    #[serde(alias = "q")]
     pub query: String,
+    pub q: String,
     pub sources: Vec<String>,
     pub token: String,
 }
 
-pub async fn unified_search(State(a): State<Shared>, Json(req): Json<UnifiedSearchReq>) -> Api {
-    let q = req.query.trim();
-    if q.is_empty() {
-        return Ok(Json(json!({ "tracks": [], "bySource": {} })));
+fn humanize_provider_error(provider: &str, raw: &str) -> String {
+    let low = raw.to_lowercase();
+    if low.contains("authorization failed")
+        || low.contains("invalid_token")
+        || low.contains("401")
+        || low.contains("expired")
+    {
+        return match provider {
+            "vk" => "Сессия VK Музыки истекла — перезайдите в аккаунт в настройках".into(),
+            "yandex" => "Сессия Яндекс Музыки истекла — перезайдите в аккаунт в настройках".into(),
+            "spotify" => "Сессия Spotify истекла — перезайдите в аккаунт в настройках".into(),
+            _ => "Сессия SoundCloud истекла — повторите вход в настройках".into(),
+        };
     }
-    let wanted: HashSet<String> = if req.sources.is_empty() {
+    if low.contains("too many requests") || low.contains("429") || low.contains("rate") {
+        return "Слишком много запросов — попробуйте повторить через пару секунд".into();
+    }
+    if low.contains("dns")
+        || low.contains("connect")
+        || low.contains("timed out")
+        || low.contains("timeout")
+        || low.contains("tls")
+        || low.contains("network")
+    {
+        return if provider == "spotify" || provider == "soundcloud" {
+            "Нет ответа от сервера (проверьте интернет или VPN)".into()
+        } else {
+            "Нет ответа от сервера (проверьте подключение к интернету)".into()
+        };
+    }
+    if low.contains("access denied") || low.contains("permission") || low.contains("403") {
+        return "Нет доступа к поиску на этом сервисе — попробуйте перезайти в аккаунт".into();
+    }
+    raw.trim().to_owned()
+}
+
+pub async fn unified_search(State(a): State<Shared>, Json(req): Json<UnifiedSearchReq>) -> Api {
+    let q = if !req.query.trim().is_empty() {
+        req.query.trim().to_owned()
+    } else {
+        req.q.trim().to_owned()
+    };
+    if q.is_empty() {
+        return Ok(Json(json!({ "tracks": [], "bySource": {}, "errors": {} })));
+    }
+    let has_all = req.sources.is_empty()
+        || req
+            .sources
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case("all"));
+    let wanted: HashSet<String> = if has_all {
         ["vk", "yandex", "soundcloud", "spotify"]
             .into_iter()
             .map(String::from)
@@ -269,7 +314,7 @@ pub async fn unified_search(State(a): State<Shared>, Json(req): Json<UnifiedSear
         req.sources.into_iter().map(|s| s.to_lowercase()).collect()
     };
 
-    let (saved_vk_token, has_ym, has_sp) = {
+    let (saved_vk_token, has_ym, has_sp, has_sc) = {
         let s = a.state.lock().await;
         (
             s["vkToken"].as_str().unwrap_or("").to_owned(),
@@ -285,6 +330,10 @@ pub async fn unified_search(State(a): State<Shared>, Json(req): Json<UnifiedSear
                     .as_str()
                     .unwrap_or("")
                     .is_empty(),
+            !s["providers"]["soundcloud"]["oauthToken"]
+                .as_str()
+                .unwrap_or("")
+                .is_empty(),
         )
     };
     let vk_token = if !saved_vk_token.is_empty() {
@@ -293,49 +342,84 @@ pub async fn unified_search(State(a): State<Shared>, Json(req): Json<UnifiedSear
         req.token.trim().to_owned()
     };
 
+    let q_ref = q.as_str();
+    let vk_tok_ref = vk_token.as_str();
+
     let vk_fut = async {
-        if wanted.contains("vk") && !vk_token.is_empty() {
-            tokio::time::timeout(Duration::from_secs(10), vk::search_raw(&a, &vk_token, q, 60))
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or_default()
-        } else {
-            vec![]
+        if !wanted.contains("vk") {
+            return (vec![], None::<String>);
+        }
+        if vk_tok_ref.is_empty() {
+            return (
+                vec![],
+                Some("Вы не вошли в аккаунт VK Музыки — войдите в настройках, чтобы искать треки ВКонтакте".into()),
+            );
+        }
+        match tokio::time::timeout(Duration::from_secs(12), vk::search_raw(&a, vk_tok_ref, q_ref, 60)).await {
+            Ok(Ok(list)) => (list, None),
+            Ok(Err(e)) => (vec![], Some(humanize_provider_error("vk", &e.1))),
+            Err(_) => (vec![], Some("VK Музыка не ответила вовремя (превышено время ожидания)".into())),
         }
     };
     let ym_fut = async {
-        if wanted.contains("yandex") && has_ym {
-            tokio::time::timeout(Duration::from_secs(10), yandex::search_internal(&a, q, 35))
-                .await
-                .unwrap_or_default()
-        } else {
-            vec![]
+        if !wanted.contains("yandex") {
+            return (vec![], None::<String>);
+        }
+        if !has_ym {
+            return (
+                vec![],
+                Some("Вы не вошли в аккаунт Яндекс Музыки — войдите в настройках".into()),
+            );
+        }
+        match tokio::time::timeout(Duration::from_secs(12), yandex::search_checked(&a, q_ref, 35)).await {
+            Ok(Ok(list)) => (list, None),
+            Ok(Err(msg)) => (vec![], Some(humanize_provider_error("yandex", &msg))),
+            Err(_) => (vec![], Some("Яндекс Музыка не ответила вовремя (превышено время ожидания)".into())),
         }
     };
     let sc_fut = async {
-        if wanted.contains("soundcloud") {
-            tokio::time::timeout(
-                Duration::from_secs(10),
-                soundcloud::search_internal(&a, q, 35),
-            )
-            .await
-            .unwrap_or_default()
-        } else {
-            vec![]
+        if !wanted.contains("soundcloud") {
+            return (vec![], None::<String>);
+        }
+        match tokio::time::timeout(Duration::from_secs(12), soundcloud::search_checked(&a, q_ref, 35)).await {
+            Ok(Ok(list)) => (list, None),
+            Ok(Err(msg)) => (vec![], Some(humanize_provider_error("soundcloud", &msg))),
+            Err(_) => (vec![], Some("SoundCloud не ответил вовремя (проверьте интернет или VPN)".into())),
         }
     };
     let sp_fut = async {
-        if wanted.contains("spotify") && has_sp {
-            tokio::time::timeout(Duration::from_secs(10), spotify::search_internal(&a, q, 35))
-                .await
-                .unwrap_or_default()
-        } else {
-            vec![]
+        if !wanted.contains("spotify") {
+            return (vec![], None::<String>);
+        }
+        if !has_sp {
+            return (
+                vec![],
+                Some("Вы не вошли в аккаунт Spotify — войдите в настройках".into()),
+            );
+        }
+        match tokio::time::timeout(Duration::from_secs(12), spotify::search_checked(&a, q_ref, 35)).await {
+            Ok(Ok(list)) => (list, None),
+            Ok(Err(msg)) => (vec![], Some(humanize_provider_error("spotify", &msg))),
+            Err(_) => (vec![], Some("Spotify не ответил вовремя (проверьте интернет или VPN)".into())),
         }
     };
 
-    let (vk_res, ym_res, sc_res, sp_res) = tokio::join!(vk_fut, ym_fut, sc_fut, sp_fut);
+    let ((vk_res, vk_err), (ym_res, ym_err), (sc_res, sc_err), (sp_res, sp_err)) =
+        tokio::join!(vk_fut, ym_fut, sc_fut, sp_fut);
+
+    let mut errors = serde_json::Map::new();
+    if let Some(e) = vk_err {
+        errors.insert("vk".into(), json!(e));
+    }
+    if let Some(e) = ym_err {
+        errors.insert("yandex".into(), json!(e));
+    }
+    if let Some(e) = sc_err {
+        errors.insert("soundcloud".into(), json!(e));
+    }
+    if let Some(e) = sp_err {
+        errors.insert("spotify".into(), json!(e));
+    }
 
     // Interleave top results smoothly across active sources so all providers appear near the top
     let lists = [&vk_res, &ym_res, &sp_res, &sc_res];
@@ -359,6 +443,13 @@ pub async fn unified_search(State(a): State<Shared>, Json(req): Json<UnifiedSear
             "yandex": ym_res.len(),
             "soundcloud": sc_res.len(),
             "spotify": sp_res.len(),
+        },
+        "errors": errors,
+        "connected": {
+            "vk": !vk_token.is_empty(),
+            "yandex": has_ym,
+            "soundcloud": has_sc,
+            "spotify": has_sp,
         }
     })))
 }

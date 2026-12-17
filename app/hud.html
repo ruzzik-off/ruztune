@@ -110,6 +110,21 @@
     [data-theme="light"] .compact .artist { color: #56606e; }
     .compact .ctrls { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 
+    /* Overflow-aware seamless marquee for long HUD track titles */
+    .title.hud-marquee { text-overflow: clip; }
+    .title.hud-marquee.is-scrolling {
+      -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 8%, #000 92%, transparent 100%);
+      mask-image: linear-gradient(90deg, transparent 0%, #000 8%, #000 92%, transparent 100%);
+    }
+    .hud-mq-track { display: inline-flex; align-items: center; gap: 36px; white-space: nowrap; will-change: transform; }
+    .title.hud-marquee.is-scrolling .hud-mq-track {
+      animation: hudMarquee var(--mq-dur, 10s) linear infinite;
+    }
+    @keyframes hudMarquee {
+      0%, 14% { transform: translate3d(0, 0, 0); }
+      100% { transform: translate3d(calc(-50% - 18px), 0, 0); }
+    }
+
     /* 2. Expanded Card (Matches Prototype #2 + Vinyl Disc) */
     .hud-surface.expanded {
       border-radius: 24px;
@@ -233,6 +248,29 @@
 
     let currentMode = null;
     let lastCover = "__init__";
+    let lastHudTitle = "";
+
+    function setHudMarqueeTitle(el, text) {
+      if (!el) return;
+      const val = text || "RuzTune";
+      if (val === lastHudTitle && el.dataset.mqApplied === "1") return;
+      lastHudTitle = val;
+      el.dataset.mqApplied = "1";
+      el.classList.add("hud-marquee");
+      el.classList.remove("is-scrolling");
+      el.textContent = val;
+      requestAnimationFrame(() => {
+        if (!el.isConnected) return;
+        const overflow = el.scrollWidth - el.clientWidth;
+        if (overflow > 3) {
+          const esc = val.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+          const dur = Math.max(7.5, Math.min(22, (el.scrollWidth + 36) / 34)).toFixed(2);
+          el.style.setProperty("--mq-dur", dur + "s");
+          el.innerHTML = `<span class="hud-mq-track"><span>${esc}</span><span aria-hidden="true">${esc}</span></span>`;
+          el.classList.add("is-scrolling");
+        }
+      });
+    }
 
     function hexToRgb(hex) {
       const m = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex || "#A3E635");
@@ -281,6 +319,7 @@
     function mountLayout(mode) {
       currentMode = mode;
       lastCover = "__init__";
+      lastHudTitle = "";
       const stage = document.getElementById("hudStage");
       if (mode === "compact") {
         stage.innerHTML = `
@@ -373,7 +412,7 @@
         const titleEl = document.getElementById("hudTitle");
         const artistEl = document.getElementById("hudArtist");
         const albumEl = document.getElementById("hudAlbum");
-        if (titleEl) titleEl.textContent = np.title || "RuzTune";
+        if (titleEl) setHudMarqueeTitle(titleEl, np.title || "RuzTune");
         if (artistEl) artistEl.textContent = np.artist || "Ожидание трека";
         if (albumEl) {
           albumEl.textContent = np.isRadio

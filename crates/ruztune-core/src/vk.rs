@@ -83,6 +83,7 @@ fn track(t: &Value) -> Value {
         "filename": null,
         "vkOwnerId": owner,
         "vkAudioId": id,
+        "lyricsId": t["lyrics_id"].as_i64().unwrap_or(0),
         "artist": t["artist"],
         "title": t["title"],
         "album": t["album"]["title"].as_str().unwrap_or("VK Музыка"),
@@ -381,6 +382,418 @@ pub async fn search_raw(a: &App, raw_token: &str, q: &str, count: usize) -> Api<
     )
     .await?;
     Ok(tracks(&v))
+}
+
+pub async fn fetch_lyrics_internal(
+    a: &App,
+    owner_id: Option<i64>,
+    audio_id: Option<i64>,
+    lyrics_id: Option<i64>,
+    artist: &str,
+    title: &str,
+) -> Option<String> {
+    let vk_token = {
+        let s = a.state.lock().await;
+        s["vkToken"].as_str().unwrap_or("").to_owned()
+    };
+    let key = token(&vk_token);
+    if key.is_empty() {
+        return None;
+    }
+    let mut lid = lyrics_id.unwrap_or(0);
+    if lid <= 0 {
+        if let (Some(o), Some(id)) = (owner_id, audio_id) {
+            if let Ok(res) = call(a, key, "audio.getById", json!({ "audios": format!("{o}_{id}") })).await {
+                let first = res.as_array().and_then(|arr| arr.first()).or_else(|| items(&res).first());
+                if let Some(f) = first {
+                    lid = f["lyrics_id"].as_i64().unwrap_or(0);
+                }
+            }
+        }
+    }
+    if lid <= 0 && !title.trim().is_empty() {
+        let q = format!("{artist} {title}").trim().to_owned();
+        if let Ok(res) = call(a, key, "audio.search", json!({ "q": q, "count": 5, "sort": 2 })).await {
+            for item in items(&res) {
+                let id_cand = item["lyrics_id"].as_i64().unwrap_or(0);
+                if id_cand > 0 {
+                    let ca = item["artist"].as_str().unwrap_or("");
+                    let ct = item["title"].as_str().unwrap_or("");
+                    if providers::score_track_match(artist, title, 0, ca, ct, 0) >= 65 {
+                        lid = id_cand;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if lid <= 0 {
+        return None;
+    }
+    let res = call(a, key, "audio.getLyrics", json!({ "lyrics_id": lid })).await.ok()?;
+    let txt = res["text"].as_str().unwrap_or("").trim();
+    if txt.is_empty() {
+        None
+    } else {
+        Some(txt.to_owned())
+    }
+}
+
+fn vk_raw_matches_artist(raw_item: &Value, target: &str) -> (bool, bool, Option<String>) {
+    // Returns (is_match, is_featured_only, optional_artist_id)
+    if let Some(arr) = raw_item["main_artists"].as_array() {
+        for ma in arr {
+            let nm = ma["name"].as_str().unwrap_or("");
+            if crate::artist::artist_match_score(target, nm) >= 75 {
+                let aid = ma["id"]
+                    .as_str()
+                    .or_else(|| ma["domain"].as_str())
+                    .map(str::to_owned);
+                return (true, false, aid);
+            }
+        }
+    }
+    if let Some(arr) = raw_item["featured_artists"].as_array() {
+        for fa in arr {
+            let nm = fa["name"].as_str().unwrap_or("");
+            if crate::artist::artist_match_score(target, nm) >= 75 {
+                let aid = fa["id"]
+                    .as_str()
+                    .or_else(|| fa["domain"].as_str())
+                    .map(str::to_owned);
+                return (true, true, aid);
+            }
+        }
+    }
+    let art_str = raw_item["artist"].as_str().unwrap_or("");
+    let parts = crate::artist::split_artist_names(art_str);
+    for (idx, p) in parts.iter().enumerate() {
+        if crate::artist::artist_match_score(target, p) >= 75 {
+            return (true, idx > 0 && parts.len() > 1, None);
+        }
+    }
+    (false, false, None)
+}
+
+pub async fn fetch_artist_avatar(a: &App, name: &str) -> Option<String> {
+    let vk_token = {
+        let s = a.state.lock().await;
+        s["vkToken"].as_str().unwrap_or("").to_owned()
+    };
+    let key = token(&vk_token);
+    if key.is_empty() {
+        return None;
+    }
+    let res = call(
+        a,
+        key,
+        "audio.search",
+        json!({ "q": name.trim(), "performer_only": 1, "count": 15, "sort": 2 }),
+    )
+    .await
+    .ok()?;
+    for item in items(&res) {
+        let (matched, _, _) = vk_raw_matches_artist(item, name);
+        if matched {
+            let c = cover(&item["album"]["thumb"]);
+            if let Some(u) = c.as_str().filter(|s| !s.is_empty()) {
+                return Some(u.to_owned());
+            }
+        }
+    }
+    None
+}
+
+pub async fn fetch_artist_page(a: &App, name: &str, known_id: &str) -> Option<Value> {
+    let vk_token = {
+        let s = a.state.lock().await;
+        s["vkToken"].as_str().unwrap_or("").to_owned()
+    };
+    let key = token(&vk_token);
+    if key.is_empty() {
+        return None;
+    }
+    let search_res = call(
+        a,
+        key,
+        "audio.search",
+        json!({ "q": name.trim(), "performer_only": 1, "count": 60, "sort": 2 }),
+    )
+    .await
+    .ok()?;
+
+    let mut matched_raws: Vec<Value> = Vec::new();
+    let mut featured_raws: Vec<Value> = Vec::new();
+    let mut found_artist_id = if !known_id.trim().is_empty() {
+        Some(known_id.trim().to_owned())
+    } else {
+        None
+    };
+
+    for item in items(&search_res) {
+        let (matched, is_feat, aid) = vk_raw_matches_artist(item, name);
+        if matched {
+            if found_artist_id.is_none() {
+                found_artist_id = aid;
+            }
+            if is_feat {
+                featured_raws.push(item.clone());
+            } else {
+                matched_raws.push(item.clone());
+            }
+        }
+    }
+
+    if matched_raws.is_empty() && featured_raws.is_empty() && found_artist_id.is_none() {
+        return None;
+    }
+
+    let mut popular_tracks: Vec<Value> = Vec::new();
+    let mut seen_t = HashSet::new();
+    let mut releases: Vec<Value> = Vec::new();
+    let mut appears_on: Vec<Value> = Vec::new();
+    let mut seen_rel = HashSet::new();
+    let mut artist_banner = Value::Null;
+    let mut canonical_name = name.trim().to_owned();
+
+    // If VK provided an official artist_id, fetch dedicated VK artist tracks & albums in parallel!
+    if let Some(ref aid) = found_artist_id {
+        let aud_args = json!({ "artist_id": aid, "count": 40, "offset": 0 });
+        let alb_args = json!({ "artist_id": aid, "count": 30, "offset": 0 });
+        let (aud_res, alb_res) = tokio::join!(
+            call(a, key, "audio.getAudiosByArtist", aud_args),
+            call(a, key, "audio.getAlbumsByArtist", alb_args)
+        );
+        if let Ok(av) = aud_res {
+            for raw in items(&av) {
+                let t = track(raw);
+                if seen_t.insert(t["id"].clone()) {
+                    popular_tracks.push(t);
+                }
+            }
+        }
+        if let Ok(albv) = alb_res {
+            for p in items(&albv) {
+                let owner = p["owner_id"].as_i64().unwrap_or(0);
+                let pid = p["id"].as_i64().unwrap_or(0);
+                let title = p["title"].as_str().unwrap_or("").trim();
+                if pid == 0 || title.is_empty() {
+                    continue;
+                }
+                let rid = format!("vk_{owner}_{pid}");
+                if !seen_rel.insert(rid.clone()) {
+                    continue;
+                }
+                let mut img = cover(&p["photo"]);
+                if img.is_null() {
+                    img = cover(&p["thumbs"][0]);
+                }
+                let year = p["year"].as_u64().unwrap_or(0);
+                let tc = p["count"].as_u64().unwrap_or(0);
+                let kind = if p["is_single"].as_bool() == Some(true) || tc <= 2 {
+                    "single"
+                } else if tc <= 6 {
+                    "ep"
+                } else {
+                    "album"
+                };
+                let rartists = p["main_artists"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x["name"].as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| canonical_name.clone());
+                releases.push(json!({
+                    "id": rid,
+                    "source": "vk",
+                    "vkOwnerId": owner,
+                    "vkAlbumId": pid,
+                    "accessKey": p["access_key"].as_str().unwrap_or(""),
+                    "title": title,
+                    "artist": rartists,
+                    "cover": img,
+                    "year": year,
+                    "releaseDate": if year > 0 { format!("{year}-01-01") } else { String::new() },
+                    "trackCount": tc,
+                    "kind": kind
+                }));
+            }
+        }
+    }
+
+    // Add matched tracks & extract albums from track metadata
+    for raw in matched_raws.iter().chain(featured_raws.iter()) {
+        if let Some(ma_name) = raw["main_artists"]
+            .as_array()
+            .and_then(|arr| {
+                arr.iter().find(|x| {
+                    crate::artist::artist_match_score(name, x["name"].as_str().unwrap_or("")) >= 75
+                })
+            })
+            .and_then(|x| x["name"].as_str())
+        {
+            canonical_name = ma_name.to_owned();
+        }
+        let t = track(raw);
+        if artist_banner.is_null() && !t["cover"].is_null() {
+            artist_banner = t["cover"].clone();
+        }
+        if seen_t.insert(t["id"].clone()) {
+            popular_tracks.push(t);
+        }
+        // Extract album card if not already present
+        if let Some(alb) = raw.get("album").filter(|v| v.is_object()) {
+            let aowner = alb["owner_id"].as_i64().unwrap_or(0);
+            let aid_num = alb["id"].as_i64().unwrap_or(0);
+            let atitle = alb["title"].as_str().unwrap_or("").trim();
+            if aid_num != 0 && !atitle.is_empty() {
+                let rid = format!("vk_{aowner}_{aid_num}");
+                if seen_rel.insert(rid.clone()) {
+                    let img = cover(&alb["thumb"]);
+                    let is_feat = featured_raws.iter().any(|fr| fr["id"] == raw["id"]);
+                    let entry = json!({
+                        "id": rid,
+                        "source": "vk",
+                        "vkOwnerId": aowner,
+                        "vkAlbumId": aid_num,
+                        "accessKey": alb["access_key"].as_str().unwrap_or(""),
+                        "title": atitle,
+                        "artist": raw["artist"].as_str().unwrap_or(&canonical_name),
+                        "cover": img,
+                        "year": 0,
+                        "releaseDate": "",
+                        "trackCount": 1,
+                        "kind": "single"
+                    });
+                    if is_feat {
+                        appears_on.push(entry);
+                    } else {
+                        releases.push(entry);
+                    }
+                }
+            }
+        }
+    }
+    popular_tracks.truncate(35);
+
+    releases.sort_by(|a, b| {
+        b["year"]
+            .as_u64()
+            .unwrap_or(0)
+            .cmp(&a["year"].as_u64().unwrap_or(0))
+    });
+    if artist_banner.is_null() {
+        artist_banner = releases
+            .iter()
+            .find_map(|r| r["cover"].as_str().map(Value::from))
+            .unwrap_or(Value::Null);
+    }
+    let latest_release = releases.first().cloned().unwrap_or(Value::Null);
+
+    // Build similar artists via VK audio.getRecommendations(target_audio=...)
+    let mut similar_artists: Vec<Value> = Vec::new();
+    let mut seen_sa = HashSet::new();
+    seen_sa.insert(crate::providers::normalize_text(&canonical_name));
+    if let Some(top) = popular_tracks.first() {
+        if let (Some(o), Some(id)) = (top["vkOwnerId"].as_i64(), top["vkAudioId"].as_i64()) {
+            if let Ok(rec) = call(
+                a,
+                key,
+                "audio.getRecommendations",
+                json!({ "target_audio": format!("{o}_{id}"), "count": 45, "shuffle": 1 }),
+            )
+            .await
+            {
+                for item in items(&rec) {
+                    let primary = item["main_artists"]
+                        .as_array()
+                        .and_then(|arr| arr.first())
+                        .and_then(|x| x["name"].as_str())
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            crate::artist::split_artist_names(
+                                item["artist"].as_str().unwrap_or(""),
+                            )
+                            .into_iter()
+                            .next()
+                        })
+                        .unwrap_or_default();
+                    let norm = crate::providers::normalize_text(&primary);
+                    if primary.is_empty() || norm.is_empty() || !seen_sa.insert(norm) {
+                        continue;
+                    }
+                    let sav = cover(&item["album"]["thumb"]);
+                    let said = item["main_artists"]
+                        .as_array()
+                        .and_then(|arr| arr.first())
+                        .and_then(|x| x["id"].as_str().or_else(|| x["domain"].as_str()))
+                        .unwrap_or("");
+                    similar_artists.push(json!({
+                        "id": said,
+                        "name": primary,
+                        "avatar": sav,
+                        "source": "vk"
+                    }));
+                    if similar_artists.len() >= 16 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    Some(json!({
+        "source": "vk",
+        "artist": {
+            "id": found_artist_id.unwrap_or_default(),
+            "name": canonical_name,
+            "avatar": artist_banner.clone(),
+            "banner": artist_banner,
+            "followers": 0,
+            "trackCount": popular_tracks.len() as u64
+        },
+        "popularTracks": popular_tracks,
+        "latestRelease": latest_release,
+        "releases": releases,
+        "compilations": [],
+        "appearsOn": appears_on,
+        "similarArtists": similar_artists
+    }))
+}
+
+pub async fn fetch_release_tracks(
+    a: &App,
+    owner_id: i64,
+    album_id: i64,
+    access_key: &str,
+    artist: &str,
+    title: &str,
+) -> Api<Vec<Value>> {
+    let vk_token = {
+        let s = a.state.lock().await;
+        s["vkToken"].as_str().unwrap_or("").to_owned()
+    };
+    let key = token(&vk_token);
+    if key.is_empty() {
+        return Err(bad("Сначала войдите в аккаунт ВКонтакте"));
+    }
+    if album_id != 0 {
+        let mut args = json!({ "owner_id": owner_id, "album_id": album_id });
+        if !access_key.is_empty() {
+            args["access_key"] = json!(access_key);
+        }
+        if let Ok((t, _)) = library(a, key, args).await {
+            if !t.is_empty() {
+                return Ok(t);
+            }
+        }
+    }
+    let q = format!("{artist} {title}").trim().to_owned();
+    search_raw(a, key, &q, 30).await
 }
 
 pub async fn modify_internal(
@@ -2270,11 +2683,15 @@ mod provider {
         assert_eq!(v["tracks"][50]["id"], "vk_5_72");
         let v = post("search", json!({"q":"a + b"})).await;
         assert_eq!(v["tracks"][0]["title"], "Test");
-        // Verify /api/search/unified accepts BOTH "q" (frontend payload) and "query"
-        for key_name in ["q", "query"] {
+        // Verify /api/search/unified accepts "q", "query", AND BOTH together (regression test for 422!)
+        for payload in [
+            json!({ "q": "a + b", "sources": ["vk"] }),
+            json!({ "query": "a + b", "sources": ["vk"] }),
+            json!({ "q": "a + b", "query": "a + b", "sources": ["vk"] }),
+        ] {
             let u = client
                 .post(format!("http://{}/api/search/unified", server.addr))
-                .json(&json!({ key_name: "a + b", "sources": ["vk"] }))
+                .json(&payload)
                 .send()
                 .await
                 .unwrap()
@@ -2283,9 +2700,24 @@ mod provider {
                 .json::<Value>()
                 .await
                 .unwrap();
-            assert_eq!(u["bySource"]["vk"], 1, "unified search failed for key {key_name}");
+            assert_eq!(u["bySource"]["vk"], 1, "unified search failed for payload {payload}");
             assert_eq!(u["tracks"][0]["title"], "Test");
+            assert!(u["errors"].as_object().unwrap().is_empty());
         }
+        // Verify disconnected providers return explicit Russian reason in `errors`
+        let u_err = client
+            .post(format!("http://{}/api/search/unified", server.addr))
+            .json(&json!({ "query": "a + b", "sources": ["yandex", "spotify"] }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert!(u_err["errors"]["yandex"].as_str().unwrap_or("").contains("Яндекс"));
+        assert!(u_err["errors"]["spotify"].as_str().unwrap_or("").contains("Spotify"));
         let args = json!({"audioId":22,"ownerId":5});
         assert_eq!(post("audio/add", args.clone()).await["newAudioId"], 23);
         assert_eq!(post("audio/delete", args).await["ok"], true);

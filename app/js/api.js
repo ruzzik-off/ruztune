@@ -59,9 +59,27 @@ export const api = {
   prefetchTrack: (url, cover = "") =>
     jsonReq("/api/media/prefetch", { method: "POST", body: JSON.stringify({ url: url || "", cover: cover || "" }) }),
 
-  // Multi-source Unified Search & Cross-Service Like Sync
+  // Multi-source Unified Search, Synced Lyrics, Artists & Cross-Service Like Sync
   unifiedSearch: (q, sources = ["vk", "yandex", "soundcloud", "spotify"], token = "") =>
-    jsonReq("/api/search/unified", { method: "POST", body: JSON.stringify({ q, query: q, sources, token }) }),
+    jsonReq("/api/search/unified", { method: "POST", body: JSON.stringify({ query: q, sources, token }) }),
+
+  getLyrics: (payload) =>
+    jsonReq("/api/lyrics", { method: "POST", body: JSON.stringify(payload) }),
+
+  getArtistPage: (name, source = "", preferredSource = "", artistId = "") =>
+    jsonReq("/api/artist/page", {
+      method: "POST",
+      body: JSON.stringify({ name, source, preferredSource, artistId }),
+    }),
+
+  getArtistReleaseTracks: (payload) =>
+    jsonReq("/api/artist/release", { method: "POST", body: JSON.stringify(payload) }),
+
+  getArtistAvatars: (names, preferredSource = "") =>
+    jsonReq("/api/artist/avatars", {
+      method: "POST",
+      body: JSON.stringify({ names, preferredSource }),
+    }),
 
   syncLike: (track, liked) =>
     jsonReq("/api/sync/like", { method: "POST", body: JSON.stringify({ track, liked }) }),

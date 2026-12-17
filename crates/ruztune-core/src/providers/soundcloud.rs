@@ -473,12 +473,12 @@ pub async fn playlist_tracks(State(a): State<Shared>, Json(req): Json<ScPlReq>) 
     Ok(Json(json!({ "ok": true, "tracks": tracks })))
 }
 
-pub async fn search_internal(a: &App, query: &str, limit: usize) -> Vec<Value> {
+pub async fn search_checked(a: &App, query: &str, limit: usize) -> Result<Vec<Value>, String> {
     if query.trim().is_empty() {
-        return vec![];
+        return Ok(vec![]);
     }
     let (tok, _) = get_saved_oauth(a).await;
-    let Ok(res) = sc_get(
+    let res = sc_get(
         a,
         "/search/tracks",
         &[
@@ -488,13 +488,263 @@ pub async fn search_internal(a: &App, query: &str, limit: usize) -> Vec<Value> {
         if tok.is_empty() { None } else { Some(&tok) },
     )
     .await
-    else {
-        return vec![];
-    };
-    res["collection"]
+    .map_err(|e| e.1)?;
+    Ok(res["collection"]
         .as_array()
         .map(|arr| arr.iter().filter_map(normalize_track).take(limit).collect())
-        .unwrap_or_default()
+        .unwrap_or_default())
+}
+
+pub async fn search_internal(a: &App, query: &str, limit: usize) -> Vec<Value> {
+    search_checked(a, query, limit).await.unwrap_or_default()
+}
+
+async fn find_user_match(a: &App, name: &str, auth: Option<&str>) -> Option<Value> {
+    let q = [("q", name.trim().to_owned()), ("limit", "6".to_owned())];
+    let res = sc_get(a, "/search/users", &q, auth).await.ok()?;
+    let users = res["collection"].as_array()?;
+    let mut best: Option<(i32, Value)> = None;
+    for u in users {
+        let uname = u["username"].as_str().unwrap_or("");
+        let fname = u["full_name"].as_str().unwrap_or("");
+        let sc = crate::artist::artist_match_score(name, uname)
+            .max(crate::artist::artist_match_score(name, fname));
+        if sc >= 75 && best.as_ref().is_none_or(|(b, _)| sc > *b) {
+            best = Some((sc, u.clone()));
+        }
+    }
+    best.map(|(_, u)| u)
+}
+
+pub async fn fetch_artist_avatar(a: &App, name: &str) -> Option<String> {
+    let (tok, _) = get_saved_oauth(a).await;
+    let auth = if tok.is_empty() { None } else { Some(tok.as_str()) };
+    let u = find_user_match(a, name, auth).await?;
+    u["avatar_url"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace("-large.", "-t200x200."))
+}
+
+pub async fn fetch_artist_page(a: &App, name: &str, known_id: &str) -> Option<Value> {
+    let (tok, _) = get_saved_oauth(a).await;
+    let auth = if tok.is_empty() { None } else { Some(tok.as_str()) };
+    let user = if !known_id.trim().is_empty() {
+        let path = format!("/users/{}", known_id.trim());
+        sc_get(a, &path, &[], auth).await.ok()?
+    } else {
+        find_user_match(a, name, auth).await?
+    };
+    let uid = user["id"].as_i64()?;
+    let artist_name = user["username"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| user["full_name"].as_str())
+        .unwrap_or(name)
+        .trim()
+        .to_owned();
+    let avatar = user["avatar_url"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| json!(s.replace("-large.", "-t500x500.")))
+        .unwrap_or(Value::Null);
+    let banner = user["visuals"]["visuals"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(|v| v["visual_url"].as_str())
+        .filter(|s| !s.is_empty())
+        .map(Value::from)
+        .unwrap_or_else(|| avatar.clone());
+
+    let top_path = format!("/users/{uid}/toptracks");
+    let trk_path = format!("/users/{uid}/tracks");
+    let alb_path = format!("/users/{uid}/albums");
+    let pls_path = format!("/users/{uid}/playlists_without_albums");
+    let q25 = [("limit", "25".to_owned())];
+    let q20 = [("limit", "20".to_owned())];
+    let (top_res, trk_res, alb_res, pls_res) = tokio::join!(
+        sc_get(a, &top_path, &q25, auth),
+        sc_get(a, &trk_path, &q25, auth),
+        sc_get(a, &alb_path, &q20, auth),
+        sc_get(a, &pls_path, &q20, auth)
+    );
+
+    let mut popular_tracks: Vec<Value> = Vec::new();
+    let mut seen_t = HashSet::new();
+    for res in [top_res, trk_res] {
+        if let Ok(v) = res {
+            if let Some(arr) = v["collection"].as_array() {
+                for item in arr {
+                    if let Some(t) = normalize_track(item) {
+                        if seen_t.insert(t["id"].clone()) {
+                            popular_tracks.push(t);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    popular_tracks.truncate(30);
+
+    let map_sc_release = |p: &Value, default_kind: &str| -> Option<Value> {
+        let pid = p["id"].as_i64()?;
+        let title = p["title"].as_str().unwrap_or("").trim();
+        if title.is_empty() {
+            return None;
+        }
+        let year = p["created_at"]
+            .as_str()
+            .and_then(|s| s.get(0..4))
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let tc = p["track_count"].as_u64().unwrap_or(0);
+        let stype = p["set_type"].as_str().unwrap_or("").to_lowercase();
+        let kind = if default_kind == "compilation" {
+            "compilation"
+        } else if stype == "ep" || (tc > 1 && tc <= 6) {
+            "ep"
+        } else if stype == "single" || tc <= 1 {
+            "single"
+        } else {
+            "album"
+        };
+        Some(json!({
+            "id": pid.to_string(),
+            "source": "soundcloud",
+            "title": title,
+            "artist": p["user"]["username"].as_str().unwrap_or(&artist_name),
+            "cover": cover_from_track(p),
+            "year": year,
+            "releaseDate": p["created_at"].as_str().unwrap_or(""),
+            "trackCount": tc,
+            "kind": kind
+        }))
+    };
+
+    let mut releases: Vec<Value> = Vec::new();
+    let mut compilations: Vec<Value> = Vec::new();
+    if let Ok(v) = alb_res {
+        if let Some(arr) = v["collection"].as_array() {
+            for p in arr {
+                if let Some(r) = map_sc_release(p, "album") {
+                    releases.push(r);
+                }
+            }
+        }
+    }
+    if let Ok(v) = pls_res {
+        if let Some(arr) = v["collection"].as_array() {
+            for p in arr {
+                if let Some(r) = map_sc_release(p, "compilation") {
+                    compilations.push(r);
+                }
+            }
+        }
+    }
+    // Synthesize single releases from newest standalone tracks if SoundCloud user only uploads singles
+    if releases.is_empty() {
+        for t in popular_tracks.iter().take(12) {
+            if let Some(nid) = t["nativeId"].as_str() {
+                releases.push(json!({
+                    "id": format!("track_{nid}"),
+                    "source": "soundcloud",
+                    "title": t["title"],
+                    "artist": t["artist"],
+                    "cover": t["cover"],
+                    "year": 0,
+                    "releaseDate": "",
+                    "trackCount": 1,
+                    "kind": "single"
+                }));
+            }
+        }
+    }
+    let latest_release = releases.first().cloned().unwrap_or(Value::Null);
+
+    let mut similar_artists: Vec<Value> = Vec::new();
+    let mut seen_sa = HashSet::new();
+    seen_sa.insert(artist_name.to_lowercase());
+    if let Some(top_nid) = popular_tracks.first().and_then(|t| t["nativeId"].as_str()) {
+        let rel_path = format!("/tracks/{top_nid}/related");
+        let rq = [("limit", "25".to_owned())];
+        if let Ok(rel_v) = sc_get(a, &rel_path, &rq, auth).await {
+            if let Some(arr) = rel_v["collection"].as_array() {
+                for tr in arr {
+                    let u = &tr["user"];
+                    if let (Some(suid), Some(sname)) = (u["id"].as_i64(), u["username"].as_str()) {
+                        let sname = sname.trim();
+                        if !sname.is_empty() && seen_sa.insert(sname.to_lowercase()) {
+                            let sav = u["avatar_url"]
+                                .as_str()
+                                .map(|s| json!(s.replace("-large.", "-t200x200.")))
+                                .unwrap_or(Value::Null);
+                            similar_artists.push(json!({
+                                "id": suid.to_string(),
+                                "name": sname,
+                                "avatar": sav,
+                                "source": "soundcloud"
+                            }));
+                            if similar_artists.len() >= 15 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Some(json!({
+        "source": "soundcloud",
+        "artist": {
+            "id": uid.to_string(),
+            "name": artist_name,
+            "avatar": avatar,
+            "banner": banner,
+            "followers": user["followers_count"].as_u64().unwrap_or(0),
+            "trackCount": user["track_count"].as_u64().unwrap_or(popular_tracks.len() as u64)
+        },
+        "popularTracks": popular_tracks,
+        "latestRelease": latest_release,
+        "releases": releases,
+        "compilations": compilations,
+        "appearsOn": [],
+        "similarArtists": similar_artists
+    }))
+}
+
+pub async fn fetch_release_tracks(a: &App, release_id: &str) -> Api<Vec<Value>> {
+    let clean = release_id.trim();
+    let (tok, _) = get_saved_oauth(a).await;
+    let auth = if tok.is_empty() { None } else { Some(tok.as_str()) };
+    if let Some(tid) = clean.strip_prefix("track_") {
+        let tr = sc_get(a, &format!("/tracks/{tid}"), &[], auth).await?;
+        return Ok(normalize_track(&tr).into_iter().collect());
+    }
+    let pl = sc_get(a, &format!("/playlists/{clean}"), &[], auth).await?;
+    let mut tracks = Vec::new();
+    let mut stub_ids = Vec::new();
+    if let Some(arr) = pl["tracks"].as_array() {
+        for item in arr {
+            if let Some(t) = normalize_track(item) {
+                tracks.push(t);
+            } else if let Some(id) = item["id"].as_i64() {
+                stub_ids.push(id.to_string());
+            }
+        }
+    }
+    for chunk in stub_ids.chunks(50) {
+        if let Ok(hydrated) = sc_get(a, "/tracks", &[("ids", chunk.join(","))], auth).await {
+            if let Some(arr) = hydrated.as_array() {
+                for item in arr {
+                    if let Some(t) = normalize_track(item) {
+                        tracks.push(t);
+                    }
+                }
+            }
+        }
+    }
+    Ok(tracks)
 }
 
 pub fn sc_genre_urn(id: &str) -> &'static str {
