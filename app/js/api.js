@@ -12,6 +12,7 @@ async function jsonReq(url, options = {}) {
 
 export const api = {
   getState: () => jsonReq("/api/state"),
+  checkUpdate: () => jsonReq("/api/app/update-check"),
 
   saveSettings: (settings) =>
     jsonReq("/api/state/settings", { method: "POST", body: JSON.stringify({ settings }) }),

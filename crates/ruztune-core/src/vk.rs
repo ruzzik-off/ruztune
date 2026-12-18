@@ -555,25 +555,79 @@ pub async fn fetch_artist_page(a: &App, name: &str, known_id: &str) -> Option<Va
     let mut seen_rel = HashSet::new();
     let mut artist_banner = Value::Null;
     let mut canonical_name = name.trim().to_owned();
+    let mut total_plays: u64 = 0;
 
-    // If VK provided an official artist_id, fetch dedicated VK artist tracks & albums in parallel!
+    // If VK provided an official artist_id, fetch artist profile (photo/plays), ALL tracks (paginated), & ALL albums!
     if let Some(ref aid) = found_artist_id {
-        let aud_args = json!({ "artist_id": aid, "count": 40, "offset": 0 });
-        let alb_args = json!({ "artist_id": aid, "count": 30, "offset": 0 });
-        let (aud_res, alb_res) = tokio::join!(
-            call(a, key, "audio.getAudiosByArtist", aud_args),
+        let info_args = json!({ "artist_id": aid, "extended": 1 });
+        let aud_args_0 = json!({ "artist_id": aid, "count": 200, "offset": 0 });
+        let alb_args = json!({ "artist_id": aid, "count": 100, "offset": 0 });
+        let (info_res, aud_res_0, alb_res) = tokio::join!(
+            call(a, key, "audio.getArtistById", info_args),
+            call(a, key, "audio.getAudiosByArtist", aud_args_0),
             call(a, key, "audio.getAlbumsByArtist", alb_args)
         );
-        if let Ok(av) = aud_res {
-            for raw in items(&av) {
+        if let Ok(iv) = info_res {
+            if let Some(nm) = iv["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                canonical_name = nm.to_owned();
+            }
+            if let Some(photos) = iv["photo"].as_array() {
+                if let Some(best_photo) = photos
+                    .iter()
+                    .max_by_key(|p| p["width"].as_u64().unwrap_or(0))
+                    .and_then(|p| p["url"].as_str())
+                    .filter(|u| u.starts_with("http"))
+                {
+                    artist_banner = json!(best_photo);
+                }
+            }
+            for k in ["plays", "listeners", "monthly_listeners", "auditions"] {
+                if let Some(n) = iv[k].as_u64().filter(|&n| n > 0) {
+                    total_plays = total_plays.max(n);
+                }
+            }
+        }
+        let mut first_page_len = 0usize;
+        if let Ok(av) = aud_res_0 {
+            let page_items = items(&av);
+            first_page_len = page_items.len();
+            for raw in page_items {
+                if let Some(p) = raw["plays"].as_u64() {
+                    total_plays = total_plays.saturating_add(p);
+                }
                 let t = track(raw);
                 if seen_t.insert(t["id"].clone()) {
                     popular_tracks.push(t);
                 }
             }
         }
+        // Paginate remaining pages of artist tracks so ALL songs are loaded (up to 1000, not capped at 35!)
+        if first_page_len >= 150 {
+            for page_idx in 1..5usize {
+                let offset = page_idx * 200;
+                let args = json!({ "artist_id": aid, "count": 200, "offset": offset });
+                let Ok(av) = call(a, key, "audio.getAudiosByArtist", args).await else {
+                    break;
+                };
+                let page_items = items(&av);
+                let got = page_items.len();
+                for raw in page_items {
+                    let t = track(raw);
+                    if seen_t.insert(t["id"].clone()) {
+                        popular_tracks.push(t);
+                    }
+                }
+                if got < 150 {
+                    break;
+                }
+            }
+        }
+        let mut album_plays_sum: u64 = 0;
         if let Ok(albv) = alb_res {
             for p in items(&albv) {
+                if let Some(pl) = p["plays"].as_u64() {
+                    album_plays_sum = album_plays_sum.saturating_add(pl);
+                }
                 let owner = p["owner_id"].as_i64().unwrap_or(0);
                 let pid = p["id"].as_i64().unwrap_or(0);
                 let title = p["title"].as_str().unwrap_or("").trim();
@@ -619,9 +673,13 @@ pub async fn fetch_artist_page(a: &App, name: &str, known_id: &str) -> Option<Va
                     "year": year,
                     "releaseDate": if year > 0 { format!("{year}-01-01") } else { String::new() },
                     "trackCount": tc,
+                    "plays": p["plays"].as_u64().unwrap_or(0),
                     "kind": kind
                 }));
             }
+        }
+        if total_plays == 0 && album_plays_sum > 0 {
+            total_plays = album_plays_sum;
         }
     }
 
@@ -678,7 +736,7 @@ pub async fn fetch_artist_page(a: &App, name: &str, known_id: &str) -> Option<Va
             }
         }
     }
-    popular_tracks.truncate(35);
+    // Keep ALL tracks of the artist (no 35-track cap!)
 
     releases.sort_by(|a, b| {
         b["year"]
@@ -754,6 +812,7 @@ pub async fn fetch_artist_page(a: &App, name: &str, known_id: &str) -> Option<Va
             "avatar": artist_banner.clone(),
             "banner": artist_banner,
             "followers": 0,
+            "plays": total_plays,
             "trackCount": popular_tracks.len() as u64
         },
         "popularTracks": popular_tracks,

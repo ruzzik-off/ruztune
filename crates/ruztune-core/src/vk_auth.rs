@@ -74,6 +74,8 @@ pub fn valid_auth_url(value: &str) -> bool {
                         | "accounts.spotify.com"
                         | "soundcloud.com"
                         | "secure.soundcloud.com"
+                        | "ruzzik-off.github.io"
+                        | "github.com"
                 )
             })
     })

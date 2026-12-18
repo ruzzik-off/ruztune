@@ -577,9 +577,9 @@ async fn relay(
         detect_audio_mime(&final_url, &upstream_mime, mime_hint, &first_chunk)
     };
 
-    // Apple iOS/macOS CoreMedia sends `Range: bytes=0-1` first. If upstream ignored Range and sent 200 OK,
-    // synthesize a clean 206 Partial Content for bytes 0..=end so AVFoundation starts playing immediately!
-    if !image && status == StatusCode::OK {
+    // Apple iOS/macOS CoreMedia sends `Range: bytes=0-1` first. If upstream ignored Range and sent 200 OK
+    // with a known Content-Length, synthesize a clean 206 Partial Content for bytes 0..=end!
+    if !image && status == StatusCode::OK && content_len.is_some() {
         if let Some((0, Some(req_end))) = parse_requested_range_bounds(req_headers) {
             if req_end <= 65535 && !first_chunk.is_empty() {
                 let mut probe = first_chunk.to_vec();
@@ -725,18 +725,15 @@ async fn prefetch_one_media_url(url: Url, max_bytes: usize) {
     if !res.status().is_success() {
         return;
     }
+    let final_url = res.url().clone();
     let mime = res
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream")
+        .unwrap_or("")
         .to_lowercase();
-    let ct = if mime.starts_with("audio/") || mime.starts_with("video/") {
-        mime
-    } else {
-        "application/octet-stream".to_owned()
-    };
     if let Ok(bytes) = bounded_limit(res, max_bytes).await {
+        let ct = detect_audio_mime(&final_url, &mime, None, &bytes);
         prefetch_put(key, ct, bytes, PREFETCH_MEDIA_TTL);
     }
 }
@@ -1317,9 +1314,14 @@ pub async fn download(
             .unwrap()
     } else if let Some(sc_id) = extract_query_param(&src.url, "/api/soundcloud/stream?", "id") {
         let bytes = providers::soundcloud::fetch_download_bytes(&a, &sc_id).await?;
+        let ct = if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
+            "audio/mp4"
+        } else {
+            "audio/mpeg"
+        };
         Response::builder()
             .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "audio/mpeg")
+            .header(header::CONTENT_TYPE, ct)
             .header(header::CONTENT_LENGTH, bytes.len())
             .header("x-content-type-options", "nosniff")
             .body(Body::from(bytes))

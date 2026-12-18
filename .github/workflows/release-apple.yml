@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing release tag (e.g. v0.2.3)'
+        description: 'Existing release tag (e.g. v0.2.4)'
         required: true
-        default: 'v0.2.3'
+        default: 'v0.2.4'
         type: string
       runner:
         description: 'macOS runner label'

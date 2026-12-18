@@ -221,9 +221,16 @@ async fn serve(
         .route(
             "/api/health",
             get(|State(a): State<Shared>| async move {
-                Json(json!({"ok":true,"app":"RuzTune","engine":"Rust","desktop":a.config.desktop}))
+                Json(json!({
+                    "ok": true,
+                    "app": "RuzTune",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "engine": "Rust",
+                    "desktop": a.config.desktop
+                }))
             }),
         )
+        .route("/api/app/update-check", get(check_update))
         .route("/api/state", get(snapshot))
         .route("/api/state/settings", post(library::settings))
         .route("/api/state/playlists", post(library::playlists))
@@ -435,6 +442,99 @@ async fn receive(State(a): State<Shared>) -> Json<Option<PlayerCommand>> {
     )
 }
 
+static UPDATE_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(Instant, Value)>>> =
+    std::sync::OnceLock::new();
+
+fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next()?.trim();
+    let mut parts = core.split('.');
+    let maj = parts.next()?.parse::<u64>().ok()?;
+    let min = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let pat = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((maj, min, pat))
+}
+
+fn is_newer_version(current: &str, latest: &str) -> bool {
+    match (parse_semver(current), parse_semver(latest)) {
+        (Some(c), Some(l)) => l > c,
+        _ => false,
+    }
+}
+
+async fn check_update(State(a): State<Shared>) -> Json<Value> {
+    let current = env!("CARGO_PKG_VERSION");
+    let download_url = "https://ruzzik-off.github.io/ruztune/#download";
+    if let Some(cache) = UPDATE_CACHE.get() {
+        if let Ok(guard) = cache.lock() {
+            if let Some((ts, cached)) = guard.as_ref() {
+                if ts.elapsed() < Duration::from_secs(900) {
+                    return Json(cached.clone());
+                }
+            }
+        }
+    }
+
+    let mut latest_tag = String::new();
+    let ua = format!("RuzTune/{current}");
+    if let Ok(Ok(res)) = tokio::time::timeout(
+        Duration::from_secs(5),
+        a.client
+            .get("https://ruzzik-off.github.io/ruztune/release.json")
+            .header(header::USER_AGENT, &ua)
+            .send(),
+    )
+    .await
+    {
+        if res.status().is_success() {
+            if let Ok(v) = res.json::<Value>().await {
+                if let Some(t) = v["tagName"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    latest_tag = t.to_owned();
+                }
+            }
+        }
+    }
+
+    if latest_tag.is_empty() {
+        if let Ok(Ok(res)) = tokio::time::timeout(
+            Duration::from_secs(5),
+            a.client
+                .get("https://api.github.com/repos/ruzzik-off/ruztune/releases/latest")
+                .header(header::USER_AGENT, &ua)
+                .header(header::ACCEPT, "application/vnd.github+json")
+                .send(),
+        )
+        .await
+        {
+            if res.status().is_success() {
+                if let Ok(v) = res.json::<Value>().await {
+                    if let Some(t) = v["tag_name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        latest_tag = t.to_owned();
+                    }
+                }
+            }
+        }
+    }
+
+    let latest_clean = latest_tag.trim_start_matches(['v', 'V']).to_owned();
+    let available = !latest_clean.is_empty() && is_newer_version(current, &latest_clean);
+    let payload = json!({
+        "ok": true,
+        "currentVersion": current,
+        "latestVersion": if latest_clean.is_empty() { current } else { latest_clean.as_str() },
+        "updateAvailable": available,
+        "downloadUrl": download_url
+    });
+
+    if !latest_clean.is_empty() {
+        let lock = UPDATE_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        if let Ok(mut guard) = lock.lock() {
+            *guard = Some((Instant::now(), payload.clone()));
+        }
+    }
+    Json(payload)
+}
+
 async fn desktop(State(a): State<Shared>, Path(action): Path<String>) -> Api {
     match action.as_str() {
         "vk-login" => a.bridge.open_vk_login(),
@@ -483,5 +583,20 @@ async fn asset(State(a): State<Shared>, req: Request) -> Response {
         )
             .into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    #[test]
+    fn compares_semver_versions() {
+        assert!(is_newer_version("0.2.3", "0.2.4"));
+        assert!(is_newer_version("0.2.4", "v0.3.0"));
+        assert!(is_newer_version("0.2.4", "1.0.0"));
+        assert!(!is_newer_version("0.2.4", "0.2.4"));
+        assert!(!is_newer_version("0.2.4", "0.2.3"));
+        assert!(!is_newer_version("0.2.4", ""));
     }
 }

@@ -46,6 +46,7 @@ const DEFAULT_SETTINGS = {
   playbackRate: 1,
   smoothFade: true,
   syncLikes: false,
+  hideUpdateNotice: false,
   shuffle: false,
   repeat: "off",
   eq: {
@@ -229,6 +230,7 @@ const state = {
   fullPlayerSeeking: false,
   desktopNpTab: "queue", // "queue" | "lyrics"
   lyricsModalOpen: false,
+  updateNotice: null,
   lyricsTrackId: "",
   lyricsLoading: false,
   lyricsData: null,
@@ -1365,7 +1367,12 @@ function detachHls() {
 function isHlsStream(url, rawUrl = "") {
   const s1 = String(url || "");
   const s2 = String(rawUrl || "");
-  return /\.m3u8(\?|$)/i.test(s2) || /\.m3u8(\?|$)/i.test(s1) || /%2em3u8/i.test(s1);
+  return (
+    /\.m3u8(\?|$)/i.test(s2) ||
+    /\.m3u8(\?|$)/i.test(s1) ||
+    /%2em3u8/i.test(s1) ||
+    /[?&]hls=1(&|$)/i.test(s1)
+  );
 }
 
 function canPlayNativeHls() {
@@ -4085,6 +4092,7 @@ function renderArtistView(animate = true) {
   const subbed = isArtistSubscribed(art.name);
   const bgUrl = art.banner || art.avatar || "";
   const heroSubParts = [];
+  if (art.plays > 0) heroSubParts.push(`${formatCompactCount(art.plays)} прослуш.`);
   if (art.followers > 0) heroSubParts.push(`${formatCompactCount(art.followers)} слуш.`);
   if (art.trackCount > 0) heroSubParts.push(`${art.trackCount} трек(ов)`);
   heroSubParts.push(getSourceLabel(av.activeSource));
@@ -8923,6 +8931,76 @@ window.addEventListener("resize", () => {
   }, 150);
 });
 
+function renderUpdateModal() {
+  const wrap = document.getElementById("updateModalBackdrop");
+  if (!wrap) return;
+  const info = state.updateNotice;
+  if (!info || !info.updateAvailable) {
+    wrap.classList.remove("open");
+    wrap.setAttribute("aria-hidden", "true");
+    wrap.innerHTML = "";
+    return;
+  }
+  const latestVer = escapeHtml(info.latestVersion || "");
+  const curVer = escapeHtml(info.currentVersion || "");
+  const dlUrl = info.downloadUrl || "https://ruzzik-off.github.io/ruztune/#download";
+  wrap.classList.add("open");
+  wrap.setAttribute("aria-hidden", "false");
+  wrap.innerHTML = `
+    <div class="ios-modal update-modal" role="dialog" aria-modal="true">
+      <div class="update-modal-badge">${SVG.sparkles}<span>Новая версия v${latestVer}</span></div>
+      <div class="update-modal-title">Доступно обновление RuzTune</div>
+      <p class="update-modal-desc">
+        Рекомендуем обновить RuzTune${curVer ? ` с v${curVer}` : ""} до v${latestVer} — обновление исправляет критические ошибки и улучшает стабильность и работу приложения.
+      </p>
+      <div class="update-modal-actions">
+        <button class="btn-lime" id="updateNowBtn" type="button" style="width:100%">${SVG.download}<span>Обновить</span></button>
+        <div class="update-modal-sub-actions">
+          <button class="btn-glass" id="updateHideBtn" type="button">Скрыть</button>
+          <button class="btn-glass" id="updateNeverBtn" type="button">Не показывать</button>
+        </div>
+      </div>
+    </div>
+  `;
+  wrap.querySelector("#updateNowBtn")?.addEventListener("click", async () => {
+    state.updateNotice = null;
+    renderUpdateModal();
+    try {
+      const res = await api.openVkUrl(dlUrl);
+      if (!res?.opened) window.open(dlUrl, "_blank", "noopener,noreferrer");
+    } catch {
+      window.open(dlUrl, "_blank", "noopener,noreferrer");
+    }
+  });
+  wrap.querySelector("#updateHideBtn")?.addEventListener("click", () => {
+    state.updateNotice = null;
+    renderUpdateModal();
+  });
+  wrap.querySelector("#updateNeverBtn")?.addEventListener("click", () => {
+    state.settings.hideUpdateNotice = true;
+    persistSettings(true);
+    state.updateNotice = null;
+    renderUpdateModal();
+  });
+  wrap.onclick = (e) => {
+    if (e.target === wrap) {
+      state.updateNotice = null;
+      renderUpdateModal();
+    }
+  };
+}
+
+async function checkAppUpdateOnBoot() {
+  if (state.settings.hideUpdateNotice) return;
+  try {
+    const info = await api.checkUpdate();
+    if (info?.updateAvailable && !state.settings.hideUpdateNotice) {
+      state.updateNotice = info;
+      renderUpdateModal();
+    }
+  } catch {}
+}
+
 // ===== Bootstrap =====
 async function init() {
   let savedProviders = {};
@@ -8982,6 +9060,7 @@ async function init() {
   } else {
     loadDailyMixes(false);
   }
+  setTimeout(() => checkAppUpdateOnBoot(), 1800);
 }
 
 init();

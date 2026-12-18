@@ -272,7 +272,8 @@ class MainActivity : TauriActivity() {
                     "qr.vk.com", "id.vk.com", "vk.com",
                     "ya.ru", "oauth.yandex.ru", "passport.yandex.ru", "id.yandex.ru", "music.yandex.ru",
                     "accounts.spotify.com",
-                    "soundcloud.com", "secure.soundcloud.com"
+                    "soundcloud.com", "secure.soundcloud.com",
+                    "ruzzik-off.github.io", "github.com"
                 )
             ) return
             val intent = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

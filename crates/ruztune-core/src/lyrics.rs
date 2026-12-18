@@ -2,7 +2,7 @@
 use super::*;
 use std::collections::{HashMap, HashSet};
 
-const LRCLIB_UA: &str = "RuzTune/0.2.3 (https://github.com/ruzzik-off/ruztune)";
+const LRCLIB_UA: &str = "RuzTune/0.2.4 (https://github.com/ruzzik-off/ruztune)";
 const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -339,12 +339,21 @@ async fn fetch_lrclib(a: &App, pairs: &[(String, String)], duration: u64) -> Opt
         }
     }
 
-    // 2. Fuzzy search across top 2 candidate pairs (handles multi-artist, SoundCloud "Artist - Title", etc.)
-    for (art, tit) in pairs.iter().take(2) {
-        let search_q = format!("{art} {tit}").trim().to_owned();
-        if search_q.is_empty() {
-            continue;
+    // 2. Fuzzy search across top 3 candidate pairs + title-only fallback (strict artist match)
+    let mut search_queries: Vec<String> = Vec::new();
+    for (art, tit) in pairs.iter().take(3) {
+        let q = format!("{art} {tit}").trim().to_owned();
+        if !q.is_empty() && !search_queries.contains(&q) {
+            search_queries.push(q);
         }
+    }
+    if let Some((_, tit)) = pairs.first() {
+        let tq = tit.trim().to_owned();
+        if tq.len() >= 3 && !search_queries.contains(&tq) {
+            search_queries.push(tq);
+        }
+    }
+    for search_q in search_queries {
         let Some(arr) = http_get_json(
             &a.client,
             "https://lrclib.net/api/search",
@@ -760,13 +769,18 @@ pub async fn fetch(State(a): State<Shared>, Json(req): Json<LyricsReq>) -> Api {
         }
     }
 
-    // Stage 2: If no synced or plain lyrics yet, query Genius + VK in parallel!
-    if chosen_synced.is_none() && chosen_plain.is_none() {
+    // Stage 2: If no synced lyrics yet, query VK (which may have timed LRC) + Genius in parallel!
+    if chosen_synced.is_none() {
+        let need_plain = chosen_plain.is_none();
         let genius_fut = async {
-            tokio::time::timeout(Duration::from_secs(9), fetch_genius(&a, pairs_ref))
-                .await
-                .ok()
-                .flatten()
+            if need_plain {
+                tokio::time::timeout(Duration::from_secs(9), fetch_genius(&a, pairs_ref))
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            }
         };
         let vk_fut = async {
             tokio::time::timeout(

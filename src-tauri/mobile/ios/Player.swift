@@ -75,7 +75,8 @@ public func openExternalVkUrl(_ urlPtr: UnsafePointer<CChar>) {
                 "qr.vk.com", "id.vk.com", "vk.com",
                 "ya.ru", "oauth.yandex.ru", "passport.yandex.ru", "id.yandex.ru", "music.yandex.ru",
                 "accounts.spotify.com",
-                "soundcloud.com", "secure.soundcloud.com"
+                "soundcloud.com", "secure.soundcloud.com",
+                "ruzzik-off.github.io", "github.com"
               ].contains(host) else { return }
         UIApplication.shared.open(url, options: [:], completionHandler: nil)
     }
@@ -120,10 +121,13 @@ private final class Player {
         view.scrollView.maximumZoomScale = 1.0
         view.scrollView.pinchGestureRecognizer?.isEnabled = false
 
-        activate()
+        // Configure .playback category ONCE at launch so WKWebView inherits background audio
+        // without the host process re-activating AVAudioSession mid-play and interrupting WebKit.GPU!
+        configureCategoryOnce()
 
         func command(_ name: String, position: Double? = nil) -> MPRemoteCommandHandlerStatus {
-            if name == "resume" || name == "play" || name == "next" || name == "prev" {
+            if (name == "resume" || name == "play" || name == "next" || name == "prev"),
+               UIApplication.shared.applicationState != .active {
                 activate()
             }
             var payload: [String: Any] = ["cmd": name]
@@ -234,10 +238,18 @@ private final class Player {
         }
     }
 
+    private func configureCategoryOnce() {
+        do {
+            try session.setCategory(.playback, mode: .default)
+        } catch {
+            NSLog("RuzTune audio session category failed: %@", error.localizedDescription)
+        }
+    }
+
     @discardableResult
     private func activate() -> Bool {
         do {
-            try session.setCategory(.playback)
+            try session.setCategory(.playback, mode: .default)
             try session.setActive(true)
             return true
         } catch {
@@ -247,7 +259,6 @@ private final class Player {
     }
 
     func update(_ state: Snapshot) {
-        if state.isPlaying && !playing { activate() }
         playing = state.isPlaying
         let seekable = !state.isRadio && state.duration > 0
         MPRemoteCommandCenter.shared().changePlaybackPositionCommand.isEnabled = seekable

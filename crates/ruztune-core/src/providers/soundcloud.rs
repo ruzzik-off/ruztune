@@ -175,13 +175,24 @@ fn normalize_track(t: &Value) -> Option<Value> {
     let policy = t["policy"].as_str().unwrap_or("");
     let streamable = t["streamable"].as_bool().unwrap_or(true) && policy != "BLOCK";
     let is_preview = policy == "SNIP";
-    let has_transcodings = t["media"]["transcodings"]
-        .as_array()
-        .is_some_and(|arr| !arr.is_empty());
+    let transcodings = t["media"]["transcodings"].as_array();
+    let has_transcodings = transcodings.is_some_and(|arr| !arr.is_empty());
+    let has_progressive = transcodings.is_some_and(|arr| {
+        arr.iter().any(|tr| {
+            tr["format"]["protocol"].as_str() == Some("progressive")
+                && tr["format"]["mime_type"]
+                    .as_str()
+                    .is_some_and(|m| m == "audio/mpeg" || m.starts_with("audio/mpeg;"))
+        })
+    });
     let playable = streamable && has_transcodings;
     let id_str = id.to_string();
     let url = if playable {
-        format!("/api/soundcloud/stream?id={}", library::encode(&id_str))
+        if has_progressive {
+            format!("/api/soundcloud/stream?id={}", library::encode(&id_str))
+        } else {
+            format!("/api/soundcloud/stream?id={}&hls=1", library::encode(&id_str))
+        }
     } else {
         String::new()
     };
@@ -956,6 +967,47 @@ pub async fn modify_like(
     Ok(ok())
 }
 
+fn transcoding_priority(t: &Value) -> u8 {
+    let proto = t["format"]["protocol"].as_str().unwrap_or("");
+    let mime = t["format"]["mime_type"]
+        .as_str()
+        .unwrap_or("")
+        .to_lowercase();
+    let is_mp3 = mime == "audio/mpeg" || mime.starts_with("audio/mpeg;");
+    let is_mp4 = mime.contains("audio/mp4") || mime.contains("mp4a");
+    let is_dead_mpegurl = mime == "audio/mpegurl";
+    let preset = t["preset"].as_str().unwrap_or("").to_lowercase();
+    let is_hq = preset.contains("160") || preset.contains("256") || preset.contains("mp3");
+
+    if proto == "progressive" && is_mp3 {
+        0
+    } else if proto == "hls" && is_mp3 {
+        1
+    } else if proto == "hls" && is_mp4 && is_hq {
+        2
+    } else if proto == "hls" && is_mp4 {
+        3
+    } else if proto == "progressive" && !is_dead_mpegurl {
+        4
+    } else if proto == "hls" && !is_dead_mpegurl && !mime.contains("ogg") {
+        5
+    } else if proto == "hls" && !is_dead_mpegurl {
+        6
+    } else {
+        9
+    }
+}
+
+fn pick_transcodings_ordered(transcodings: &[Value]) -> Vec<&Value> {
+    let mut ranked: Vec<(u8, &Value)> = transcodings
+        .iter()
+        .filter(|t| t["url"].as_str().is_some_and(|u| u.starts_with("https://")))
+        .map(|t| (transcoding_priority(t), t))
+        .collect();
+    ranked.sort_by_key(|(p, _)| *p);
+    ranked.into_iter().map(|(_, t)| t).collect()
+}
+
 async fn resolve_cdn_url(a: &App, track_id: &str) -> Api<String> {
     let clean = track_id.trim();
     if clean.is_empty() {
@@ -976,51 +1028,62 @@ async fn resolve_cdn_url(a: &App, track_id: &str) -> Api<String> {
         .as_array()
         .ok_or_else(|| bad("У трека SoundCloud нет аудиопотока"))?;
 
-    let pick = transcodings
-        .iter()
-        .find(|t| {
-            t["format"]["protocol"].as_str() == Some("progressive")
-                && t["format"]["mime_type"]
-                    .as_str()
-                    .is_some_and(|m| m.contains("mpeg"))
-        })
-        .or_else(|| {
-            transcodings.iter().find(|t| {
-                t["format"]["protocol"].as_str() == Some("hls")
-                    && t["format"]["mime_type"]
-                        .as_str()
-                        .is_some_and(|m| m.contains("mpeg"))
-            })
-        })
-        .or_else(|| {
-            transcodings
-                .iter()
-                .find(|t| t["format"]["protocol"].as_str() == Some("hls"))
-        })
-        .or_else(|| transcodings.first())
-        .ok_or_else(|| bad("Нет поддерживаемого аудиоформата SoundCloud"))?;
+    let candidates = pick_transcodings_ordered(transcodings);
+    if candidates.is_empty() {
+        return Err(bad("Нет поддерживаемого аудиоформата SoundCloud"));
+    }
 
-    let transcode_url = pick["url"]
+    let track_auth = track["track_authorization"]
         .as_str()
-        .ok_or_else(|| bad("Некорректный транскодинг SoundCloud"))?;
-    let cid = get_client_id(a, false).await?;
-    let mut req = a
-        .client
-        .get(transcode_url)
-        .header(header::USER_AGENT, SC_UA)
-        .query(&[("client_id", cid.as_str())]);
-    if let Some(ta) = track["track_authorization"].as_str().filter(|s| !s.is_empty()) {
-        req = req.query(&[("track_authorization", ta)]);
+        .filter(|s| !s.is_empty());
+    let mut cid = get_client_id(a, false).await?;
+    let mut refreshed_cid = false;
+    let mut resolved_cdn: Option<String> = None;
+
+    'outer: for cand in candidates {
+        let Some(transcode_url) = cand["url"].as_str() else {
+            continue;
+        };
+        for attempt in 0..2 {
+            let mut req = a
+                .client
+                .get(transcode_url)
+                .header(header::USER_AGENT, SC_UA)
+                .query(&[("client_id", cid.as_str())]);
+            if let Some(ta) = track_auth {
+                req = req.query(&[("track_authorization", ta)]);
+            }
+            if let Some(t) = auth {
+                req = req.header(header::AUTHORIZATION, format!("OAuth {t}"));
+            }
+            let Ok(res) = req.send().await else {
+                break;
+            };
+            let st = res.status();
+            if (st == StatusCode::UNAUTHORIZED || st == StatusCode::FORBIDDEN)
+                && attempt == 0
+                && !refreshed_cid
+            {
+                if let Ok(new_cid) = get_client_id(a, true).await {
+                    cid = new_cid;
+                    refreshed_cid = true;
+                    continue;
+                }
+            }
+            if !st.is_success() {
+                break;
+            }
+            if let Ok(data) = res.json::<Value>().await {
+                if let Some(cdn) = data["url"].as_str().filter(|u| u.starts_with("https://")) {
+                    resolved_cdn = Some(cdn.to_owned());
+                    break 'outer;
+                }
+            }
+            break;
+        }
     }
-    if let Some(t) = auth {
-        req = req.header(header::AUTHORIZATION, format!("OAuth {t}"));
-    }
-    let data = req.send().await?.error_for_status()?.json::<Value>().await?;
-    let cdn = data["url"]
-        .as_str()
-        .filter(|u| u.starts_with("https://"))
-        .ok_or_else(|| bad("SoundCloud не вернул ссылку на аудио"))?
-        .to_owned();
+
+    let cdn = resolved_cdn.ok_or_else(|| bad("SoundCloud не вернул рабочий аудиопоток"))?;
 
     if let Ok(mut map) = sc_stream_cache().lock() {
         if map.len() > 128 {
@@ -1048,10 +1111,10 @@ pub async fn stream(
     Query(q): Query<ScStreamQuery>,
 ) -> Api<Response> {
     let cdn = resolve_cdn_url(&a, &q.id).await?;
-    let hint = if cdn.contains(".m3u8") || cdn.contains("/hls/") {
+    let hint = if cdn.contains(".m3u8") || cdn.contains("/hls/") || cdn.contains("/playlist") {
         Some("application/vnd.apple.mpegurl")
     } else {
-        Some("audio/mpeg")
+        None
     };
     media::proxy_url_with_mime(&cdn, &headers, false, hint).await
 }
@@ -1077,5 +1140,30 @@ mod tests {
             extract_asset_script_urls(html),
             vec!["https://a-v2.sndcdn.com/assets/50-abc123.js"]
         );
+    }
+
+    #[test]
+    fn ranks_working_aac_hls_above_dead_audio_mpegurl() {
+        let list = vec![
+            json!({
+                "url": "https://api-v2.soundcloud.com/media/dead/stream/hls",
+                "preset": "mp3_0_1",
+                "format": { "protocol": "hls", "mime_type": "audio/mpegurl" }
+            }),
+            json!({
+                "url": "https://api-v2.soundcloud.com/media/aac96/stream/hls",
+                "preset": "aac_96k",
+                "format": { "protocol": "hls", "mime_type": "audio/mp4; codecs=\"mp4a.40.2\"" }
+            }),
+            json!({
+                "url": "https://api-v2.soundcloud.com/media/aac160/stream/hls",
+                "preset": "aac_160k",
+                "format": { "protocol": "hls", "mime_type": "audio/mp4; codecs=\"mp4a.40.2\"" }
+            }),
+        ];
+        let ordered = pick_transcodings_ordered(&list);
+        assert_eq!(ordered[0]["preset"].as_str(), Some("aac_160k"));
+        assert_eq!(ordered[1]["preset"].as_str(), Some("aac_96k"));
+        assert_eq!(ordered[2]["format"]["mime_type"].as_str(), Some("audio/mpegurl"));
     }
 }
