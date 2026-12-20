@@ -732,7 +732,7 @@ async fn fetch_text_with_redirects(client: &reqwest::Client, start_url: &str) ->
     None
 }
 
-/// Fetch official Yandex Music lyrics (prefers synced LRC, falls back to TEXT).
+/// Fetch official Yandex Music lyrics (prefers synced LRC; skips immediately if account has no Yandex Plus so LRCLIB/NetEase/Spotify take over with zero errors).
 pub async fn fetch_lyrics_internal(
     a: &App,
     native_track_id: &str,
@@ -740,8 +740,8 @@ pub async fn fetch_lyrics_internal(
     title: &str,
     duration: u64,
 ) -> Option<(bool, String)> {
-    let (tok, _, _) = get_saved_token(a).await;
-    if tok.is_empty() {
+    let (tok, _, has_plus) = get_saved_token(a).await;
+    if tok.is_empty() || !has_plus {
         return None;
     }
     let mut track_id = native_track_id.trim().to_owned();
@@ -770,7 +770,10 @@ pub async fn fetch_lyrics_internal(
             if let Some(dl_url) = res["downloadUrl"].as_str().filter(|u| u.starts_with("http")) {
                 if let Some(body) = fetch_text_with_redirects(&a.client, dl_url).await {
                     let trimmed = body.trim();
-                    if !trimmed.is_empty() {
+                    if !trimmed.is_empty()
+                        && !trimmed.starts_with('{')
+                        && !trimmed.starts_with('<')
+                    {
                         return Some((is_synced, trimmed.to_owned()));
                     }
                 }

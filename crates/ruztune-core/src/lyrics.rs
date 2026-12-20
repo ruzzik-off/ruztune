@@ -2,7 +2,7 @@
 use super::*;
 use std::collections::{HashMap, HashSet};
 
-const LRCLIB_UA: &str = "RuzTune/0.2.4 (https://github.com/ruzzik-off/ruztune)";
+const LRCLIB_UA: &str = "RuzTune/0.2.5 (https://github.com/ruzzik-off/ruztune)";
 const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -240,7 +240,7 @@ pub fn extract_search_pairs(artist: &str, title: &str) -> Vec<(String, String)> 
     pairs
 }
 
-/// Forgiving lyrics matcher: matches strong title + artist even when VK/SoundCloud track is slowed/reverb/radio edit!
+/// Forgiving lyrics matcher: matches strong title + artist even when track has soundtrack subtitle or slowed/reverb edit!
 fn score_lyrics_match(
     artist_a: &str,
     title_a: &str,
@@ -251,8 +251,14 @@ fn score_lyrics_match(
 ) -> i32 {
     let base = providers::score_track_match(artist_a, title_a, dur_a, artist_b, title_b, dur_b);
     let no_dur = providers::score_track_match(artist_a, title_a, 0, artist_b, title_b, 0);
-    // If title + artist match strongly even when duration differs (slowed/reverb/radio cut), allow it!
-    base.max(no_dur - 8)
+    let clean_tb = clean_query_title(title_b);
+    let clean_score = if clean_tb != title_b {
+        providers::score_track_match(artist_a, title_a, dur_a, artist_b, &clean_tb, dur_b)
+            .max(providers::score_track_match(artist_a, title_a, 0, artist_b, &clean_tb, 0) - 6)
+    } else {
+        0
+    };
+    base.max(no_dur - 8).max(clean_score)
 }
 
 async fn http_get_follow(
@@ -308,66 +314,60 @@ async fn http_get_json(
 async fn fetch_lrclib(a: &App, pairs: &[(String, String)], duration: u64) -> Option<(bool, String)> {
     let mut plain_fallback: Option<String> = None;
 
-    // 1. Direct exact lookup via /api/get on first candidate pair (without strict duration reject)
-    if let Some((art, tit)) = pairs.first() {
-        if !art.is_empty() && !tit.is_empty() {
-            let get_q = vec![
-                ("artist_name", art.clone()),
-                ("track_name", tit.clone()),
-            ];
-            if let Some(v) =
-                http_get_json(&a.client, "https://lrclib.net/api/get", &get_q, LRCLIB_UA, None)
-                    .await
-            {
-                if let Some(synced) = v["syncedLyrics"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    if parse_lrc(synced).len() >= 3 {
-                        return Some((true, synced.to_owned()));
-                    }
-                }
-                if let Some(plain) = v["plainLyrics"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    plain_fallback = Some(plain.to_owned());
-                }
-            }
-        }
-    }
+    // Run direct /api/get AND primary /api/search IN PARALLEL so synced LRC returns in 1 roundtrip!
+    let (art0, tit0) = pairs
+        .first()
+        .cloned()
+        .unwrap_or_else(|| (String::new(), String::new()));
+    let q_primary = format!("{art0} {tit0}").trim().to_owned();
 
-    // 2. Fuzzy search across top 3 candidate pairs + title-only fallback (strict artist match)
-    let mut search_queries: Vec<String> = Vec::new();
-    for (art, tit) in pairs.iter().take(3) {
-        let q = format!("{art} {tit}").trim().to_owned();
-        if !q.is_empty() && !search_queries.contains(&q) {
-            search_queries.push(q);
+    let get_fut = async {
+        if art0.is_empty() || tit0.is_empty() {
+            return None;
         }
-    }
-    if let Some((_, tit)) = pairs.first() {
-        let tq = tit.trim().to_owned();
-        if tq.len() >= 3 && !search_queries.contains(&tq) {
-            search_queries.push(tq);
+        let get_q = vec![("artist_name", art0.clone()), ("track_name", tit0.clone())];
+        http_get_json(&a.client, "https://lrclib.net/api/get", &get_q, LRCLIB_UA, None).await
+    };
+    let search_fut = async {
+        if q_primary.is_empty() {
+            return None;
         }
-    }
-    for search_q in search_queries {
-        let Some(arr) = http_get_json(
+        http_get_json(
             &a.client,
             "https://lrclib.net/api/search",
-            &[("q", search_q)],
+            &[("q", q_primary.clone())],
             LRCLIB_UA,
             None,
         )
         .await
-        .and_then(|v| v.as_array().cloned()) else {
-            continue;
-        };
+        .and_then(|v| v.as_array().cloned())
+    };
+
+    let (direct_res, primary_arr) = tokio::join!(get_fut, search_fut);
+
+    if let Some(v) = direct_res {
+        if let Some(synced) = v["syncedLyrics"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if parse_lrc(synced).len() >= 3 {
+                return Some((true, synced.to_owned()));
+            }
+        }
+        if let Some(plain) = v["plainLyrics"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            plain_fallback = Some(plain.to_owned());
+        }
+    }
+
+    let pick_from_arr = |arr: &[Value], plain_fb: &mut Option<String>| -> Option<String> {
         let mut best_synced: Option<(i32, String)> = None;
         let mut best_plain: Option<(i32, String)> = None;
-        for item in arr.iter().take(18) {
+        for item in arr.iter().take(20) {
             let ca = item["artistName"].as_str().unwrap_or("");
             let ct = item["trackName"].as_str().unwrap_or("");
             let cd = item["duration"].as_f64().unwrap_or(0.0).round() as u64;
@@ -376,7 +376,7 @@ async fn fetch_lrclib(a: &App, pairs: &[(String, String)], duration: u64) -> Opt
                 .map(|(pa, pt)| score_lyrics_match(pa, pt, duration, ca, ct, cd))
                 .max()
                 .unwrap_or(0);
-            if sc < 56 {
+            if sc < 52 {
                 continue;
             }
             if let Some(synced) = item["syncedLyrics"]
@@ -399,11 +399,44 @@ async fn fetch_lrclib(a: &App, pairs: &[(String, String)], duration: u64) -> Opt
                 }
             }
         }
-        if let Some((_, lrc)) = best_synced {
+        if plain_fb.is_none() {
+            *plain_fb = best_plain.map(|(_, p)| p);
+        }
+        best_synced.map(|(_, lrc)| lrc)
+    };
+
+    if let Some(arr) = primary_arr {
+        if let Some(lrc) = pick_from_arr(&arr, &mut plain_fallback) {
             return Some((true, lrc));
         }
-        if plain_fallback.is_none() {
-            plain_fallback = best_plain.map(|(_, p)| p);
+    }
+
+    // Secondary fuzzy queries (alt pairs + title-only) only if primary search didn't yield synced LRC
+    let mut extra_queries: Vec<String> = Vec::new();
+    for (art, tit) in pairs.iter().skip(1).take(2) {
+        let q = format!("{art} {tit}").trim().to_owned();
+        if !q.is_empty() && q != q_primary && !extra_queries.contains(&q) {
+            extra_queries.push(q);
+        }
+    }
+    let tq = tit0.trim().to_owned();
+    if tq.len() >= 3 && tq != q_primary && !extra_queries.contains(&tq) {
+        extra_queries.push(tq);
+    }
+    for search_q in extra_queries {
+        let Some(arr) = http_get_json(
+            &a.client,
+            "https://lrclib.net/api/search",
+            &[("q", search_q)],
+            LRCLIB_UA,
+            None,
+        )
+        .await
+        .and_then(|v| v.as_array().cloned()) else {
+            continue;
+        };
+        if let Some(lrc) = pick_from_arr(&arr, &mut plain_fallback) {
+            return Some((true, lrc));
         }
     }
 
@@ -705,7 +738,7 @@ pub async fn fetch(State(a): State<Shared>, Json(req): Json<LyricsReq>) -> Api {
     };
     let lrc_fut = async {
         tokio::time::timeout(
-            Duration::from_secs(9),
+            Duration::from_secs(12),
             fetch_lrclib(&a, pairs_ref, req.duration),
         )
         .await
@@ -714,7 +747,7 @@ pub async fn fetch(State(a): State<Shared>, Json(req): Json<LyricsReq>) -> Api {
     };
     let ne_fut = async {
         tokio::time::timeout(
-            Duration::from_secs(8),
+            Duration::from_secs(12),
             fetch_netease(&a, pairs_ref, req.duration),
         )
         .await

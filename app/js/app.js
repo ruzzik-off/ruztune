@@ -3438,13 +3438,13 @@ async function ensureLyricsForCurrentTrack(force = false) {
     if (seq !== lyricsReqSeq) return;
     state.lyricsData = res;
     if (res?.found) lyricsClientCache.set(tid, res);
-  } catch (err) {
+  } catch {
     if (seq !== lyricsReqSeq) return;
     state.lyricsData = {
       found: false,
       synced: false,
       lines: [],
-      message: err.message || "Не удалось загрузить текст песни",
+      message: "Текст для этой песни пока не найден",
     };
   } finally {
     if (seq === lyricsReqSeq) {
@@ -5915,7 +5915,8 @@ function bindMobileFullPlayerEvents(sheetEl, hasMultiple, isRadio) {
         }
       } else if (g.axis === "y") {
         sheetEl.classList.remove("dragging-sheet");
-        if (!cancelled && (g.dy > 96 || g.vy > 0.45)) {
+        sheetEl.style.borderRadius = "";
+        if (!cancelled && (g.dy > 100 || (g.vy > 0.45 && g.dy > 36))) {
           closeMobileFullPlayer();
         } else {
           sheetEl.style.transform = "";
@@ -5927,37 +5928,62 @@ function bindMobileFullPlayerEvents(sheetEl, hasMultiple, isRadio) {
     stage.addEventListener("pointercancel", (e) => finishGesture(e, true));
   }
 
-  // Also allow vertical drag-to-dismiss from the top grabber & header
-  for (const dragId of ["#mfpGrabberArea", "#mfpHeaderArea"]) {
-    const area = sheetEl.querySelector(dragId);
-    if (!area) continue;
-    let hdrDrag = null;
-    area.addEventListener("pointerdown", (e) => {
-      if (e.target.closest("button") || e.button !== 0) return;
-      hdrDrag = { id: e.pointerId, y0: e.clientY, dy: 0, lastY: e.clientY, lastT: performance.now(), vy: 0 };
-      sheetEl.classList.add("dragging-sheet");
-      area.setPointerCapture(e.pointerId);
+  // Smooth, cancelable swipe-down-to-dismiss from ANY non-interactive area (top bar, header, margins, middle of card)
+  const contentArea = sheetEl.querySelector(".mfp-content");
+  if (contentArea) {
+    let sheetDrag = null;
+    contentArea.addEventListener("pointerdown", (e) => {
+      if (state.fullPlayerQueueOpen || state.fullPlayerSeeking || mfpSkipLock || e.button !== 0) return;
+      if (e.target.closest("button, input, #mfpCoverStage, .mfp-pills-row, .mfp-bottom-dock, [data-open-artist], .artist-link")) return;
+      sheetDrag = {
+        id: e.pointerId,
+        x0: e.clientX,
+        y0: e.clientY,
+        dy: 0,
+        lastY: e.clientY,
+        lastT: performance.now(),
+        vy: 0,
+        locked: false,
+      };
     });
-    area.addEventListener("pointermove", (e) => {
-      if (!hdrDrag || e.pointerId !== hdrDrag.id) return;
-      const dy = Math.max(0, e.clientY - hdrDrag.y0);
+    contentArea.addEventListener("pointermove", (e) => {
+      if (!sheetDrag || e.pointerId !== sheetDrag.id) return;
+      const dx = e.clientX - sheetDrag.x0;
+      const dyRaw = e.clientY - sheetDrag.y0;
+      if (!sheetDrag.locked) {
+        if (Math.hypot(dx, dyRaw) < 8) return;
+        if (dyRaw <= 0 || Math.abs(dx) > dyRaw * 0.9) {
+          sheetDrag = null;
+          return;
+        }
+        sheetDrag.locked = true;
+        sheetEl.classList.add("dragging-sheet");
+        try { contentArea.setPointerCapture(e.pointerId); } catch {}
+      }
+      const dy = Math.max(0, dyRaw);
       const now = performance.now();
-      hdrDrag.vy = (e.clientY - hdrDrag.lastY) / Math.max(8, now - hdrDrag.lastT);
-      hdrDrag.lastY = e.clientY;
-      hdrDrag.lastT = now;
-      hdrDrag.dy = dy;
+      sheetDrag.vy = (e.clientY - sheetDrag.lastY) / Math.max(8, now - sheetDrag.lastT);
+      sheetDrag.lastY = e.clientY;
+      sheetDrag.lastT = now;
+      sheetDrag.dy = dy;
       sheetEl.style.transform = `translate3d(0, ${dy}px, 0)`;
+      sheetEl.style.borderRadius = `${Math.min(28, dy * 0.16).toFixed(1)}px`;
     });
-    const endHdr = (e, cancelled = false) => {
-      if (!hdrDrag || e.pointerId !== hdrDrag.id) return;
-      const g = hdrDrag;
-      hdrDrag = null;
+    const endSheetDrag = (e, cancelled = false) => {
+      if (!sheetDrag || e.pointerId !== sheetDrag.id) return;
+      const g = sheetDrag;
+      sheetDrag = null;
+      if (!g.locked) return;
       sheetEl.classList.remove("dragging-sheet");
-      if (!cancelled && (g.dy > 88 || g.vy > 0.4)) closeMobileFullPlayer();
-      else sheetEl.style.transform = "";
+      sheetEl.style.borderRadius = "";
+      if (!cancelled && (g.dy > 100 || (g.vy > 0.45 && g.dy > 36))) {
+        closeMobileFullPlayer();
+      } else {
+        sheetEl.style.transform = "";
+      }
     };
-    area.addEventListener("pointerup", (e) => endHdr(e, false));
-    area.addEventListener("pointercancel", (e) => endHdr(e, true));
+    contentArea.addEventListener("pointerup", (e) => endSheetDrag(e, false));
+    contentArea.addEventListener("pointercancel", (e) => endSheetDrag(e, true));
   }
 }
 
