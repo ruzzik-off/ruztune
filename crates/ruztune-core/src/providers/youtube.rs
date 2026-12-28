@@ -541,9 +541,9 @@ fn collect_tracks_recursive(v: &Value, out: &mut Vec<Value>, seen: &mut HashSet<
 fn find_continuation(v: &Value) -> Option<String> {
     match v {
         Value::Object(map) => {
-            if let Some(tok) = map
+            if let Some(tok) = v
                 .pointer("/nextContinuationData/continuation")
-                .or_else(|| map.pointer("/continuationEndpoint/continuationCommand/token"))
+                .or_else(|| v.pointer("/continuationEndpoint/continuationCommand/token"))
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
