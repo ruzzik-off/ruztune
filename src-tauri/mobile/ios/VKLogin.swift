@@ -31,7 +31,8 @@ final class VKLogin: UIViewController, WKNavigationDelegate {
         guard action.targetFrame?.isMainFrame == true,
               let url = action.request.url,
               let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              parts.scheme == "https", parts.host == "oauth.vk.com",
+              parts.scheme == "https",
+              (parts.host == "oauth.vk.com" || parts.host == "oauth.vk.ru"),
               parts.user == nil, parts.password == nil, (parts.port ?? 443) == 443,
               parts.percentEncodedPath == "/blank.html",
               let fragment = parts.percentEncodedFragment else {
@@ -58,7 +59,7 @@ final class VKLogin: UIViewController, WKNavigationDelegate {
 final class ProviderLogin: UIViewController, WKNavigationDelegate {
     private weak var player: WKWebView?
     private weak var webViewRef: WKWebView?
-    private let provider: String
+    let provider: String
     private let startUrl: URL
     private var pollTimer: Timer?
     private var delivered = false
@@ -84,23 +85,38 @@ final class ProviderLogin: UIViewController, WKNavigationDelegate {
 
     override func loadView() {
         switch provider {
+        case "vk-qr": title = "VK ID"
         case "yandex": title = "Яндекс ID"
+        case "spotify": title = "Spotify"
         case "soundcloud": title = "SoundCloud"
+        case "youtube": title = "YouTube Music"
         default: title = "Вход"
         }
         navigationItem.leftBarButtonItem = UIBarButtonItem(barButtonSystemItem: .cancel,
                                                            target: self, action: #selector(cancel))
+        if provider == "spotify" || provider == "vk-qr" || provider == "youtube" {
+            navigationItem.rightBarButtonItem = UIBarButtonItem(title: "Safari ↗", style: .plain,
+                                                                target: self, action: #selector(openInSafari))
+        }
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         let web = WKWebView(frame: .zero, configuration: config)
+        if provider == "youtube" || provider == "spotify" {
+            web.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1"
+        }
         view = web
         webViewRef = web
         web.navigationDelegate = self
         web.load(URLRequest(url: startUrl))
 
-        if provider == "soundcloud" {
+        if provider == "soundcloud" || provider == "youtube" {
             pollTimer = Timer.scheduledTimer(withTimeInterval: 0.7, repeats: true) { [weak self] _ in
-                self?.checkSoundCloudCookies()
+                guard let self = self else { return }
+                if self.provider == "soundcloud" {
+                    self.checkSoundCloudCookies()
+                } else {
+                    self.checkYouTubeCookies()
+                }
             }
         }
     }
@@ -111,7 +127,16 @@ final class ProviderLogin: UIViewController, WKNavigationDelegate {
         dismiss(animated: true)
     }
 
-    private func deliver(token: String) {
+    @objc private func openInSafari() {
+        let target = startUrl
+        pollTimer?.invalidate()
+        pollTimer = nil
+        dismiss(animated: true) {
+            UIApplication.shared.open(target, options: [:], completionHandler: nil)
+        }
+    }
+
+    private func deliver(token: String, cookie: String = "") {
         guard !delivered, !token.isEmpty else { return }
         delivered = true
         pollTimer?.invalidate()
@@ -120,8 +145,8 @@ final class ProviderLogin: UIViewController, WKNavigationDelegate {
         let prov = self.provider
         dismiss(animated: true) { [weak player = self.player] in
             player?.callAsyncJavaScript(
-                "window.dispatchEvent(new CustomEvent('ruztune-provider-auth', {detail: {provider, token}}))",
-                arguments: ["provider": prov, "token": token], in: nil, in: .page, completionHandler: nil)
+                "window.dispatchEvent(new CustomEvent('ruztune-provider-auth', {detail: {provider, token, cookie}}))",
+                arguments: ["provider": prov, "token": token, "cookie": cookie], in: nil, in: .page, completionHandler: nil)
         }
     }
 
@@ -157,11 +182,44 @@ final class ProviderLogin: UIViewController, WKNavigationDelegate {
         }
     }
 
+    private func checkYouTubeCookies() {
+        guard provider == "youtube", !delivered, let web = webViewRef else { return }
+        guard web.url?.host?.lowercased() == "music.youtube.com" else { return }
+        web.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
+            guard let self = self, !self.delivered else { return }
+            var map = [String: String]()
+            for c in cookies {
+                let dom = c.domain.lowercased()
+                if dom.hasSuffix("youtube.com") && !c.value.isEmpty {
+                    map[c.name] = c.value
+                }
+            }
+            let sapisid = map["__Secure-3PAPISID"] ?? map["SAPISID"] ?? map["__Secure-1PAPISID"]
+            let hasSid = map["__Secure-3PSID"] != nil || map["SID"] != nil
+            if let sap = sapisid, hasSid {
+                let header = map.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
+                DispatchQueue.main.async {
+                    self.deliver(token: sap, cookie: header)
+                }
+            }
+        }
+    }
+
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        if action.targetFrame?.isMainFrame == true && inspectYandex(url: action.request.url) {
-            decisionHandler(.cancel)
-            return
+        if action.targetFrame?.isMainFrame == true {
+            if inspectYandex(url: action.request.url) {
+                decisionHandler(.cancel)
+                return
+            }
+            if provider == "spotify",
+               let u = action.request.url,
+               u.scheme == "http",
+               u.host == "127.0.0.1",
+               u.path == "/login" {
+                decisionHandler(.allow)
+                return
+            }
         }
         decisionHandler(.allow)
     }
@@ -175,6 +233,8 @@ final class ProviderLogin: UIViewController, WKNavigationDelegate {
             _ = inspectYandex(url: webView.url)
         } else if provider == "soundcloud" {
             checkSoundCloudCookies()
+        } else if provider == "youtube" {
+            checkYouTubeCookies()
         }
     }
 }

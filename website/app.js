@@ -20,6 +20,7 @@ $("nav").onclick = () => {
 const services = [
   { name: "VK Музыка", logo: "assets/providers/vk.png" },
   { name: "Яндекс Музыка", logo: "assets/providers/yandex.png" },
+  { name: "YouTube Music", logo: "assets/providers/youtube.png" },
   { name: "Spotify", logo: "assets/providers/spotify.png" },
   { name: "SoundCloud", logo: "assets/providers/soundcloud.png" },
 ];
@@ -100,7 +101,7 @@ async function loadReleaseData() {
       const rel = await res.json();
       if (Array.isArray(rel.assets) && rel.assets.length > 0) {
         return {
-          tagName: rel.tag_name || "v0.2.5",
+          tagName: rel.tag_name || "v0.2.6",
           url: rel.html_url || RELEASES_PAGE,
           assets: rel.assets.map((a) => ({
             name: a.name,
@@ -153,7 +154,7 @@ function select(id) {
       .map((ext) => {
         const a = asset(ext);
         if (!a) {
-          return `<div class="file"><div>${types[extensions.indexOf(ext)]}<small>Собирается в релизе ${releaseData.tagName || "v0.2.5"}...</small></div><a class="primary" href="${RELEASES_PAGE}">${icon("download")}Релизы</a></div>`;
+          return `<div class="file"><div>${types[extensions.indexOf(ext)]}<small>Собирается в релизе ${releaseData.tagName || "v0.2.6"}...</small></div><a class="primary" href="${RELEASES_PAGE}">${icon("download")}Релизы</a></div>`;
         }
         const sizeLabel = a.size ? ` · ${(a.size / 1e6).toFixed(1).replace(".", ",")} МБ` : "";
         return `<div class="file"><div>${types[extensions.indexOf(ext)]}${sizeLabel}<small>${a.name}</small></div><a class="primary" aria-label="Скачать ${a.name}" href="${a.url}">${icon("download")}Скачать</a></div>`;

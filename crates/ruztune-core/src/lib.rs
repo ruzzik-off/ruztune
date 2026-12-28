@@ -70,6 +70,7 @@ pub trait PlatformBridge: Send + Sync + 'static {
     fn open_provider_login(&self, _provider: &str, _url: &str) {
         let _ = self.open_external_url(_url);
     }
+    fn close_provider_login(&self, _provider: &str) {}
     fn open_external_url(&self, _url: &str) -> bool {
         false
     }
@@ -287,10 +288,17 @@ async fn serve(
         .route("/api/spotify/playlist_tracks", post(providers::spotify::playlist_tracks))
         .route("/api/spotify/audio/{action}", post(providers::spotify::modify_like))
         .route("/api/spotify/stream", get(providers::spotify_stream::stream))
+        .route("/api/youtube/auth/login", post(providers::youtube::auth_login))
+        .route("/api/youtube/connect", post(providers::youtube::connect))
+        .route("/api/youtube/disconnect", post(providers::youtube::disconnect))
+        .route("/api/youtube/playlist_tracks", post(providers::youtube::playlist_tracks))
+        .route("/api/youtube/audio/{action}", post(providers::youtube::modify_like))
+        .route("/api/youtube/stream", get(providers::youtube::stream))
         .route("/login", get(providers::spotify::auth_callback))
         .route("/api/vk/connect", post(vk::connect))
         .route("/api/vk/disconnect", post(vk::disconnect))
         .route("/api/vk/auth/qr/start", post(vk_auth::qr_start))
+        .route("/api/vk/auth/qr/open", post(vk_auth::qr_open_window))
         .route("/api/vk/auth/qr/poll", post(vk_auth::qr_poll))
         .route("/api/vk/auth/qr/code", post(vk_auth::qr_submit_code))
         .route("/api/vk/auth/qr/cancel", post(vk_auth::qr_cancel))
@@ -332,6 +340,7 @@ async fn serve(
                         || p == "/api/yandex/stream"
                         || p == "/api/soundcloud/stream"
                         || p == "/api/spotify/stream"
+                        || p == "/api/youtube/stream"
                         || p == "/api/radio/stream"
                         || p == "/api/cover-proxy");
                     if (host != addr.to_string() && host != format!("localhost:{}", addr.port()))
@@ -350,6 +359,7 @@ async fn serve(
                     || path == "/api/yandex/stream"
                     || path == "/api/soundcloud/stream"
                     || path == "/api/spotify/stream"
+                    || path == "/api/youtube/stream"
                     || path == "/api/radio/stream"
                     || path == "/api/cover-proxy";
                 let is_static = matches!(

@@ -252,6 +252,9 @@ class MainActivity : TauriActivity() {
                         openProviderLogin(provider, url)
                     }
                 }
+                "provider-login-close" -> {
+                    login?.dismiss()
+                }
                 "provider-logout" -> {
                     clearVkSession()
                 }
@@ -273,6 +276,7 @@ class MainActivity : TauriActivity() {
                     "ya.ru", "oauth.yandex.ru", "passport.yandex.ru", "id.yandex.ru", "music.yandex.ru",
                     "accounts.spotify.com",
                     "soundcloud.com", "secure.soundcloud.com",
+                    "music.youtube.com", "youtube.com", "accounts.google.com",
                     "ruzzik-off.github.io", "github.com"
                 )
             ) return
@@ -453,16 +457,14 @@ class MainActivity : TauriActivity() {
     }
 
     private fun openProviderLogin(provider: String, urlStr: String) {
-        if (provider == "spotify") {
-            openExternalVkUrl(urlStr)
-            return
+        if (login != null) {
+            login?.dismiss()
         }
-        if (login != null) return
         val main = player ?: return
         val origin = Uri.parse(main.url ?: return)
         if (origin.scheme != "http" || origin.host != "127.0.0.1") return
 
-        val dialog = Dialog(this, android.R.style.Theme_Material_Light_NoActionBar)
+        val dialog = Dialog(this, android.R.style.Theme_Material_NoActionBar)
         login = dialog
         val browser = WebView(this)
         browser.settings.apply {
@@ -470,23 +472,87 @@ class MainActivity : TauriActivity() {
             domStorageEnabled = true
             allowFileAccess = false
             allowContentAccess = false
+            // Strip "; wv" token so Google Sign-In (YouTube Music / Spotify SSO) works cleanly in-app
+            val ua = userAgentString
+            if (!ua.isNullOrBlank()) {
+                userAgentString = ua.replace("; wv", "").replace("Version/4.0 ", "")
+            }
         }
         val cm = CookieManager.getInstance()
         cm.setAcceptCookie(true)
         cm.setAcceptThirdPartyCookies(browser, true)
-        if (provider == "soundcloud") {
+        if (provider == "soundcloud" || provider == "youtube") {
             cm.removeAllCookies(null)
             cm.flush()
         }
 
+        // Clean top bar so user can always close or open in external browser if needed
+        val rootLayout = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0A0B0D"))
+        }
+        val density = resources.displayMetrics.density
+        val headerBar = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#131619"))
+            val padH = (14 * density).toInt()
+            val padV = (12 * density).toInt()
+            setPadding(padH, (safeTopCss * density).toInt().coerceAtLeast(padV), padH, padV)
+        }
+        val closeBtn = android.widget.TextView(this).apply {
+            text = "✕"
+            textSize = 18f
+            setTextColor(Color.WHITE)
+            setPadding((6 * density).toInt(), (4 * density).toInt(), (14 * density).toInt(), (4 * density).toInt())
+            setOnClickListener { dialog.dismiss() }
+        }
+        val titleView = android.widget.TextView(this).apply {
+            text = when (provider) {
+                "vk-qr" -> "Вход в VK ID"
+                "yandex" -> "Вход в Яндекс ID"
+                "spotify" -> "Вход в Spotify"
+                "soundcloud" -> "Вход в SoundCloud"
+                "youtube" -> "Вход в YouTube Music"
+                else -> "Вход"
+            }
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            layoutParams = android.widget.LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val extBtn = android.widget.TextView(this).apply {
+            text = "Браузер ↗"
+            textSize = 13f
+            setTextColor(Color.parseColor("#A3E635"))
+            setPadding((10 * density).toInt(), (4 * density).toInt(), (4 * density).toInt(), (4 * density).toInt())
+            setOnClickListener {
+                dialog.dismiss()
+                openExternalVkUrl(urlStr)
+            }
+        }
+        headerBar.addView(closeBtn)
+        headerBar.addView(titleView)
+        if (provider in setOf("spotify", "vk-qr", "youtube")) {
+            headerBar.addView(extBtn)
+        }
+        rootLayout.addView(
+            headerBar,
+            android.widget.LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        rootLayout.addView(
+            browser,
+            android.widget.LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        )
+
         var finished = false
-        fun deliverToken(token: String) {
+        fun deliverAuth(token: String, cookie: String = "") {
             if (finished || login !== dialog) return
             finished = true
             dialog.dismiss()
             val detail = JSONObject()
                 .put("provider", provider)
                 .put("token", token)
+            if (cookie.isNotEmpty()) detail.put("cookie", cookie)
             main.evaluateJavascript(
                 "if(location.origin === 'http://127.0.0.1:${origin.port}') " +
                     "window.dispatchEvent(new CustomEvent('ruztune-provider-auth',{detail:$detail}));",
@@ -497,9 +563,27 @@ class MainActivity : TauriActivity() {
         fun checkSoundCloudCookie(): Boolean {
             if (provider != "soundcloud" || finished) return false
             val tok = extractCookie(cm.getCookie("https://soundcloud.com"), "oauth_token")
+                ?: extractCookie(cm.getCookie("https://secure.soundcloud.com"), "oauth_token")
                 ?: extractCookie(cm.getCookie("https://m.soundcloud.com"), "oauth_token")
             if (!tok.isNullOrBlank()) {
-                deliverToken(tok)
+                deliverAuth(tok)
+                return true
+            }
+            return false
+        }
+
+        fun checkYouTubeCookie(): Boolean {
+            if (provider != "youtube" || finished) return false
+            val curHost = Uri.parse(browser.url ?: "").host?.lowercase() ?: ""
+            if (curHost != "music.youtube.com") return false
+            val fullCookie = cm.getCookie("https://music.youtube.com") ?: return false
+            val sapisid = extractCookie(fullCookie, "__Secure-3PAPISID")
+                ?: extractCookie(fullCookie, "SAPISID")
+                ?: extractCookie(fullCookie, "__Secure-1PAPISID")
+            val hasSid = extractCookie(fullCookie, "__Secure-3PSID") != null ||
+                extractCookie(fullCookie, "SID") != null
+            if (!sapisid.isNullOrBlank() && hasSid) {
+                deliverAuth(sapisid, fullCookie)
                 return true
             }
             return false
@@ -508,7 +592,12 @@ class MainActivity : TauriActivity() {
         val pollTask = object : Runnable {
             override fun run() {
                 if (finished || login !== dialog) return
-                if (!checkSoundCloudCookie()) {
+                val done = when (provider) {
+                    "soundcloud" -> checkSoundCloudCookie()
+                    "youtube" -> checkYouTubeCookie()
+                    else -> false
+                }
+                if (!done) {
                     mainHandler.postDelayed(this, 650)
                 }
             }
@@ -516,6 +605,11 @@ class MainActivity : TauriActivity() {
 
         browser.webViewClient = object : WebViewClient() {
             private fun intercept(uri: Uri): Boolean {
+                val isSpotifyCallback = provider == "spotify" &&
+                    uri.scheme == "http" &&
+                    uri.host == "127.0.0.1" &&
+                    uri.path == "/login"
+                if (isSpotifyCallback) return false
                 if (uri.scheme != "https") return true
                 if (provider == "yandex") {
                     val host = uri.host?.lowercase() ?: ""
@@ -525,13 +619,15 @@ class MainActivity : TauriActivity() {
                             val token = Uri.Builder().scheme("https").authority(host)
                                 .encodedQuery(frag).build().getQueryParameter("access_token")
                             if (!token.isNullOrBlank()) {
-                                deliverToken(token)
+                                deliverAuth(token)
                                 return true
                             }
                         }
                     }
                 } else if (provider == "soundcloud") {
                     if (checkSoundCloudCookie()) return true
+                } else if (provider == "youtube") {
+                    if (checkYouTubeCookie()) return true
                 }
                 return false
             }
@@ -545,13 +641,14 @@ class MainActivity : TauriActivity() {
 
             override fun onPageFinished(view: WebView, url: String) {
                 if (provider == "soundcloud") checkSoundCloudCookie()
+                else if (provider == "youtube") checkYouTubeCookie()
             }
 
             override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
                 intercept(Uri.parse(url))
             }
         }
-        dialog.setContentView(browser)
+        dialog.setContentView(rootLayout)
         dialog.setOnDismissListener {
             finished = true
             mainHandler.removeCallbacks(pollTask)
@@ -561,7 +658,7 @@ class MainActivity : TauriActivity() {
         }
         dialog.show()
         browser.loadUrl(urlStr)
-        if (provider == "soundcloud") {
+        if (provider == "soundcloud" || provider == "youtube") {
             mainHandler.postDelayed(pollTask, 1200)
         }
     }

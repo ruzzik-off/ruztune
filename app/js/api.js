@@ -1,4 +1,4 @@
-// RuzTune Rust Backend API Client
+// RuzTune Backend API Client
 
 async function jsonReq(url, options = {}) {
   const res = await fetch(url, {
@@ -49,11 +49,12 @@ export const api = {
 
   disconnectVk: () => jsonReq("/api/vk/disconnect", { method: "POST", body: "{}" }),
 
-  // Native VK ID Auth (QR / VK App)
+  // Native VK ID Auth (QR / VK App / Side Window)
   vkQrStart: () => jsonReq("/api/vk/auth/qr/start", { method: "POST", body: "{}" }),
   vkQrPoll: () => jsonReq("/api/vk/auth/qr/poll", { method: "POST", body: "{}" }),
   vkQrSubmitCode: (code) =>
     jsonReq("/api/vk/auth/qr/code", { method: "POST", body: JSON.stringify({ code }) }),
+  vkQrOpenWindow: () => jsonReq("/api/vk/auth/qr/open", { method: "POST", body: "{}" }),
   vkQrCancel: () => jsonReq("/api/vk/auth/qr/cancel", { method: "POST", body: "{}" }),
   openVkUrl: (url) =>
     jsonReq("/api/vk/open-url", { method: "POST", body: JSON.stringify({ url }) }),
@@ -61,7 +62,7 @@ export const api = {
     jsonReq("/api/media/prefetch", { method: "POST", body: JSON.stringify({ url: url || "", cover: cover || "" }) }),
 
   // Multi-source Unified Search, Synced Lyrics, Artists & Cross-Service Like Sync
-  unifiedSearch: (q, sources = ["vk", "yandex", "soundcloud", "spotify"], token = "") =>
+  unifiedSearch: (q, sources = ["vk", "yandex", "youtube", "soundcloud", "spotify"], token = "") =>
     jsonReq("/api/search/unified", { method: "POST", body: JSON.stringify({ query: q, sources, token }) }),
 
   getLyrics: (payload) =>
@@ -115,8 +116,9 @@ export const api = {
     jsonReq("/api/soundcloud/audio/delete", { method: "POST", body: JSON.stringify({ trackId: String(trackId) }) }),
   getSoundcloudCharts: () => jsonReq("/api/soundcloud/charts"),
 
-  // Spotify (OAuth PKCE + Premium librespot / Free Smart Mode)
-  spotifyAuthStart: () => jsonReq("/api/spotify/auth/start", { method: "POST", body: "{}" }),
+  // Spotify (OAuth PKCE + Premium / Free Smart Mode)
+  spotifyAuthStart: (mode = "window") =>
+    jsonReq("/api/spotify/auth/start", { method: "POST", body: JSON.stringify({ mode }) }),
   spotifyAuthPoll: () => jsonReq("/api/spotify/auth/poll", { method: "POST", body: "{}" }),
   spotifyAuthCancel: () => jsonReq("/api/spotify/auth/cancel", { method: "POST", body: "{}" }),
   spotifyConnect: () => jsonReq("/api/spotify/connect", { method: "POST", body: "{}" }),
@@ -127,6 +129,18 @@ export const api = {
     jsonReq("/api/spotify/audio/add", { method: "POST", body: JSON.stringify({ trackId: String(trackId) }) }),
   deleteSpotifyTrack: (trackId) =>
     jsonReq("/api/spotify/audio/delete", { method: "POST", body: JSON.stringify({ trackId: String(trackId) }) }),
+
+  // YouTube Music (Embedded Login + Library + Playlists + Smart Audio Fallback)
+  youtubeAuthLogin: () => jsonReq("/api/youtube/auth/login", { method: "POST", body: "{}" }),
+  youtubeConnect: (cookie = "", sapisid = "") =>
+    jsonReq("/api/youtube/connect", { method: "POST", body: JSON.stringify({ cookie, sapisid }) }),
+  youtubeDisconnect: () => jsonReq("/api/youtube/disconnect", { method: "POST", body: "{}" }),
+  getYoutubePlaylistTracks: (playlistId) =>
+    jsonReq("/api/youtube/playlist_tracks", { method: "POST", body: JSON.stringify({ playlistId: String(playlistId) }) }),
+  addYoutubeTrack: (videoId) =>
+    jsonReq("/api/youtube/audio/add", { method: "POST", body: JSON.stringify({ videoId: String(videoId) }) }),
+  deleteYoutubeTrack: (videoId) =>
+    jsonReq("/api/youtube/audio/delete", { method: "POST", body: JSON.stringify({ videoId: String(videoId) }) }),
 
   getVkPlaylistTracks: (token, ownerId, playlistId, accessKey = "") =>
     jsonReq("/api/vk/playlist_tracks", {

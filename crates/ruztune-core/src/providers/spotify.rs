@@ -46,7 +46,19 @@ pub fn generate_pkce() -> (String, String, String) {
     (verifier, challenge, state)
 }
 
-pub async fn auth_start(State(a): State<Shared>) -> Api {
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SpotifyAuthStartReq {
+    pub mode: String, // "window" (default) | "browser"
+}
+
+pub async fn auth_start(
+    State(a): State<Shared>,
+    body: Option<Json<SpotifyAuthStartReq>>,
+) -> Api {
+    let mode = body
+        .map(|Json(r)| r.mode)
+        .unwrap_or_else(|| "window".into());
     let (verifier, challenge, st) = generate_pkce();
     let redirect_uri = format!("http://127.0.0.1:{}/login", a.bound_port);
     let auth_url = format!(
@@ -62,7 +74,11 @@ pub async fn auth_start(State(a): State<Shared>) -> Api {
         error: None,
         expires_at: Instant::now() + Duration::from_secs(600),
     });
-    a.bridge.open_provider_login("spotify", &auth_url);
+    if mode.eq_ignore_ascii_case("browser") {
+        let _ = a.bridge.open_external_url(&auth_url);
+    } else {
+        a.bridge.open_provider_login("spotify", &auth_url);
+    }
     Ok(Json(json!({ "ok": true, "authUrl": auth_url })))
 }
 
@@ -168,6 +184,7 @@ pub async fn auth_callback(State(a): State<Shared>, Query(q): Query<CallbackQuer
         guard.status = "authorized".into();
         guard.error = None;
     }
+    a.bridge.close_provider_login("spotify");
     callback_html(
         true,
         "Вход выполнен успешно! Вернитесь в приложение RuzTune.",
@@ -193,6 +210,7 @@ pub async fn auth_poll(State(a): State<Shared>) -> Api {
 
 pub async fn auth_cancel(State(a): State<Shared>) -> Api {
     *a.sp_auth.lock().await = None;
+    a.bridge.close_provider_login("spotify");
     Ok(ok())
 }
 

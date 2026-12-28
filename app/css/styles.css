@@ -2349,6 +2349,10 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { outline: non
   -webkit-mask-image: url("/assets/providers/spotify-mask.png");
   mask-image: url("/assets/providers/spotify-mask.png");
 }
+.prov-logo-box.prov-youtube .prov-logo-tinted {
+  -webkit-mask-image: url("/assets/providers/youtube-mask.png");
+  mask-image: url("/assets/providers/youtube-mask.png");
+}
 
 /* Accent-tinted mode toggled from Settings checkbox */
 [data-accent-logos="on"] .prov-logo-orig {
@@ -2638,6 +2642,7 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { outline: non
 .src-dot.yandex { background: #fbbf24; }
 .src-dot.soundcloud { background: #fb923c; }
 .src-dot.spotify { background: #4ade80; }
+.src-dot.youtube { background: #ff0033; }
 .settings-providers-list {
   display: flex;
   flex-direction: column;
@@ -3682,4 +3687,579 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { outline: non
 .update-modal-sub-actions > button {
   width: 100%;
   justify-content: center;
+}
+
+/* ==========================================================================
+   RuzTune v0.2.6 — Clean Yandex-Music-Style Desktop & Quick Access Tiles
+   (Mobile <= 768px stays untouched via display: contents on wrapper divs)
+   ========================================================================== */
+
+.desktop-main-col,
+.desktop-stage-row {
+  display: contents;
+}
+
+/* Quick Access Tiles ("Мне нравится" & "Вся коллекция") */
+.ym-quick-tiles {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.ym-quick-tile {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 16px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.16s ease, border-color 0.16s ease, transform 0.16s var(--ease-ios);
+}
+.ym-quick-tile:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  transform: translateY(-1px);
+}
+.ym-quick-tile:active {
+  transform: scale(0.985);
+}
+.ym-quick-icon {
+  width: 42px;
+  height: 42px;
+  border-radius: 12px;
+  background: var(--accent-subtle);
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.ym-quick-icon.liked {
+  background: linear-gradient(135deg, rgba(244, 63, 94, 0.24), rgba(251, 113, 133, 0.12));
+  color: #fb7185;
+}
+.ym-quick-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ym-quick-title {
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ym-quick-sub {
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ym-quick-chev {
+  color: var(--text-muted);
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
+.ym-wave-sources {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.np-close-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.np-close-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+/* 5-Service Hub Modal layout */
+.providers-modal {
+  max-width: 580px;
+}
+.providers-grid .provider-card:last-child:nth-child(odd) {
+  grid-column: 1 / -1;
+}
+
+@keyframes ymWaveBreath {
+  0%, 100% {
+    transform: translate(-50%, -50%) scale(1) rotate(0deg);
+    opacity: 0.72;
+  }
+  50% {
+    transform: translate(-48%, -52%) scale(1.09) rotate(8deg);
+    opacity: 0.92;
+  }
+}
+
+/* ===== Desktop Yandex-Music-Style Workspace (>= 769px) ===== */
+@media (min-width: 769px) {
+  .app-shell {
+    padding: 10px;
+    gap: 10px;
+    background: #09090b;
+  }
+  [data-theme="amoled"] .app-shell {
+    background: #000000;
+  }
+  [data-theme="light"] .app-shell {
+    background: #eceef2;
+  }
+
+  /* Hide legacy top floating pill bar on desktop — sidebar owns navigation cleanly */
+  .ios-topbar {
+    display: none !important;
+  }
+
+  .ios-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    gap: 10px;
+  }
+
+  .desktop-main-col {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .desktop-stage-row {
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    display: flex;
+    gap: 10px;
+  }
+
+  /* Clean Left Navigation Rail (Yandex Music proportions) */
+  .ios-sidebar {
+    width: 232px;
+    border-radius: 18px;
+    background: transparent;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    border: none;
+    padding: 10px 6px 4px;
+    gap: 8px;
+  }
+  .ios-sidebar.collapsed {
+    width: 68px;
+    padding: 10px 6px 4px;
+    align-items: center;
+  }
+
+  .sb-brand-row {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 4px 8px 10px;
+    flex-shrink: 0;
+  }
+  .ios-sidebar.collapsed .sb-brand-row {
+    flex-direction: column;
+    padding: 4px 0 8px;
+    gap: 10px;
+  }
+  .sb-brand-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    cursor: pointer;
+    min-width: 0;
+  }
+  .sb-brand-logo {
+    width: 30px;
+    height: 30px;
+    border-radius: 999px;
+    object-fit: contain;
+    flex-shrink: 0;
+    transition: transform 0.2s var(--ease-ios);
+  }
+  .sb-brand-left:hover .sb-brand-logo {
+    transform: scale(1.06);
+  }
+  .sb-brand-name {
+    font-size: 17px;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    color: var(--text-primary);
+  }
+  .sb-collapse-icon-btn {
+    width: 30px;
+    height: 30px;
+    border-radius: 9px;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background 0.16s ease, color 0.16s ease;
+  }
+  .sb-collapse-icon-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .sb-primary-nav {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+  .sb-nav-item {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    height: 40px;
+    padding: 0 12px;
+    border-radius: 12px;
+    font-size: 14px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition: background 0.15s ease, color 0.15s ease;
+  }
+  .ios-sidebar.collapsed .sb-nav-item {
+    justify-content: center;
+    padding: 0;
+    width: 44px;
+    margin: 0 auto;
+  }
+  .sb-nav-item:hover {
+    background: rgba(255, 255, 255, 0.055);
+    color: var(--text-primary);
+  }
+  [data-theme="light"] .sb-nav-item:hover {
+    background: rgba(10, 11, 13, 0.055);
+  }
+  .sb-nav-item.active {
+    background: rgba(255, 255, 255, 0.085);
+    color: var(--text-primary);
+    font-weight: 700;
+  }
+  [data-theme="light"] .sb-nav-item.active {
+    background: rgba(10, 11, 13, 0.08);
+  }
+  .sb-nav-item.active .sb-nav-icon {
+    color: var(--accent);
+  }
+  .sb-nav-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    flex-shrink: 0;
+  }
+
+  .sb-divider {
+    width: calc(100% - 16px);
+    height: 1px;
+    background: var(--border);
+    margin: 4px auto;
+    flex-shrink: 0;
+  }
+  .sb-quick-list {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+  .ios-sidebar .sb-item {
+    padding: 8px 12px;
+    border-radius: 11px;
+    font-size: 13px;
+    color: var(--text-secondary);
+  }
+  .ios-sidebar .sb-item:hover {
+    transform: none;
+    background: rgba(255, 255, 255, 0.055);
+    color: var(--text-primary);
+  }
+  [data-theme="light"] .ios-sidebar .sb-item:hover {
+    background: rgba(10, 11, 13, 0.055);
+  }
+  .ios-sidebar .sb-item.active {
+    background: var(--accent-subtle);
+    color: var(--accent);
+  }
+
+  .vk-profile-card {
+    padding: 9px 10px;
+    border-radius: 14px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid var(--border);
+  }
+  [data-theme="light"] .vk-profile-card {
+    background: rgba(255, 255, 255, 0.72);
+  }
+  .vk-profile-card:hover {
+    transform: none;
+    background: rgba(255, 255, 255, 0.075);
+    border-color: var(--border-strong);
+  }
+  [data-theme="light"] .vk-profile-card:hover {
+    background: #ffffff;
+  }
+  .ios-sidebar.collapsed .vk-profile-card {
+    width: 46px;
+    height: 46px;
+    padding: 0;
+    justify-content: center;
+  }
+  .sb-user-avatar {
+    width: 32px;
+    height: 32px;
+    border-radius: 999px;
+    object-fit: cover;
+    flex-shrink: 0;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+  }
+  .sb-user-avatar.placeholder {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* Spacious Matte Rounded Main Content Surface */
+  .glass-panel {
+    border-radius: 18px;
+    padding: 26px 32px 28px;
+    gap: 20px;
+    border: 1px solid var(--border);
+    box-shadow: none;
+  }
+  .ios-large-title {
+    font-size: 28px;
+    letter-spacing: -0.025em;
+  }
+  .ios-subtitle {
+    font-size: 13px;
+  }
+
+  /* Refined, calm buttons without loud neon bloom */
+  .btn-lime {
+    box-shadow: 0 2px 10px rgba(var(--accent-rgb), 0.22);
+  }
+  .btn-lime:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 5px 16px rgba(var(--accent-rgb), 0.28);
+  }
+  .track-row:hover {
+    transform: none;
+  }
+  .track-row.is-playing {
+    box-shadow: none;
+  }
+
+  /* Calm Organic "Моя волна" Hero (Yandex Music Desktop style, theme-reactive) */
+  .ym-wave-hero {
+    min-height: 212px;
+    border-radius: 20px;
+    padding: 30px 34px;
+    background:
+      linear-gradient(180deg, rgba(255, 255, 255, 0.02) 0%, rgba(0, 0, 0, 0.14) 100%),
+      #14161b;
+    border: 1px solid var(--border);
+    box-shadow: none;
+  }
+  [data-theme="amoled"] .ym-wave-hero {
+    background: #070709;
+    border-color: rgba(255, 255, 255, 0.08);
+  }
+  [data-theme="light"] .ym-wave-hero {
+    background: #f5f7fa;
+    border-color: rgba(10, 11, 13, 0.08);
+    box-shadow: none;
+  }
+  .ym-wave-hero::before {
+    display: none;
+  }
+  .ym-wave-aura {
+    position: absolute;
+    left: 56%;
+    top: 50%;
+    width: 440px;
+    height: 300px;
+    border-radius: 999px;
+    background:
+      radial-gradient(ellipse at 42% 45%, rgba(var(--accent-rgb), 0.42) 0%, rgba(var(--accent-rgb), 0.14) 44%, transparent 74%),
+      radial-gradient(ellipse at 68% 58%, rgba(var(--accent-rgb), 0.24) 0%, transparent 66%);
+    filter: blur(44px);
+    pointer-events: none;
+    z-index: 1;
+    animation: ymWaveBreath 9s ease-in-out infinite;
+  }
+  [data-theme="light"] .ym-wave-aura {
+    opacity: 0.55;
+  }
+  .ym-wave-hero .mix-hero-title {
+    font-size: 32px;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+  }
+  .ym-wave-hero .mix-hero-desc {
+    font-size: 13.5px;
+    color: var(--text-secondary);
+  }
+  .ym-wave-hero .mix-tile {
+    border-radius: 16px;
+    border-color: var(--border-strong);
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.36);
+  }
+
+  /* Subtle, clean algorithm & mood cards (less neon, more editorial) */
+  .algo-card {
+    border-radius: 18px;
+    box-shadow: none;
+  }
+  .algo-card:hover {
+    transform: translateY(-2px);
+    box-shadow: 0 10px 24px rgba(0, 0, 0, 0.28);
+  }
+  .genre-tile,
+  .mood-card {
+    border-radius: 14px;
+    box-shadow: none;
+  }
+
+  /* Slide-Over Right Drawer (Hidden by default on desktop -> wide Yandex Music canvas!) */
+  .np-pane {
+    display: none;
+    width: 324px;
+    border-radius: 18px;
+    padding: 18px;
+    gap: 14px;
+    background: var(--bg-glass);
+    border: 1px solid var(--border);
+    box-shadow: none;
+  }
+  .np-pane.open {
+    display: flex !important;
+    animation: viewFadeIn 0.18s var(--ease-ios);
+  }
+  .np-squircle-art {
+    border-radius: 16px;
+    box-shadow: 0 10px 24px rgba(0, 0, 0, 0.26);
+  }
+  .np-squircle-art.playing {
+    animation: none;
+  }
+
+  /* Yandex-Music-Style Rounded Bottom Player Bar aligned under right column */
+  .player-island {
+    height: 74px;
+    border-radius: 16px;
+    padding: 0 18px;
+    background: var(--bg-glass-strong);
+    border: 1px solid var(--border);
+    box-shadow: 0 6px 22px rgba(0, 0, 0, 0.22);
+  }
+  [data-theme="light"] .player-island {
+    box-shadow: 0 4px 16px rgba(15, 23, 42, 0.06);
+  }
+  .pi-inner {
+    grid-template-columns: minmax(210px, 1fr) minmax(340px, 500px) minmax(180px, 1fr);
+    gap: 18px;
+  }
+  .pi-left {
+    justify-self: start;
+    justify-content: flex-start;
+    max-width: 100%;
+    gap: 12px;
+  }
+  .pi-art {
+    width: 46px;
+    height: 46px;
+    border-radius: 10px;
+  }
+  .pi-play-btn {
+    width: 38px;
+    height: 38px;
+    box-shadow: none;
+  }
+  .pi-play-btn:hover {
+    transform: scale(1.06);
+  }
+  .pi-controls {
+    gap: 16px;
+  }
+  .pi-right {
+    justify-self: end;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+  .vol-slider {
+    width: 96px;
+  }
+
+  .app-toast {
+    bottom: 96px;
+    right: 20px;
+    border-radius: 14px;
+  }
+}
+
+@media (min-width: 769px) and (max-width: 900px) {
+  .ios-sidebar {
+    display: flex;
+    width: 68px;
+    padding: 10px 6px 4px;
+    align-items: center;
+  }
+  .ios-sidebar .sb-hide-collapsed {
+    display: none;
+  }
+  .ios-sidebar .sb-nav-item {
+    justify-content: center;
+    padding: 0;
+    width: 44px;
+    margin: 0 auto;
+  }
+  .ios-sidebar .sb-item {
+    justify-content: center;
+    padding: 9px;
+  }
+  .ios-sidebar .vk-profile-card {
+    width: 46px;
+    height: 46px;
+    padding: 0;
+    justify-content: center;
+  }
 }

@@ -2,6 +2,7 @@ pub mod soundcloud;
 pub mod spotify;
 pub mod spotify_stream;
 pub mod yandex;
+pub mod youtube;
 
 use super::*;
 use std::collections::HashSet;
@@ -206,7 +207,7 @@ pub async fn resolve_cross_source(
                 .is_empty(),
         )
     };
-    // Priority: VK -> Yandex Music -> SoundCloud (public or authenticated)
+    // Region-aware priority: VK -> Yandex Music (fast, no VPN) -> SoundCloud -> YouTube Music (public/VPN)
     if exclude_source != "vk" && !vk_token.is_empty() {
         if let Ok(Ok(items)) = tokio::time::timeout(
             Duration::from_secs(5),
@@ -233,7 +234,7 @@ pub async fn resolve_cross_source(
     }
     if exclude_source != "soundcloud" {
         if let Ok(items) = tokio::time::timeout(
-            Duration::from_secs(5),
+            Duration::from_secs(4),
             soundcloud::search_internal(a, &query, 10),
         )
         .await
@@ -243,7 +244,121 @@ pub async fn resolve_cross_source(
             }
         }
     }
+    if exclude_source != "youtube" {
+        if let Ok(items) = tokio::time::timeout(
+            Duration::from_secs(5),
+            youtube::search_internal(a, &query, 10),
+        )
+        .await
+        {
+            if let Some(m) = pick_best_match(artist, title, duration, &items) {
+                return Some(("youtube".into(), m));
+            }
+        }
+    }
     None
+}
+
+/// Transparently stream a full track via the best available alternative music source.
+pub async fn stream_via_cross_source(
+    a: &Shared,
+    artist: &str,
+    title: &str,
+    duration: u64,
+    exclude_source: &str,
+    headers: &HeaderMap,
+) -> Api<Response> {
+    let Some((via, matched)) =
+        resolve_cross_source(a, artist, title, duration, exclude_source).await
+    else {
+        return Err(bad("Не удалось подобрать альтернативный источник для трека"));
+    };
+    let mut resp = match via.as_str() {
+        "vk" => {
+            let raw = matched["rawUrl"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| matched["url"].as_str())
+                .unwrap_or("");
+            media::proxy_url(raw, headers, false).await?
+        }
+        "yandex" => {
+            let tid = matched["nativeId"].as_str().unwrap_or("").to_owned();
+            yandex::stream(
+                State(a.clone()),
+                headers.clone(),
+                Query(yandex::YandexStreamQuery { id: tid }),
+            )
+            .await?
+        }
+        "soundcloud" => {
+            let tid = matched["nativeId"].as_str().unwrap_or("");
+            soundcloud::stream_direct(a, tid, headers).await?
+        }
+        "youtube" => {
+            let vid = matched["nativeId"].as_str().unwrap_or("").to_owned();
+            let (cdn, mime) = youtube::resolve_audio_url(a, &vid).await?;
+            media::proxy_url_with_mime(&cdn, headers, false, Some(&mime)).await?
+        }
+        _ => return Err(bad("Не удалось подобрать источник для трека")),
+    };
+    if let Ok(hv) = via.parse() {
+        resp.headers_mut().insert("x-ruztune-playback-via", hv);
+    }
+    Ok(resp)
+}
+
+/// Download raw audio bytes via cross-source fallback.
+pub async fn download_bytes_via_cross_source(
+    a: &App,
+    artist: &str,
+    title: &str,
+    duration: u64,
+    exclude_source: &str,
+) -> Api<(Vec<u8>, &'static str)> {
+    let Some((via, matched)) =
+        resolve_cross_source(a, artist, title, duration, exclude_source).await
+    else {
+        return Err(bad("Не удалось подобрать источник для скачивания трека"));
+    };
+    match via.as_str() {
+        "vk" => {
+            let raw = matched["rawUrl"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| matched["url"].as_str())
+                .unwrap_or("");
+            let bytes = media::fetch_download_url(raw).await?;
+            Ok((bytes, "audio/mpeg"))
+        }
+        "yandex" => {
+            let tid = matched["nativeId"].as_str().unwrap_or("");
+            let bytes = yandex::fetch_download_bytes(a, tid).await?;
+            Ok((bytes, "audio/mpeg"))
+        }
+        "soundcloud" => {
+            let tid = matched["nativeId"].as_str().unwrap_or("");
+            let bytes = soundcloud::fetch_direct_bytes(a, tid).await?;
+            let ct = if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
+                "audio/mp4"
+            } else {
+                "audio/mpeg"
+            };
+            Ok((bytes, ct))
+        }
+        "youtube" => {
+            let vid = matched["nativeId"].as_str().unwrap_or("");
+            let (cdn, mime) = youtube::resolve_audio_url(a, vid).await?;
+            let bytes = media::fetch_download_url(&cdn).await?;
+            let ct = if mime.contains("mp4") {
+                "audio/mp4"
+            } else {
+                "audio/mpeg"
+            };
+            Ok((bytes, ct))
+        }
+        _ => Err(bad("Не удалось скачать трек")),
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -266,6 +381,7 @@ fn humanize_provider_error(provider: &str, raw: &str) -> String {
             "vk" => "Сессия VK Музыки истекла — перезайдите в аккаунт в настройках".into(),
             "yandex" => "Сессия Яндекс Музыки истекла — перезайдите в аккаунт в настройках".into(),
             "spotify" => "Сессия Spotify истекла — перезайдите в аккаунт в настройках".into(),
+            "youtube" => "Сессия YouTube Music истекла — перезайдите в аккаунт в настройках".into(),
             _ => "Сессия SoundCloud истекла — повторите вход в настройках".into(),
         };
     }
@@ -279,7 +395,7 @@ fn humanize_provider_error(provider: &str, raw: &str) -> String {
         || low.contains("tls")
         || low.contains("network")
     {
-        return if provider == "spotify" || provider == "soundcloud" {
+        return if matches!(provider, "spotify" | "soundcloud" | "youtube") {
             "Нет ответа от сервера (проверьте интернет или VPN)".into()
         } else {
             "Нет ответа от сервера (проверьте подключение к интернету)".into()
@@ -306,7 +422,7 @@ pub async fn unified_search(State(a): State<Shared>, Json(req): Json<UnifiedSear
             .iter()
             .any(|s| s.eq_ignore_ascii_case("all"));
     let wanted: HashSet<String> = if has_all {
-        ["vk", "yandex", "soundcloud", "spotify"]
+        ["vk", "yandex", "youtube", "soundcloud", "spotify"]
             .into_iter()
             .map(String::from)
             .collect()
@@ -314,7 +430,7 @@ pub async fn unified_search(State(a): State<Shared>, Json(req): Json<UnifiedSear
         req.sources.into_iter().map(|s| s.to_lowercase()).collect()
     };
 
-    let (saved_vk_token, has_ym, has_sp, has_sc) = {
+    let (saved_vk_token, has_ym, has_sp, has_sc, has_yt) = {
         let s = a.state.lock().await;
         (
             s["vkToken"].as_str().unwrap_or("").to_owned(),
@@ -331,6 +447,10 @@ pub async fn unified_search(State(a): State<Shared>, Json(req): Json<UnifiedSear
                     .unwrap_or("")
                     .is_empty(),
             !s["providers"]["soundcloud"]["oauthToken"]
+                .as_str()
+                .unwrap_or("")
+                .is_empty(),
+            !s["providers"]["youtube"]["sapisid"]
                 .as_str()
                 .unwrap_or("")
                 .is_empty(),
@@ -404,8 +524,19 @@ pub async fn unified_search(State(a): State<Shared>, Json(req): Json<UnifiedSear
         }
     };
 
-    let ((vk_res, vk_err), (ym_res, ym_err), (sc_res, sc_err), (sp_res, sp_err)) =
-        tokio::join!(vk_fut, ym_fut, sc_fut, sp_fut);
+    let yt_fut = async {
+        if !wanted.contains("youtube") {
+            return (vec![], None::<String>);
+        }
+        match tokio::time::timeout(Duration::from_secs(10), youtube::search_checked(&a, q_ref, 35)).await {
+            Ok(Ok(list)) => (list, None),
+            Ok(Err(msg)) => (vec![], Some(humanize_provider_error("youtube", &msg))),
+            Err(_) => (vec![], Some("YouTube Music не ответил вовремя (проверьте интернет или VPN)".into())),
+        }
+    };
+
+    let ((vk_res, vk_err), (ym_res, ym_err), (sc_res, sc_err), (sp_res, sp_err), (yt_res, yt_err)) =
+        tokio::join!(vk_fut, ym_fut, sc_fut, sp_fut, yt_fut);
 
     let mut errors = serde_json::Map::new();
     if let Some(e) = vk_err {
@@ -420,11 +551,15 @@ pub async fn unified_search(State(a): State<Shared>, Json(req): Json<UnifiedSear
     if let Some(e) = sp_err {
         errors.insert("spotify".into(), json!(e));
     }
+    if let Some(e) = yt_err {
+        errors.insert("youtube".into(), json!(e));
+    }
 
     // Interleave top results smoothly across active sources so all providers appear near the top
-    let lists = [&vk_res, &ym_res, &sp_res, &sc_res];
+    let lists = [&vk_res, &ym_res, &yt_res, &sp_res, &sc_res];
     let max_len = lists.iter().map(|l| l.len()).max().unwrap_or(0);
-    let mut combined = Vec::with_capacity(vk_res.len() + ym_res.len() + sp_res.len() + sc_res.len());
+    let mut combined =
+        Vec::with_capacity(vk_res.len() + ym_res.len() + yt_res.len() + sp_res.len() + sc_res.len());
     let mut seen_ids = HashSet::new();
     for i in 0..max_len {
         for list in &lists {
@@ -441,6 +576,7 @@ pub async fn unified_search(State(a): State<Shared>, Json(req): Json<UnifiedSear
         "bySource": {
             "vk": vk_res.len(),
             "yandex": ym_res.len(),
+            "youtube": yt_res.len(),
             "soundcloud": sc_res.len(),
             "spotify": sp_res.len(),
         },
@@ -448,6 +584,7 @@ pub async fn unified_search(State(a): State<Shared>, Json(req): Json<UnifiedSear
         "connected": {
             "vk": !vk_token.is_empty(),
             "yandex": has_ym,
+            "youtube": has_yt,
             "soundcloud": has_sc,
             "spotify": has_sp,
         }
@@ -471,7 +608,7 @@ pub async fn sync_like(State(a): State<Shared>, Json(req): Json<SyncLikeReq>) ->
     }
     let query = format!("{artist} {title}").trim().to_owned();
 
-    let (vk_token, has_ym, has_sc, has_sp) = {
+    let (vk_token, has_ym, has_sc, has_sp, has_yt) = {
         let s = a.state.lock().await;
         (
             s["vkToken"].as_str().unwrap_or("").to_owned(),
@@ -484,6 +621,10 @@ pub async fn sync_like(State(a): State<Shared>, Json(req): Json<SyncLikeReq>) ->
                 .unwrap_or("")
                 .is_empty(),
             !s["providers"]["spotify"]["accessToken"]
+                .as_str()
+                .unwrap_or("")
+                .is_empty(),
+            !s["providers"]["youtube"]["sapisid"]
                 .as_str()
                 .unwrap_or("")
                 .is_empty(),
@@ -570,8 +711,28 @@ pub async fn sync_like(State(a): State<Shared>, Json(req): Json<SyncLikeReq>) ->
         None
     };
 
-    let (r_vk, r_ym, r_sc, r_sp) = tokio::join!(vk_sync, ym_sync, sc_sync, sp_sync);
-    let synced: Vec<&str> = [r_vk, r_ym, r_sc, r_sp].into_iter().flatten().collect();
+    let yt_sync = async {
+        if origin != "youtube" && has_yt {
+            if let Ok(cands) = tokio::time::timeout(
+                Duration::from_secs(5),
+                youtube::search_internal(&a, &query, 8),
+            )
+            .await
+            {
+                if let Some(m) = pick_best_match(artist, title, duration, &cands) {
+                    if let Some(vid) = m["nativeId"].as_str() {
+                        if youtube::like_internal(&a, vid, req.liked).await {
+                            return Some("youtube");
+                        }
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    let (r_vk, r_ym, r_sc, r_sp, r_yt) = tokio::join!(vk_sync, ym_sync, sc_sync, sp_sync, yt_sync);
+    let synced: Vec<&str> = [r_vk, r_ym, r_sc, r_sp, r_yt].into_iter().flatten().collect();
     Ok(Json(json!({ "ok": true, "synced": synced })))
 }
 
@@ -638,7 +799,36 @@ pub async fn resolve_shared_tracks(a: &App, vk_token: &str, metas: &[Value]) -> 
                 "album": album,
                 "cover": cover,
                 "duration": duration,
-                "url": format!("/api/soundcloud/stream?id={}", library::encode(native_id)),
+                "url": format!(
+                    "/api/soundcloud/stream?id={}&artist={}&title={}&duration={}",
+                    library::encode(native_id),
+                    library::encode(artist),
+                    library::encode(title),
+                    duration
+                ),
+                "canDownload": true,
+                "addedBy": added_by,
+            }));
+            continue;
+        }
+        if src == "youtube" && !native_id.is_empty() {
+            out.push(json!({
+                "id": format!("yt_{native_id}"),
+                "sharedKey": key,
+                "source": "youtube",
+                "nativeId": native_id,
+                "artist": artist,
+                "title": title,
+                "album": album,
+                "cover": cover,
+                "duration": duration,
+                "url": format!(
+                    "/api/youtube/stream?id={}&artist={}&title={}&duration={}",
+                    library::encode(native_id),
+                    library::encode(artist),
+                    library::encode(title),
+                    duration
+                ),
                 "canDownload": true,
                 "addedBy": added_by,
             }));

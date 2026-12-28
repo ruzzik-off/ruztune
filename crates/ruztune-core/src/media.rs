@@ -1313,12 +1313,32 @@ pub async fn download(
             .body(Body::from(bytes))
             .unwrap()
     } else if let Some(sc_id) = extract_query_param(&src.url, "/api/soundcloud/stream?", "id") {
-        let bytes = providers::soundcloud::fetch_download_bytes(&a, &sc_id).await?;
+        let artist = extract_query_param(&src.url, "/api/soundcloud/stream?", "artist").unwrap_or_default();
+        let title = extract_query_param(&src.url, "/api/soundcloud/stream?", "title").unwrap_or_default();
+        let dur: u64 = extract_query_param(&src.url, "/api/soundcloud/stream?", "duration")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let bytes = providers::soundcloud::fetch_download_bytes(&a, &sc_id, &artist, &title, dur).await?;
         let ct = if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
             "audio/mp4"
         } else {
             "audio/mpeg"
         };
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, ct)
+            .header(header::CONTENT_LENGTH, bytes.len())
+            .header("x-content-type-options", "nosniff")
+            .body(Body::from(bytes))
+            .unwrap()
+    } else if let Some(yt_id) = extract_query_param(&src.url, "/api/youtube/stream?", "id") {
+        let artist = extract_query_param(&src.url, "/api/youtube/stream?", "artist").unwrap_or_default();
+        let title = extract_query_param(&src.url, "/api/youtube/stream?", "title").unwrap_or_default();
+        let dur: u64 = extract_query_param(&src.url, "/api/youtube/stream?", "duration")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let (bytes, ct) =
+            providers::youtube::fetch_download_bytes(&a, &yt_id, &artist, &title, dur).await?;
         Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, ct)
@@ -1379,7 +1399,21 @@ pub async fn save(State(a): State<Shared>, Json(src): Json<Source>) -> Api {
     } else if let Some(ym_id) = extract_query_param(&src.url, "/api/yandex/stream?", "id") {
         providers::yandex::fetch_download_bytes(&a, &ym_id).await?
     } else if let Some(sc_id) = extract_query_param(&src.url, "/api/soundcloud/stream?", "id") {
-        providers::soundcloud::fetch_download_bytes(&a, &sc_id).await?
+        let artist = extract_query_param(&src.url, "/api/soundcloud/stream?", "artist").unwrap_or_default();
+        let title = extract_query_param(&src.url, "/api/soundcloud/stream?", "title").unwrap_or_default();
+        let dur: u64 = extract_query_param(&src.url, "/api/soundcloud/stream?", "duration")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        providers::soundcloud::fetch_download_bytes(&a, &sc_id, &artist, &title, dur).await?
+    } else if let Some(yt_id) = extract_query_param(&src.url, "/api/youtube/stream?", "id") {
+        let artist = extract_query_param(&src.url, "/api/youtube/stream?", "artist").unwrap_or_default();
+        let title = extract_query_param(&src.url, "/api/youtube/stream?", "title").unwrap_or_default();
+        let dur: u64 = extract_query_param(&src.url, "/api/youtube/stream?", "duration")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        providers::youtube::fetch_download_bytes(&a, &yt_id, &artist, &title, dur)
+            .await?
+            .0
     } else {
         fetch_download_bytes(&src.url).await?
     };

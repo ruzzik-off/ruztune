@@ -1297,6 +1297,7 @@ fn track_source_key(t: &Value) -> &'static str {
         "yandex" => "yandex",
         "spotify" => "spotify",
         "soundcloud" => "soundcloud",
+        "youtube" => "youtube",
         _ => {
             let id = t["id"].as_str().unwrap_or("");
             if id.starts_with("vk_") {
@@ -1307,6 +1308,8 @@ fn track_source_key(t: &Value) -> &'static str {
                 "spotify"
             } else if id.starts_with("sc_") {
                 "soundcloud"
+            } else if id.starts_with("yt_") {
+                "youtube"
             } else {
                 "local"
             }
@@ -1369,6 +1372,7 @@ fn sources_label(sources: &[&str]) -> String {
             "yandex" => Some("ЯНДЕКС"),
             "spotify" => Some("SPOTIFY"),
             "soundcloud" => Some("SOUNDCLOUD"),
+            "youtube" => Some("YOUTUBE"),
             _ => None,
         })
         .collect();
@@ -1388,19 +1392,23 @@ pub async fn discover(State(a): State<Shared>, Json(r): Json<DiscoverReq>) -> Ap
     let forbidden_gids = discover_forbidden_genres(&r.id);
     let click_seq = DISCOVER_COUNTER.fetch_add(1, Ordering::Relaxed);
 
-    let (has_vk, has_ym, has_sc, has_sp) = (
+    let (has_vk, has_ym, has_sc, has_sp, has_yt) = (
         !key.is_empty(),
         providers::yandex::is_connected(&a).await,
         providers::soundcloud::is_connected(&a).await,
         providers::spotify::is_connected(&a).await,
+        providers::youtube::is_connected(&a).await,
     );
-    let use_sc_public = !has_vk && !has_ym && !has_sc && !has_sp;
+    let use_sc_public = !has_vk && !has_ym && !has_sc && !has_sp && !has_yt;
     let mut active_sources: Vec<&'static str> = Vec::new();
     if has_vk {
         active_sources.push("vk");
     }
     if has_ym {
         active_sources.push("yandex");
+    }
+    if has_yt {
+        active_sources.push("youtube");
     }
     if has_sp {
         active_sources.push("spotify");
@@ -1426,7 +1434,7 @@ pub async fn discover(State(a): State<Shared>, Json(r): Json<DiscoverReq>) -> Ap
     let seed_step = (nonce as usize).wrapping_add(click_seq as usize);
 
     // Fetch ALL active platforms in parallel!
-    let (vk_out, ym_out, sc_out, sp_out) = tokio::join!(
+    let (vk_out, ym_out, sc_out, sp_out, yt_out) = tokio::join!(
         async {
             if !has_vk {
                 return (vec![], vec![], vec![], vec![]);
@@ -1567,6 +1575,15 @@ pub async fn discover(State(a): State<Shared>, Json(r): Json<DiscoverReq>) -> Ap
                 providers::spotify::discover_internal(&a, &r.kind, &r.id, &r.query, seed_step),
                 providers::spotify::library_cached(&a)
             )
+        },
+        async {
+            if !has_yt {
+                return (vec![], vec![]);
+            }
+            tokio::join!(
+                providers::youtube::discover_internal(&a, &r.kind, &r.id, &r.query, seed_step),
+                providers::youtube::library_cached(&a)
+            )
         }
     );
 
@@ -1574,6 +1591,7 @@ pub async fn discover(State(a): State<Shared>, Json(r): Json<DiscoverReq>) -> Ap
     let (ym_tracks, ym_lib) = ym_out;
     let (sc_tracks, sc_lib) = sc_out;
     let (sp_tracks, sp_lib) = sp_out;
+    let (yt_tracks, yt_lib) = yt_out;
 
     // Exclude tracks already saved in ANY connected service library!
     let mut lib_ids: HashSet<Value> = HashSet::new();
@@ -1583,6 +1601,7 @@ pub async fn discover(State(a): State<Shared>, Json(r): Json<DiscoverReq>) -> Ap
         .chain(ym_lib.iter())
         .chain(sc_lib.iter())
         .chain(sp_lib.iter())
+        .chain(yt_lib.iter())
     {
         lib_ids.insert(t["id"].clone());
         let k = norm_key(t);
@@ -1657,9 +1676,10 @@ pub async fn discover(State(a): State<Shared>, Json(r): Json<DiscoverReq>) -> Ap
         }
     }
 
-    // 2. Yandex Music, Spotify & SoundCloud native genre/mood/similar discoveries
+    // 2. Yandex Music, YouTube Music, Spotify & SoundCloud native genre/mood/similar discoveries
     for t in ym_tracks
         .into_iter()
+        .chain(yt_tracks.into_iter())
         .chain(sp_tracks.into_iter())
         .chain(sc_tracks.into_iter())
     {
@@ -1767,11 +1787,12 @@ pub async fn mixes(State(a): State<Shared>, Json(r): Json<Mix>) -> Api {
         .await?;
     let nonce = hist["seedNonce"].as_u64().unwrap_or(0) as usize;
 
-    let (has_vk, has_ym, has_sc, has_sp) = (
+    let (has_vk, has_ym, has_sc, has_sp, has_yt) = (
         !key.is_empty(),
         providers::yandex::is_connected(&a).await,
         providers::soundcloud::is_connected(&a).await,
         providers::spotify::is_connected(&a).await,
+        providers::youtube::is_connected(&a).await,
     );
     let mut active_sources: Vec<&'static str> = Vec::new();
     if has_vk {
@@ -1779,6 +1800,9 @@ pub async fn mixes(State(a): State<Shared>, Json(r): Json<Mix>) -> Api {
     }
     if has_ym {
         active_sources.push("yandex");
+    }
+    if has_yt {
+        active_sources.push("youtube");
     }
     if has_sp {
         active_sources.push("spotify");
@@ -1788,7 +1812,7 @@ pub async fn mixes(State(a): State<Shared>, Json(r): Json<Mix>) -> Api {
     }
 
     if !active_sources.is_empty() {
-        let (vk_res, ym_res, sc_res, sp_res) = tokio::join!(
+        let (vk_res, ym_res, sc_res, sp_res, yt_res) = tokio::join!(
             async {
                 if !has_vk {
                     return (vec![], vec![], vec![], vec![], vec![]);
@@ -1932,6 +1956,12 @@ pub async fn mixes(State(a): State<Shared>, Json(r): Json<Mix>) -> Api {
                     return (vec![], vec![], vec![]);
                 }
                 providers::spotify::mix_pools_internal(&a, nonce).await
+            },
+            async {
+                if !has_yt {
+                    return (vec![], vec![], vec![]);
+                }
+                providers::youtube::mix_pools_internal(&a, nonce).await
             }
         );
 
@@ -1939,24 +1969,29 @@ pub async fn mixes(State(a): State<Shared>, Json(r): Json<Mix>) -> Api {
         let (ym_r, ym_l, ym_p, ym_s, ym_m) = ym_res;
         let (sc_r, sc_l, sc_p) = sc_res;
         let (sp_r, sp_l, sp_p) = sp_res;
+        let (yt_r, yt_l, yt_p) = yt_res;
 
         recs.extend(vk_r);
         recs.extend(ym_r);
+        recs.extend(yt_r.clone());
         recs.extend(sp_r.clone());
         recs.extend(sc_r.clone());
 
         user_lib.extend(vk_l);
         user_lib.extend(ym_l);
+        user_lib.extend(yt_l);
         user_lib.extend(sp_l);
         user_lib.extend(sc_l);
 
         popular.extend(vk_p);
         popular.extend(ym_p);
+        popular.extend(yt_p);
         popular.extend(sp_p);
         popular.extend(sc_p);
 
         similar.extend(vk_s);
         similar.extend(ym_s);
+        similar.extend(yt_r);
         similar.extend(sp_r);
         similar.extend(sc_r);
 

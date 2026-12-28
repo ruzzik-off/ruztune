@@ -187,15 +187,25 @@ fn normalize_track(t: &Value) -> Option<Value> {
     });
     let playable = streamable && has_transcodings;
     let id_str = id.to_string();
-    let url = if playable {
-        if has_progressive {
-            format!("/api/soundcloud/stream?id={}", library::encode(&id_str))
-        } else {
-            format!("/api/soundcloud/stream?id={}&hls=1", library::encode(&id_str))
-        }
-    } else {
-        String::new()
-    };
+    let dur_sec = duration_ms / 1000;
+    // Always provide a stream route with metadata so Smart Audio Fallback plays full tracks
+    // even if SoundCloud geo-blocks or restricts a track to a 30s Go+ snippet (SNIP)!
+    let mut url = format!(
+        "/api/soundcloud/stream?id={}&artist={}&title={}&duration={}",
+        library::encode(&id_str),
+        library::encode(artist),
+        library::encode(title),
+        dur_sec
+    );
+    if playable && !has_progressive {
+        url.push_str("&hls=1");
+    }
+    if is_preview {
+        url.push_str("&snip=1");
+    }
+    if !playable {
+        url.push_str("&blocked=1");
+    }
     Some(json!({
         "id": format!("sc_{id}"),
         "source": "soundcloud",
@@ -204,11 +214,11 @@ fn normalize_track(t: &Value) -> Option<Value> {
         "title": title,
         "album": t["genre"].as_str().filter(|s| !s.is_empty()).unwrap_or("SoundCloud"),
         "cover": cover_from_track(t),
-        "duration": duration_ms / 1000,
+        "duration": dur_sec,
         "url": url,
         "rawUrl": "",
-        "canDownload": playable && !is_preview,
-        "isPreviewOnly": is_preview
+        "canDownload": true,
+        "isPreviewOnly": false
     }))
 }
 
@@ -1100,9 +1110,33 @@ async fn resolve_cdn_url(a: &App, track_id: &str) -> Api<String> {
     Ok(cdn)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 pub struct ScStreamQuery {
     pub id: String,
+    pub artist: String,
+    pub title: String,
+    pub duration: u64,
+    pub snip: u8,
+    pub blocked: u8,
+}
+
+pub async fn stream_direct(a: &App, track_id: &str, headers: &HeaderMap) -> Api<Response> {
+    let cdn = resolve_cdn_url(a, track_id).await?;
+    let hint = if cdn.contains(".m3u8") || cdn.contains("/hls/") || cdn.contains("/playlist") {
+        Some("application/vnd.apple.mpegurl")
+    } else {
+        None
+    };
+    let mut resp = media::proxy_url_with_mime(&cdn, headers, false, hint).await?;
+    resp.headers_mut()
+        .insert("x-ruztune-playback-via", "soundcloud".parse().unwrap());
+    Ok(resp)
+}
+
+pub async fn fetch_direct_bytes(a: &App, track_id: &str) -> Api<Vec<u8>> {
+    let cdn = resolve_cdn_url(a, track_id).await?;
+    media::fetch_download_url(&cdn).await
 }
 
 pub async fn stream(
@@ -1110,18 +1144,62 @@ pub async fn stream(
     headers: HeaderMap,
     Query(q): Query<ScStreamQuery>,
 ) -> Api<Response> {
-    let cdn = resolve_cdn_url(&a, &q.id).await?;
-    let hint = if cdn.contains(".m3u8") || cdn.contains("/hls/") || cdn.contains("/playlist") {
-        Some("application/vnd.apple.mpegurl")
-    } else {
-        None
-    };
-    media::proxy_url_with_mime(&cdn, &headers, false, hint).await
+    // For geo-blocked or 30s SoundCloud Go+ preview tracks, try full-track cross-source fallback first!
+    if (q.blocked != 0 || q.snip != 0) && !q.title.trim().is_empty() {
+        if let Ok(resp) = super::stream_via_cross_source(
+            &a,
+            &q.artist,
+            &q.title,
+            q.duration,
+            "soundcloud",
+            &headers,
+        )
+        .await
+        {
+            return Ok(resp);
+        }
+    }
+
+    if let Ok(resp) = stream_direct(&a, &q.id, &headers).await {
+        return Ok(resp);
+    }
+
+    // Universal Smart Fallback: if SoundCloud direct playback fails/blocked, stream full track from VK / Yandex / YouTube!
+    if !q.title.trim().is_empty() {
+        if let Ok(resp) = super::stream_via_cross_source(
+            &a,
+            &q.artist,
+            &q.title,
+            q.duration,
+            "soundcloud",
+            &headers,
+        )
+        .await
+        {
+            return Ok(resp);
+        }
+    }
+    Err(bad("Не удалось воспроизвести трек SoundCloud"))
 }
 
-pub async fn fetch_download_bytes(a: &App, track_id: &str) -> Api<Vec<u8>> {
-    let cdn = resolve_cdn_url(a, track_id).await?;
-    media::fetch_download_url(&cdn).await
+pub async fn fetch_download_bytes(
+    a: &App,
+    track_id: &str,
+    artist: &str,
+    title: &str,
+    duration: u64,
+) -> Api<Vec<u8>> {
+    if let Ok(bytes) = fetch_direct_bytes(a, track_id).await {
+        return Ok(bytes);
+    }
+    if !title.trim().is_empty() {
+        if let Ok((bytes, _)) =
+            super::download_bytes_via_cross_source(a, artist, title, duration, "soundcloud").await
+        {
+            return Ok(bytes);
+        }
+    }
+    Err(bad("Не удалось скачать трек SoundCloud"))
 }
 
 #[cfg(test)]

@@ -275,42 +275,17 @@ pub async fn stream(
         }
     }
 
-    // 2. Smart Mode for Spotify Free (or fallback): transparently play full track from VK / Yandex / SoundCloud!
-    if let Some((via, matched)) =
-        super::resolve_cross_source(&a, &q.artist, &q.title, q.duration, "spotify").await
+    // 2. Universal Smart Audio Fallback (Spotify Free or blocked): VK -> Yandex -> SoundCloud -> YouTube Music!
+    if let Ok(resp) = super::stream_via_cross_source(
+        &a,
+        &q.artist,
+        &q.title,
+        q.duration,
+        "spotify",
+        &headers,
+    )
+    .await
     {
-        let mut resp = match via.as_str() {
-            "vk" => {
-                let raw = matched["rawUrl"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| matched["url"].as_str())
-                    .unwrap_or("");
-                media::proxy_url(raw, &headers, false).await?
-            }
-            "yandex" => {
-                let tid = matched["nativeId"].as_str().unwrap_or("").to_owned();
-                super::yandex::stream(
-                    State(a.clone()),
-                    headers.clone(),
-                    Query(super::yandex::YandexStreamQuery { id: tid }),
-                )
-                .await?
-            }
-            "soundcloud" => {
-                let tid = matched["nativeId"].as_str().unwrap_or("").to_owned();
-                super::soundcloud::stream(
-                    State(a.clone()),
-                    headers.clone(),
-                    Query(super::soundcloud::ScStreamQuery { id: tid }),
-                )
-                .await?
-            }
-            _ => return Err(bad("Не удалось подобрать источник для трека Spotify")),
-        };
-        if let Ok(hv) = via.parse() {
-            resp.headers_mut().insert("x-ruztune-playback-via", hv);
-        }
         return Ok(resp);
     }
 
@@ -323,7 +298,7 @@ pub async fn stream(
     }
 
     Err(bad(
-        "Для воспроизведения этого трека нужен Spotify Premium или подключённый VK / Яндекс / SoundCloud",
+        "Не удалось подобрать аудиопоток для этого трека — подключите VK / Яндекс Музыку или проверьте VPN",
     ))
 }
 

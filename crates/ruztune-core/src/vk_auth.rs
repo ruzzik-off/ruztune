@@ -17,13 +17,15 @@ pub const LEGACY_UA: &str =
     "KateMobileAndroid/56 lite-460 (Android 4.4.2; SDK 19; x86; unknown Android SDK built for x86; en)";
 const AUTH_API_V: &str = "5.199";
 const QR_API_V: &str = "5.126";
-const MAX_QR_LIFETIME: u64 = 300;
+const MAX_QR_LIFETIME: u64 = 360;
+const MIN_QR_LIFETIME: u64 = 240;
 const MAX_TOKEN_LEN: usize = 4096;
 
 #[derive(Clone)]
 pub struct QrSession {
     pub anonymous_token: String,
     pub auth_hash: String,
+    pub auth_url: String,
     pub expires_at: Instant,
 }
 
@@ -74,6 +76,9 @@ pub fn valid_auth_url(value: &str) -> bool {
                         | "accounts.spotify.com"
                         | "soundcloud.com"
                         | "secure.soundcloud.com"
+                        | "music.youtube.com"
+                        | "youtube.com"
+                        | "accounts.google.com"
                         | "ruzzik-off.github.io"
                         | "github.com"
                 )
@@ -87,15 +92,18 @@ fn now_unix() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn qr_lifetime(expires: u64, now: u64) -> Option<u64> {
+fn qr_lifetime(expires: u64, now: u64) -> u64 {
+    // VK's `expires_in` is a Unix timestamp relative to VK's server clock.
+    // Never let local device clock skew expire a valid QR code early:
+    // keep a generous local floor (MIN_QR_LIFETIME) and trust VK's `status == 4` response.
     let secs = if expires > now {
         expires - now
     } else if expires <= MAX_QR_LIFETIME {
         expires
     } else {
-        0
+        MIN_QR_LIFETIME
     };
-    (secs > 0).then_some(secs.min(MAX_QR_LIFETIME))
+    secs.clamp(MIN_QR_LIFETIME, MAX_QR_LIFETIME)
 }
 
 pub fn normalize_code(raw: &str, min_len: usize, max_len: usize) -> Option<String> {
@@ -308,12 +316,13 @@ pub async fn qr_start(State(a): State<Shared>) -> Api {
         .filter(|h| !h.is_empty() && h.len() <= 512)
         .ok_or_else(|| bad("VK не вернул идентификатор QR-сессии"))?
         .to_owned();
-    let expires_raw = qr["expires_in"].as_u64().unwrap_or(180);
-    let expires_in = qr_lifetime(expires_raw, now_unix()).unwrap_or(180);
+    let expires_raw = qr["expires_in"].as_u64().unwrap_or(MIN_QR_LIFETIME);
+    let expires_in = qr_lifetime(expires_raw, now_unix());
 
     *a.qr_auth.lock().await = Some(QrSession {
         anonymous_token,
         auth_hash,
+        auth_url: auth_url.clone(),
         expires_at: Instant::now() + Duration::from_secs(expires_in),
     });
 
@@ -322,6 +331,21 @@ pub async fn qr_start(State(a): State<Shared>) -> Api {
         "authUrl": auth_url,
         "expiresIn": expires_in
     })))
+}
+
+pub async fn qr_open_window(State(a): State<Shared>) -> Api {
+    let url = {
+        a.qr_auth
+            .lock()
+            .await
+            .as_ref()
+            .map(|s| s.auth_url.clone())
+    };
+    let Some(auth_url) = url.filter(|u| valid_vk_url(u)) else {
+        return Err(bad("Сначала обновите QR-код ВКонтакте"));
+    };
+    a.bridge.open_provider_login("vk-qr", &auth_url);
+    Ok(Json(json!({ "ok": true, "authUrl": auth_url })))
 }
 
 pub async fn qr_poll(State(a): State<Shared>) -> Api {
@@ -392,6 +416,7 @@ pub async fn qr_poll(State(a): State<Shared>) -> Api {
                 .ok_or_else(|| bad("VK подтвердил вход, но не выдал токен сессии"))?
                 .to_owned();
             let has_exchange = save_mobile_session(&a, &access_token, user_id).await;
+            a.bridge.close_provider_login("vk-qr");
             Ok(Json(json!({
                 "status": "authorized",
                 "token": access_token,
@@ -483,6 +508,7 @@ pub async fn qr_submit_code(State(a): State<Shared>, Json(req): Json<QrCodeInput
                             ) {
                                 let has_exchange =
                                     save_mobile_session(&a, &access_token, user_id).await;
+                                a.bridge.close_provider_login("vk-qr");
                                 return Ok(Json(json!({
                                     "status": "authorized",
                                     "token": access_token,
@@ -531,6 +557,7 @@ pub async fn qr_submit_code(State(a): State<Shared>, Json(req): Json<QrCodeInput
 
 pub async fn qr_cancel(State(a): State<Shared>) -> Api {
     *a.qr_auth.lock().await = None;
+    a.bridge.close_provider_login("vk-qr");
     Ok(ok())
 }
 
@@ -773,6 +800,11 @@ mod tests {
         assert_eq!(normalize_code("12-34-56", 4, 8).as_deref(), Some("123456"));
         assert!(normalize_code("123", 4, 8).is_none());
         assert!(normalize_code("12ab56", 4, 8).is_none());
+
+        // Clock skew ahead of VK server must NEVER expire a fresh QR in 1 second!
+        assert_eq!(qr_lifetime(1_798_473_930, 1_798_473_929), MIN_QR_LIFETIME);
+        assert_eq!(qr_lifetime(1_798_473_900, 1_798_473_929), MIN_QR_LIFETIME);
+        assert_eq!(qr_lifetime(1_798_474_229, 1_798_473_929), 300);
     }
 
     #[test]

@@ -107,7 +107,7 @@ pub async fn page(State(a): State<Shared>, Json(req): Json<ArtistPageReq>) -> Ap
         return Err(bad("Укажите имя исполнителя"));
     }
 
-    let (has_vk, has_ym, has_sp, has_sc) = {
+    let (has_vk, has_ym, has_sp, has_sc, has_yt) = {
         let s = a.state.lock().await;
         (
             !s["vkToken"].as_str().unwrap_or("").is_empty(),
@@ -127,6 +127,10 @@ pub async fn page(State(a): State<Shared>, Json(req): Json<ArtistPageReq>) -> Ap
                 .as_str()
                 .unwrap_or("")
                 .is_empty(),
+            !s["providers"]["youtube"]["sapisid"]
+                .as_str()
+                .unwrap_or("")
+                .is_empty(),
         )
     };
 
@@ -135,14 +139,16 @@ pub async fn page(State(a): State<Shared>, Json(req): Json<ArtistPageReq>) -> Ap
     let check_sc = has_sc
         || pref == "soundcloud"
         || explicit_src == "soundcloud"
-        || (!has_vk && !has_ym && !has_sp);
+        || (!has_vk && !has_ym && !has_sp && !has_yt);
+    let check_yt = has_yt || pref == "youtube" || explicit_src == "youtube";
 
     let mask = format!(
-        "{}{}{}{}",
+        "{}{}{}{}{}",
         u8::from(has_vk),
         u8::from(has_ym),
         u8::from(has_sp),
-        u8::from(check_sc)
+        u8::from(check_sc),
+        u8::from(check_yt)
     );
     let cache_key = format!("{}|{}", providers::normalize_text(name), mask);
 
@@ -181,6 +187,11 @@ pub async fn page(State(a): State<Shared>, Json(req): Json<ArtistPageReq>) -> Ap
             ""
         };
         let known_sc = if explicit_src == "soundcloud" || pref == "soundcloud" {
+            req.artist_id.trim()
+        } else {
+            ""
+        };
+        let known_yt = if explicit_src == "youtube" || pref == "youtube" {
             req.artist_id.trim()
         } else {
             ""
@@ -239,7 +250,22 @@ pub async fn page(State(a): State<Shared>, Json(req): Json<ArtistPageReq>) -> Ap
             }
         };
 
-        let (vk_page, ym_page, sp_page, sc_page) = tokio::join!(vk_fut, ym_fut, sp_fut, sc_fut);
+        let yt_fut = async {
+            if check_yt {
+                tokio::time::timeout(
+                    Duration::from_secs(9),
+                    providers::youtube::fetch_artist_page(&a, name, known_yt),
+                )
+                .await
+                .ok()
+                .flatten()
+            } else {
+                None
+            }
+        };
+
+        let (vk_page, ym_page, sp_page, sc_page, yt_page) =
+            tokio::join!(vk_fut, ym_fut, sp_fut, sc_fut, yt_fut);
         if let Some(p) = vk_page {
             pages_map.insert("vk".into(), p);
         }
@@ -252,6 +278,9 @@ pub async fn page(State(a): State<Shared>, Json(req): Json<ArtistPageReq>) -> Ap
         if let Some(p) = sc_page {
             pages_map.insert("soundcloud".into(), p);
         }
+        if let Some(p) = yt_page {
+            pages_map.insert("youtube".into(), p);
+        }
 
         if !pages_map.is_empty() && req.artist_id.trim().is_empty() {
             if let Ok(mut guard) = page_cache().lock() {
@@ -263,7 +292,7 @@ pub async fn page(State(a): State<Shared>, Json(req): Json<ArtistPageReq>) -> Ap
         }
     }
 
-    let order = ["yandex", "vk", "spotify", "soundcloud"];
+    let order = ["yandex", "vk", "youtube", "spotify", "soundcloud"];
     let mut available_sources: Vec<String> = Vec::new();
     if !pref.is_empty() && pages_map.contains_key(&pref) {
         available_sources.push(pref.clone());
@@ -324,6 +353,7 @@ pub async fn release_tracks(State(a): State<Shared>, Json(req): Json<ArtistRelea
         "yandex" => providers::yandex::fetch_release_tracks(&a, &req.release_id).await?,
         "spotify" => providers::spotify::fetch_release_tracks(&a, &req.release_id).await?,
         "soundcloud" => providers::soundcloud::fetch_release_tracks(&a, &req.release_id).await?,
+        "youtube" => providers::youtube::fetch_release_tracks(&a, &req.release_id).await?,
         "vk" => {
             vk::fetch_release_tracks(
                 &a,
@@ -367,7 +397,7 @@ async fn resolve_one_avatar(a: &App, name: &str, pref: &str, flags: (bool, bool,
     if !pref.is_empty() {
         order.push(pref);
     }
-    for s in ["yandex", "spotify", "vk", "soundcloud"] {
+    for s in ["yandex", "spotify", "vk", "youtube", "soundcloud"] {
         if !order.contains(&s) {
             order.push(s);
         }
@@ -392,6 +422,13 @@ async fn resolve_one_avatar(a: &App, name: &str, pref: &str, flags: (bool, bool,
             "vk" if has_vk => tokio::time::timeout(
                 Duration::from_secs(4),
                 vk::fetch_artist_avatar(a, name),
+            )
+            .await
+            .ok()
+            .flatten(),
+            "youtube" => tokio::time::timeout(
+                Duration::from_secs(4),
+                providers::youtube::fetch_artist_avatar(a, name),
             )
             .await
             .ok()

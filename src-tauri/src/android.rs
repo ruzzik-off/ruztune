@@ -95,6 +95,16 @@ impl PlatformBridge for Android {
         );
     }
 
+    fn close_provider_login(&self, provider: &str) {
+        self.dispatch(
+            serde_json::json!({
+                "type": "provider-login-close",
+                "provider": provider
+            })
+            .to_string(),
+        );
+    }
+
     fn clear_provider_session(&self, provider: &str) {
         self.dispatch(
             serde_json::json!({

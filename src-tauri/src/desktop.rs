@@ -1,10 +1,12 @@
 use super::*;
 use tauri::{AppHandle, WebviewWindow};
 use url::Url;
+
 #[cfg(target_os = "windows")]
 mod win_native {
     use super::*;
     use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
     use std::time::{Duration, Instant};
 
     #[link(name = "user32")]
@@ -20,6 +22,41 @@ mod win_native {
             pv_attribute: *const c_void,
             cb_attribute: u32,
         ) -> i32;
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    /// Opens an HTTPS URL in the default Windows browser via ShellExecuteW (preserves `&` query params unlike `cmd /C start`).
+    pub fn open_url(url: &str) -> bool {
+        let op: Vec<u16> = std::ffi::OsStr::new("open")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let file: Vec<u16> = std::ffi::OsStr::new(url)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1, // SW_SHOWNORMAL
+            )
+        };
+        rc > 32
     }
 
     /// Removes the Windows 11 1px rectangular DWM border from the transparent HUD window.
@@ -71,15 +108,21 @@ pub struct Desktop {
     pub states: tokio::sync::watch::Sender<ruztune_core::PlayerState>,
     settings: std::sync::Mutex<serde_json::Value>,
 }
+
 const LOGIN: &str = "https://oauth.vk.com/authorize?client_id=6463690&display=page&redirect_uri=https://oauth.vk.com/blank.html&scope=audio,offline&response_type=token&revoke=1&v=5.131";
+
 fn captured(url: &Url) -> Option<String> {
-    if url.origin().ascii_serialization() != "https://oauth.vk.com" || url.path() != "/blank.html" {
+    let origin = url.origin().ascii_serialization();
+    if (origin != "https://oauth.vk.com" && origin != "https://oauth.vk.ru")
+        || url.path() != "/blank.html"
+    {
         return None;
     }
     url::form_urlencoded::parse(url.fragment()?.as_bytes())
         .find(|(k, v)| k == "access_token" && !v.is_empty())
         .map(|(_, v)| v.into_owned())
 }
+
 fn captured_yandex(url: &Url) -> Option<String> {
     if url.scheme() != "https" {
         return None;
@@ -95,11 +138,19 @@ fn captured_yandex(url: &Url) -> Option<String> {
         .find(|(k, v)| k == "access_token" && !v.is_empty())
         .map(|(_, v)| v.into_owned())
 }
+
+fn is_spotify_loopback(url: &Url) -> bool {
+    url.scheme() == "http"
+        && matches!(url.host_str(), Some("127.0.0.1" | "localhost"))
+        && url.path() == "/login"
+}
+
 fn dispatch(main: &WebviewWindow, name: &str, detail: serde_json::Value) {
     let _ = main.eval(format!(
         "window.dispatchEvent(new CustomEvent('ruztune-{name}',{{detail:{detail}}}))"
     ));
 }
+
 impl Desktop {
     pub fn new(app: AppHandle) -> Self {
         Self {
@@ -114,6 +165,39 @@ impl Desktop {
         #[cfg(target_os = "windows")]
         win_native::spawn_hj_watcher(self.clone());
     }
+
+    fn position_side_login(&self, win: &WebviewWindow) {
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("WAYLAND_DISPLAY").is_some()
+            && std::env::var("GDK_BACKEND").as_deref() != Ok("x11")
+        {
+            return;
+        }
+        let Some(main) = self.app.get_webview_window("main") else {
+            return;
+        };
+        let (Ok(Some(mon)), Ok(mpos), Ok(msize)) = (
+            main.current_monitor(),
+            main.outer_position(),
+            main.outer_size(),
+        ) else {
+            return;
+        };
+        let area = mon.work_area();
+        let w = (520.0 * mon.scale_factor()) as i32;
+        let h = (720.0 * mon.scale_factor()) as i32;
+        let right_edge = mpos.x + msize.width as i32;
+        let area_right = area.position.x + area.size.width as i32;
+        let x = if right_edge + w + 12 <= area_right {
+            right_edge + 12
+        } else {
+            (area_right - w - 24).max(area.position.x + 24)
+        };
+        let y = (area.position.y + ((area.size.height as i32 - h).max(0) / 2))
+            .max(area.position.y + 16);
+        let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
+    }
+
     fn layout(&self, window: &WebviewWindow) -> tauri::Result<()> {
         let settings = self.settings.lock().unwrap().clone();
         let compact = settings["overlaySize"] == "compact";
@@ -187,6 +271,7 @@ impl Desktop {
         Ok(())
     }
 }
+
 impl PlatformBridge for Desktop {
     #[cfg(target_os = "linux")]
     fn on_player_sync(&self, state: ruztune_core::PlayerState) {
@@ -246,19 +331,26 @@ impl PlatformBridge for Desktop {
             return false;
         }
         #[cfg(target_os = "windows")]
-        let res = std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn();
+        {
+            return win_native::open_url(url);
+        }
         #[cfg(target_os = "macos")]
-        let res = std::process::Command::new("open").arg(url).spawn();
+        {
+            return std::process::Command::new("open").arg(url).spawn().is_ok();
+        }
         #[cfg(target_os = "linux")]
-        let res = std::process::Command::new("xdg-open").arg(url).spawn();
-        res.is_ok()
+        {
+            return std::process::Command::new("xdg-open").arg(url).spawn().is_ok();
+        }
+        #[allow(unreachable_code)]
+        false
     }
     fn clear_vk_session(&self) {
-        if let Some(w) = self.app.get_webview_window("vk-login") {
-            let _ = w.clear_all_browsing_data();
-            let _ = w.destroy();
+        for lbl in ["vk-login", "provider-login-vk-qr"] {
+            if let Some(w) = self.app.get_webview_window(lbl) {
+                let _ = w.clear_all_browsing_data();
+                let _ = w.destroy();
+            }
         }
     }
     fn clear_provider_session(&self, provider: &str) {
@@ -268,6 +360,16 @@ impl PlatformBridge for Desktop {
             let _ = w.destroy();
         }
     }
+    fn close_provider_login(&self, provider: &str) {
+        let label = format!("provider-login-{provider}");
+        let app = self.app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            if let Some(w) = app.get_webview_window(&label) {
+                let _ = w.destroy();
+            }
+        });
+    }
     fn open_provider_login(&self, provider: &str, url: &str) {
         let Ok(parsed) = Url::parse(url) else {
             return;
@@ -275,83 +377,192 @@ impl PlatformBridge for Desktop {
         if parsed.scheme() != "https" {
             return;
         }
-        // Spotify PKCE uses system browser -> http://127.0.0.1:<port>/login loopback callback
-        // so Google/Apple SSO inside Spotify never hits embedded-WebView restrictions.
-        if provider == "spotify" {
-            let _ = self.open_external_url(url);
-            return;
-        }
         let label = format!("provider-login-{provider}");
+        // For Spotify / VK QR, always refresh the existing window with the fresh PKCE/QR URL!
         if let Some(w) = self.app.get_webview_window(&label) {
+            if matches!(provider, "spotify" | "vk-qr") {
+                let _ = w.navigate(parsed);
+            }
             let _ = w.show();
             let _ = w.unminimize();
             let _ = w.set_focus();
             return;
         }
         let title = match provider {
-            "yandex" => "Яндекс ID",
-            "soundcloud" => "SoundCloud",
+            "vk-qr" => "Вход в VK ID",
+            "yandex" => "Вход в Яндекс ID",
+            "spotify" => "Вход в Spotify",
+            "soundcloud" => "Вход в SoundCloud",
+            "youtube" => "Вход в YouTube Music",
             _ => "Вход",
         };
         let app = self.app.clone();
         let prov = provider.to_owned();
         let lbl = label.clone();
-        let builder = WebviewWindowBuilder::new(&self.app, &label, WebviewUrl::External(parsed))
-            .incognito(true)
-            .title(title)
-            .inner_size(510., 710.)
-            .on_navigation(move |nav_url| {
-                if prov == "yandex" {
-                    if let Some(token) = captured_yandex(nav_url) {
-                        if let Some(main) = app.get_webview_window("main") {
-                            dispatch(
-                                &main,
-                                "provider-auth",
-                                serde_json::json!({"provider": "yandex", "token": token}),
-                            );
-                        }
-                        let handle = app.clone();
-                        let close_lbl = lbl.clone();
-                        tauri::async_runtime::spawn(async move {
-                            if let Some(w) = handle.get_webview_window(&close_lbl) {
-                                let _ = w.destroy();
+
+        let mut builder =
+            WebviewWindowBuilder::new(&self.app, &label, WebviewUrl::External(parsed))
+                .incognito(true)
+                .title(title)
+                .inner_size(520., 720.)
+                .on_navigation(move |nav_url| {
+                    if prov == "yandex" {
+                        if let Some(token) = captured_yandex(nav_url) {
+                            if let Some(main) = app.get_webview_window("main") {
+                                dispatch(
+                                    &main,
+                                    "provider-auth",
+                                    serde_json::json!({"provider": "yandex", "token": token}),
+                                );
                             }
-                        });
-                        return false;
+                            let handle = app.clone();
+                            let close_lbl = lbl.clone();
+                            tauri::async_runtime::spawn(async move {
+                                if let Some(w) = handle.get_webview_window(&close_lbl) {
+                                    let _ = w.destroy();
+                                }
+                            });
+                            return false;
+                        }
                     }
-                }
-                nav_url.scheme() == "https"
-            });
-        if builder.build().is_ok() && provider == "soundcloud" {
-            // Read cookies from a dedicated thread (never inside on_navigation) to avoid WebView2 deadlock on Windows.
+                    if prov == "spotify" && is_spotify_loopback(nav_url) {
+                        return true;
+                    }
+                    nav_url.scheme() == "https"
+                });
+
+        // Clean modern desktop browser UA for YouTube Music / Google Sign-In on non-Windows platforms
+        #[cfg(not(target_os = "windows"))]
+        if matches!(provider, "youtube" | "spotify") {
+            builder = builder.user_agent(
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+            );
+        }
+
+        let Ok(win) = builder.build() else {
+            return;
+        };
+        self.position_side_login(&win);
+
+        if provider == "soundcloud" {
+            // Read cookies from a dedicated thread (never inside on_navigation) to avoid WebView2 deadlock.
             let poll_app = self.app.clone();
             let poll_lbl = label;
             std::thread::spawn(move || {
-                let sc_url = Url::parse("https://soundcloud.com").unwrap();
-                for _ in 0..600 {
+                let urls = [
+                    Url::parse("https://soundcloud.com").unwrap(),
+                    Url::parse("https://secure.soundcloud.com").unwrap(),
+                    Url::parse("https://m.soundcloud.com").unwrap(),
+                ];
+                for _ in 0..720 {
                     std::thread::sleep(std::time::Duration::from_millis(500));
                     let Some(win) = poll_app.get_webview_window(&poll_lbl) else {
                         break;
                     };
-                    let cookies_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        win.cookies_for_url(sc_url.clone())
-                    }));
-                    if let Ok(Ok(cookies)) = cookies_res {
-                        if let Some(tok) = cookies
+                    let mut found_tok: Option<String> = None;
+                    if let Ok(Ok(all_cookies)) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| win.cookies()))
+                    {
+                        found_tok = all_cookies
                             .into_iter()
                             .find(|c| c.name() == "oauth_token" && !c.value().trim().is_empty())
-                            .map(|c| c.value().trim().to_owned())
-                        {
-                            if let Some(main) = poll_app.get_webview_window("main") {
-                                dispatch(
-                                    &main,
-                                    "provider-auth",
-                                    serde_json::json!({"provider": "soundcloud", "token": tok}),
-                                );
+                            .map(|c| c.value().trim().to_owned());
+                    }
+                    if found_tok.is_none() {
+                        for u in &urls {
+                            if let Ok(Ok(cookies)) = std::panic::catch_unwind(
+                                std::panic::AssertUnwindSafe(|| win.cookies_for_url(u.clone())),
+                            ) {
+                                if let Some(tok) = cookies
+                                    .into_iter()
+                                    .find(|c| {
+                                        c.name() == "oauth_token" && !c.value().trim().is_empty()
+                                    })
+                                    .map(|c| c.value().trim().to_owned())
+                                {
+                                    found_tok = Some(tok);
+                                    break;
+                                }
                             }
-                            let _ = win.destroy();
-                            break;
                         }
+                    }
+                    if let Some(tok) = found_tok {
+                        if let Some(main) = poll_app.get_webview_window("main") {
+                            dispatch(
+                                &main,
+                                "provider-auth",
+                                serde_json::json!({"provider": "soundcloud", "token": tok}),
+                            );
+                        }
+                        let _ = win.destroy();
+                        break;
+                    }
+                }
+            });
+        } else if provider == "youtube" {
+            let poll_app = self.app.clone();
+            let poll_lbl = label;
+            std::thread::spawn(move || {
+                let ytm_url = Url::parse("https://music.youtube.com/").unwrap();
+                for _ in 0..900 {
+                    std::thread::sleep(std::time::Duration::from_millis(600));
+                    let Some(win) = poll_app.get_webview_window(&poll_lbl) else {
+                        break;
+                    };
+                    let on_ytm = win
+                        .url()
+                        .ok()
+                        .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case("music.youtube.com")))
+                        .unwrap_or(false);
+                    if !on_ytm {
+                        continue;
+                    }
+                    let cookies = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        win.cookies_for_url(ytm_url.clone())
+                    }))
+                    .ok()
+                    .and_then(Result::ok)
+                    .or_else(|| {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| win.cookies()))
+                            .ok()
+                            .and_then(Result::ok)
+                    })
+                    .unwrap_or_default();
+
+                    let mut map = std::collections::BTreeMap::<String, String>::new();
+                    for c in cookies {
+                        let dom = c.domain().unwrap_or("");
+                        if dom.is_empty() || dom.ends_with("youtube.com") {
+                            if !c.value().trim().is_empty() {
+                                map.insert(c.name().to_owned(), c.value().to_owned());
+                            }
+                        }
+                    }
+                    let sapisid = map
+                        .get("__Secure-3PAPISID")
+                        .or_else(|| map.get("SAPISID"))
+                        .or_else(|| map.get("__Secure-1PAPISID"))
+                        .cloned();
+                    let has_sid = map.contains_key("__Secure-3PSID") || map.contains_key("SID");
+                    if let (Some(sap), true) = (sapisid, has_sid) {
+                        let cookie_hdr = map
+                            .into_iter()
+                            .map(|(k, v)| format!("{k}={v}"))
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        if let Some(main) = poll_app.get_webview_window("main") {
+                            dispatch(
+                                &main,
+                                "provider-auth",
+                                serde_json::json!({
+                                    "provider": "youtube",
+                                    "token": sap,
+                                    "cookie": cookie_hdr
+                                }),
+                            );
+                        }
+                        let _ = win.destroy();
+                        break;
                     }
                 }
             });
@@ -365,14 +576,14 @@ impl PlatformBridge for Desktop {
             return;
         }
         let app = self.app.clone();
-        let _ = WebviewWindowBuilder::new(
+        if let Ok(win) = WebviewWindowBuilder::new(
             &self.app,
             "vk-login",
             WebviewUrl::External(LOGIN.parse().unwrap()),
         )
         .incognito(true)
         .title("VK ID")
-        .inner_size(510., 710.)
+        .inner_size(520., 720.)
         .on_navigation(move |url| {
             if let Some(token) = captured(url) {
                 if let Some(main) = app.get_webview_window("main") {
@@ -388,12 +599,20 @@ impl PlatformBridge for Desktop {
             }
             url.scheme() == "https"
         })
-        .build();
+        .build()
+        {
+            self.position_side_login(&win);
+        }
     }
 }
+
 #[test]
 fn oauth_origin() {
-    for (domain, valid) in [("oauth.vk.com", true), ("oauth.vk.com.example", false)] {
+    for (domain, valid) in [
+        ("oauth.vk.com", true),
+        ("oauth.vk.ru", true),
+        ("oauth.vk.com.example", false),
+    ] {
         let url = Url::parse(&format!(
             "https://{domain}/blank.html#access_token=a%2Bb&expires_in=0"
         ))

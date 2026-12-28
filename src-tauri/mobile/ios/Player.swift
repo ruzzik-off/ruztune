@@ -1,5 +1,6 @@
 import UIKit
 import AVFoundation
+import CoreMedia
 import MediaPlayer
 import WebKit
 
@@ -42,15 +43,32 @@ public func openProviderLogin(_ providerPtr: UnsafePointer<CChar>, _ urlPtr: Uns
     let urlStr = String(cString: urlPtr)
     DispatchQueue.main.async {
         guard let url = URL(string: urlStr), url.scheme == "https" else { return }
-        if provider == "spotify" {
-            UIApplication.shared.open(url, options: [:], completionHandler: nil)
-            return
+        guard let view = Player.shared.view,
+              let root = view.window?.rootViewController else { return }
+        let presentNew = {
+            let vc = ProviderLogin(player: view, provider: provider, startUrl: url)
+            let nav = UINavigationController(rootViewController: vc)
+            nav.modalPresentationStyle = .pageSheet
+            root.present(nav, animated: true)
         }
+        if root.presentedViewController != nil {
+            root.dismiss(animated: false, completion: presentNew)
+        } else {
+            presentNew()
+        }
+    }
+}
+
+@_cdecl("ruztune_close_provider_login")
+public func closeProviderLogin(_ providerPtr: UnsafePointer<CChar>) {
+    let provider = String(cString: providerPtr)
+    DispatchQueue.main.async {
         guard let view = Player.shared.view,
               let root = view.window?.rootViewController,
-              root.presentedViewController == nil else { return }
-        let vc = ProviderLogin(player: view, provider: provider, startUrl: url)
-        root.present(UINavigationController(rootViewController: vc), animated: true)
+              let nav = root.presentedViewController as? UINavigationController,
+              let top = nav.viewControllers.first as? ProviderLogin,
+              top.provider == provider else { return }
+        nav.dismiss(animated: true)
     }
 }
 
@@ -76,6 +94,7 @@ public func openExternalVkUrl(_ urlPtr: UnsafePointer<CChar>) {
                 "ya.ru", "oauth.yandex.ru", "passport.yandex.ru", "id.yandex.ru", "music.yandex.ru",
                 "accounts.spotify.com",
                 "soundcloud.com", "secure.soundcloud.com",
+                "music.youtube.com", "youtube.com", "accounts.google.com",
                 "ruzzik-off.github.io", "github.com"
               ].contains(host) else { return }
         UIApplication.shared.open(url, options: [:], completionHandler: nil)
@@ -98,12 +117,26 @@ private struct Snapshot: Decodable {
     let currentTime, duration: Double
 }
 
-private final class Player {
+/// Native iOS AVPlayer + AVAudioSession + MPNowPlayingInfoCenter in ONE process.
+/// Eliminates the WebKit.GPU vs. host-process audio-session conflict that paused `<audio>` after ~1s on iPhone.
+private final class Player: NSObject, WKScriptMessageHandler {
     static let shared = Player()
     weak var view: WKWebView?
+
     private let session = AVAudioSession.sharedInstance()
-    private var playing = false
+    private let avPlayer = AVPlayer()
+    private var timeObserver: Any?
+    private var statusObservation: NSKeyValueObservation?
+    private var rateObservation: NSKeyValueObservation?
+    private var endObserver: NSObjectProtocol?
+    private var activeSeq: Int = 0
+    private var desiredPlaying = false
+    private var desiredRate: Float = 1.0
+    private var pendingSeekSec: Double = 0
+    private var isRadioMode = false
     private var resumeAfterInterruption = false
+    private var installedCommands = false
+
     private var artworkURL: URL?
     private var artworkTask: URLSessionDataTask?
     private var artworkCache = [URL: UIImage]()
@@ -121,15 +154,67 @@ private final class Player {
         view.scrollView.maximumZoomScale = 1.0
         view.scrollView.pinchGestureRecognizer?.isEnabled = false
 
-        // Configure .playback category ONCE at launch so WKWebView inherits background audio
-        // without the host process re-activating AVAudioSession mid-play and interrupting WebKit.GPU!
+        // Attach native AVPlayer JS bridge (`window.webkit.messageHandlers.ruztuneAudio`)
+        view.configuration.userContentController.removeScriptMessageHandler(forName: "ruztuneAudio")
+        view.configuration.userContentController.add(self, name: "ruztuneAudio")
+
+        avPlayer.automaticallyWaitsToMinimizeStalling = true
+        avPlayer.actionAtItemEnd = .none
+
         configureCategoryOnce()
 
-        func command(_ name: String, position: Double? = nil) -> MPRemoteCommandHandlerStatus {
-            if (name == "resume" || name == "play" || name == "next" || name == "prev"),
-               UIApplication.shared.applicationState != .active {
-                activate()
+        if timeObserver == nil {
+            let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
+            timeObserver = avPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+                guard let self = self, let item = self.avPlayer.currentItem else { return }
+                let cur = time.seconds.isFinite && time.seconds >= 0 ? time.seconds : 0
+                let rawDur = item.duration.seconds
+                let dur = (rawDur.isFinite && rawDur > 0) ? rawDur : 0
+                let isActuallyPlaying = self.avPlayer.timeControlStatus == .playing || self.desiredPlaying
+                self.emitNativeAudio([
+                    "type": "timeupdate",
+                    "seq": self.activeSeq,
+                    "currentTime": cur,
+                    "duration": dur,
+                    "playing": isActuallyPlaying
+                ])
+                if !self.isRadioMode {
+                    self.info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = cur
+                    if dur > 0 { self.info[MPMediaItemPropertyPlaybackDuration] = dur }
+                    self.info[MPNowPlayingInfoPropertyPlaybackRate] = self.avPlayer.rate
+                    if MPNowPlayingInfoCenter.default().nowPlayingInfo != nil {
+                        MPNowPlayingInfoCenter.default().nowPlayingInfo = self.info
+                    }
+                }
             }
+        }
+
+        guard !installedCommands else { return }
+        installedCommands = true
+
+        func command(_ name: String, position: Double? = nil) -> MPRemoteCommandHandlerStatus {
+            // Act directly on native AVPlayer for 0ms lockscreen/AirPods responsiveness even with screen off
+            if name == "pause" {
+                desiredPlaying = false
+                avPlayer.pause()
+            } else if name == "resume" {
+                desiredPlaying = true
+                activate()
+                avPlayer.playImmediately(atRate: desiredRate)
+            } else if name == "play" {
+                if desiredPlaying || avPlayer.timeControlStatus == .playing {
+                    desiredPlaying = false
+                    avPlayer.pause()
+                } else {
+                    desiredPlaying = true
+                    activate()
+                    avPlayer.playImmediately(atRate: desiredRate)
+                }
+            } else if name == "seek", let pos = position {
+                let target = CMTime(seconds: max(0, pos), preferredTimescale: 600)
+                avPlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+            }
+
             var payload: [String: Any] = ["cmd": name]
             if let position = position { payload["position"] = position }
             guard let data = try? JSONSerialization.data(withJSONObject: payload),
@@ -166,8 +251,8 @@ private final class Player {
                                                object: session, queue: .main) { [self] note in
             guard let type = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt else { return }
             if type == AVAudioSession.InterruptionType.began.rawValue {
-                resumeAfterInterruption = playing
-                if playing { _ = command("pause") }
+                resumeAfterInterruption = desiredPlaying
+                if desiredPlaying { _ = command("pause") }
             } else if type == AVAudioSession.InterruptionType.ended.rawValue {
                 let options = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
                 if resumeAfterInterruption && AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume) {
@@ -176,7 +261,170 @@ private final class Player {
                 resumeAfterInterruption = false
             }
         }
+
+        NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification,
+                                               object: session, queue: .main) { [self] note in
+            guard let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  let reason = AVAudioSession.RouteChangeReason(rawValue: raw),
+                  reason == .oldDeviceUnavailable,
+                  desiredPlaying else { return }
+            _ = command("pause")
+        }
     }
+
+    // MARK: - WKScriptMessageHandler (`window.webkit.messageHandlers.ruztuneAudio`)
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let body = message.body as? [String: Any],
+              let action = body["action"] as? String else { return }
+        switch action {
+        case "load":
+            let urlStr = body["url"] as? String ?? ""
+            let seq = body["seq"] as? Int ?? (activeSeq + 1)
+            let autoplay = (body["autoplay"] as? Bool) ?? (body["autoPlay"] as? Bool) ?? true
+            let startAt = body["startAt"] as? Double ?? 0
+            let volume = body["volume"] as? Double ?? Double(avPlayer.volume)
+            let rate = body["rate"] as? Double ?? Double(desiredRate)
+            let radio = body["isRadio"] as? Bool ?? false
+            loadAndPlay(urlStr: urlStr, seq: seq, autoplay: autoplay, startAt: startAt,
+                        volume: Float(volume), rate: Float(rate), isRadio: radio)
+        case "play":
+            desiredPlaying = true
+            activate()
+            avPlayer.playImmediately(atRate: isRadioMode ? 1.0 : desiredRate)
+            emitNativeAudio(["type": "play", "seq": activeSeq])
+        case "pause":
+            desiredPlaying = false
+            avPlayer.pause()
+            emitNativeAudio(["type": "pause", "seq": activeSeq])
+        case "seek":
+            if let sec = (body["time"] as? Double) ?? (body["position"] as? Double), sec.isFinite, sec >= 0 {
+                let cm = CMTime(seconds: sec, preferredTimescale: 600)
+                avPlayer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
+            }
+        case "volume":
+            if let v = (body["value"] as? Double) ?? (body["volume"] as? Double), v.isFinite {
+                avPlayer.volume = Float(max(0.0, min(1.0, v)))
+            }
+        case "rate":
+            if let r = (body["value"] as? Double) ?? (body["rate"] as? Double), r.isFinite, r > 0 {
+                desiredRate = Float(max(0.5, min(2.0, r)))
+                if desiredPlaying && !isRadioMode {
+                    avPlayer.rate = desiredRate
+                }
+            }
+        case "stop":
+            desiredPlaying = false
+            cleanupItemObservers()
+            avPlayer.pause()
+            avPlayer.replaceCurrentItem(with: nil)
+        default:
+            break
+        }
+    }
+
+    private func resolveStreamUrl(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return nil }
+        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
+            return URL(string: trimmed)
+        }
+        if let base = view?.url {
+            return URL(string: trimmed, relativeTo: base)?.absoluteURL
+        }
+        return URL(string: trimmed)
+    }
+
+    private func cleanupItemObservers() {
+        statusObservation?.invalidate()
+        statusObservation = nil
+        rateObservation?.invalidate()
+        rateObservation = nil
+        if let obs = endObserver {
+            NotificationCenter.default.removeObserver(obs)
+            endObserver = nil
+        }
+    }
+
+    private func loadAndPlay(urlStr: String, seq: Int, autoplay: Bool, startAt: Double,
+                             volume: Float, rate: Float, isRadio: Bool) {
+        activeSeq = seq
+        isRadioMode = isRadio
+        desiredRate = isRadio ? 1.0 : max(0.5, min(2.0, rate))
+        desiredPlaying = autoplay
+        pendingSeekSec = max(0, startAt)
+        cleanupItemObservers()
+
+        guard let fullUrl = resolveStreamUrl(urlStr) else {
+            emitNativeAudio(["type": "error", "seq": seq, "message": "Некорректная ссылка аудио"])
+            return
+        }
+
+        if autoplay {
+            activate()
+        }
+
+        let asset = AVURLAsset(url: fullUrl)
+        let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = isRadio ? 3.0 : 12.0
+
+        statusObservation = item.observe(\.status, options: [.new]) { [weak self] obsItem, _ in
+            DispatchQueue.main.async {
+                guard let self = self, self.activeSeq == seq else { return }
+                switch obsItem.status {
+                case .readyToPlay:
+                    let rawDur = obsItem.duration.seconds
+                    let dur = (rawDur.isFinite && rawDur > 0) ? rawDur : 0
+                    if self.pendingSeekSec > 0 && !self.isRadioMode {
+                        let target = CMTime(seconds: self.pendingSeekSec, preferredTimescale: 600)
+                        self.pendingSeekSec = 0
+                        self.avPlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+                    }
+                    self.emitNativeAudio(["type": "loadedmetadata", "seq": seq, "duration": dur])
+                    if self.desiredPlaying {
+                        self.activate()
+                        self.avPlayer.playImmediately(atRate: self.desiredRate)
+                        self.emitNativeAudio(["type": "play", "seq": seq])
+                    }
+                case .failed:
+                    let errMsg = obsItem.error?.localizedDescription ?? "Не удалось загрузить аудиопоток"
+                    self.desiredPlaying = false
+                    self.emitNativeAudio(["type": "error", "seq": seq, "message": errMsg])
+                default:
+                    break
+                }
+            }
+        }
+
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self, self.activeSeq == seq else { return }
+            self.emitNativeAudio(["type": "ended", "seq": seq])
+        }
+
+        avPlayer.volume = max(0.0, min(1.0, volume))
+        avPlayer.replaceCurrentItem(with: item)
+        if autoplay {
+            avPlayer.playImmediately(atRate: desiredRate)
+        }
+    }
+
+    private func emitNativeAudio(_ payload: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let json = String(data: data, encoding: .utf8),
+              let webView = self.view else { return }
+        DispatchQueue.main.async {
+            webView.evaluateJavaScript(
+                "window.dispatchEvent(new CustomEvent('ruztune-native-audio',{detail:\(json)}));",
+                completionHandler: nil
+            )
+        }
+    }
+
+    // MARK: - Native Download
 
     func download(urlStr: String, filename: String) {
         guard let url = URL(string: urlStr), url.host == "127.0.0.1" else {
@@ -238,6 +486,8 @@ private final class Player {
         }
     }
 
+    // MARK: - AVAudioSession & Lock Screen Now Playing
+
     private func configureCategoryOnce() {
         do {
             try session.setCategory(.playback, mode: .default)
@@ -259,7 +509,6 @@ private final class Player {
     }
 
     func update(_ state: Snapshot) {
-        playing = state.isPlaying
         let seekable = !state.isRadio && state.duration > 0
         MPRemoteCommandCenter.shared().changePlaybackPositionCommand.isEnabled = seekable
         info[MPMediaItemPropertyTitle] = state.title
@@ -267,14 +516,13 @@ private final class Player {
         info[MPMediaItemPropertyAlbumTitle] = state.album
         info[MPMediaItemPropertyPlaybackDuration] = seekable ? state.duration : nil
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = state.currentTime
-        info[MPNowPlayingInfoPropertyPlaybackRate] = playing ? 1.0 : 0.0
+        info[MPNowPlayingInfoPropertyPlaybackRate] = state.isPlaying ? Double(desiredRate) : 0.0
         info[MPNowPlayingInfoPropertyIsLiveStream] = state.isRadio
         updateArtwork(state.cover)
         MPNowPlayingInfoCenter.default().nowPlayingInfo = state.id.isEmpty ? nil : info
     }
 
     private func updateArtwork(_ cover: String?) {
-        // Use the core's image proxy and its public-address checks.
         let trimmed = cover?.trimmingCharacters(in: .whitespacesAndNewlines)
         let raw = (trimmed?.isEmpty == false) ? trimmed : nil
         var url: URL? = nil
