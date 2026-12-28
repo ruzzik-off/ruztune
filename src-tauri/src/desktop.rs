@@ -363,8 +363,8 @@ impl PlatformBridge for Desktop {
     fn close_provider_login(&self, provider: &str) {
         let label = format!("provider-login-{provider}");
         let app = self.app.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(350));
             if let Some(w) = app.get_webview_window(&label) {
                 let _ = w.destroy();
             }
@@ -400,6 +400,7 @@ impl PlatformBridge for Desktop {
         let prov = provider.to_owned();
         let lbl = label.clone();
 
+        #[allow(unused_mut)]
         let mut builder =
             WebviewWindowBuilder::new(&self.app, &label, WebviewUrl::External(parsed))
                 .incognito(true)
