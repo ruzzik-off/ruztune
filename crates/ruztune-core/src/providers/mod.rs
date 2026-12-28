@@ -1,6 +1,7 @@
 pub mod soundcloud;
 pub mod spotify;
 pub mod spotify_stream;
+pub mod web_audio;
 pub mod yandex;
 pub mod youtube;
 
@@ -197,17 +198,16 @@ pub async fn resolve_cross_source(
     if query.is_empty() {
         return None;
     }
-    let (vk_token, ym_connected) = {
+    let (vk_token, ym_usable) = {
         let s = a.state.lock().await;
+        let ym = &s["providers"]["yandex"];
         (
             s["vkToken"].as_str().unwrap_or("").to_owned(),
-            !s["providers"]["yandex"]["token"]
-                .as_str()
-                .unwrap_or("")
-                .is_empty(),
+            !ym["token"].as_str().unwrap_or("").is_empty()
+                && ym["hasPlus"].as_bool().unwrap_or(false),
         )
     };
-    // Region-aware priority: VK -> Yandex Music (fast, no VPN) -> SoundCloud -> YouTube Music (public/VPN)
+    // Priority: VK -> Yandex Plus -> SoundCloud (anonymous OK) -> Public Web Audio -> YouTube Music
     if exclude_source != "vk" && !vk_token.is_empty() {
         if let Ok(Ok(items)) = tokio::time::timeout(
             Duration::from_secs(5),
@@ -220,7 +220,7 @@ pub async fn resolve_cross_source(
             }
         }
     }
-    if exclude_source != "yandex" && ym_connected {
+    if exclude_source != "yandex" && ym_usable {
         if let Ok(items) = tokio::time::timeout(
             Duration::from_secs(5),
             yandex::search_internal(a, &query, 10),
@@ -244,6 +244,19 @@ pub async fn resolve_cross_source(
             }
         }
     }
+    if let Some((url, referer)) = web_audio::resolve_audio(a, artist, title, duration).await {
+        return Some((
+            "web".into(),
+            json!({
+                "source": "web",
+                "url": url,
+                "referer": referer,
+                "artist": artist,
+                "title": title,
+                "duration": duration
+            }),
+        ));
+    }
     if exclude_source != "youtube" {
         if let Ok(items) = tokio::time::timeout(
             Duration::from_secs(5),
@@ -259,7 +272,7 @@ pub async fn resolve_cross_source(
     None
 }
 
-/// Transparently stream a full track via the best available alternative music source.
+/// Transparently stream a full track by trying each available source in order until audio streams cleanly.
 pub async fn stream_via_cross_source(
     a: &Shared,
     artist: &str,
@@ -268,47 +281,113 @@ pub async fn stream_via_cross_source(
     exclude_source: &str,
     headers: &HeaderMap,
 ) -> Api<Response> {
-    let Some((via, matched)) =
-        resolve_cross_source(a, artist, title, duration, exclude_source).await
-    else {
-        return Err(bad("Не удалось подобрать альтернативный источник для трека"));
-    };
-    let mut resp = match via.as_str() {
-        "vk" => {
-            let raw = matched["rawUrl"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .or_else(|| matched["url"].as_str())
-                .unwrap_or("");
-            media::proxy_url(raw, headers, false).await?
-        }
-        "yandex" => {
-            let tid = matched["nativeId"].as_str().unwrap_or("").to_owned();
-            yandex::stream(
-                State(a.clone()),
-                headers.clone(),
-                Query(yandex::YandexStreamQuery { id: tid }),
-            )
-            .await?
-        }
-        "soundcloud" => {
-            let tid = matched["nativeId"].as_str().unwrap_or("");
-            soundcloud::stream_direct(a, tid, headers).await?
-        }
-        "youtube" => {
-            let vid = matched["nativeId"].as_str().unwrap_or("").to_owned();
-            let (cdn, mime) = youtube::resolve_audio_url(a, &vid).await?;
-            media::proxy_url_with_mime(&cdn, headers, false, Some(&mime)).await?
-        }
-        _ => return Err(bad("Не удалось подобрать источник для трека")),
-    };
-    if let Ok(hv) = via.parse() {
-        resp.headers_mut().insert("x-ruztune-playback-via", hv);
+    let query = format!("{artist} {title}").trim().to_owned();
+    if query.is_empty() {
+        return Err(bad("Не удалось загрузить трек"));
     }
-    Ok(resp)
+    let (vk_token, ym_usable) = {
+        let s = a.state.lock().await;
+        let ym = &s["providers"]["yandex"];
+        (
+            s["vkToken"].as_str().unwrap_or("").to_owned(),
+            !ym["token"].as_str().unwrap_or("").is_empty()
+                && ym["hasPlus"].as_bool().unwrap_or(false),
+        )
+    };
+
+    // 1. VK (fastest in RU, no VPN, huge Russian + global catalog)
+    if exclude_source != "vk" && !vk_token.is_empty() {
+        if let Ok(Ok(items)) = tokio::time::timeout(
+            Duration::from_secs(5),
+            vk::search_raw(a, &vk_token, &query, 10),
+        )
+        .await
+        {
+            if let Some(m) = pick_best_match(artist, title, duration, &items) {
+                let raw = m["rawUrl"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| m["url"].as_str())
+                    .unwrap_or("");
+                if !raw.is_empty() {
+                    if let Ok(resp) = media::proxy_url(raw, headers, false).await {
+                        return Ok(resp);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Yandex Music (ONLY when user has active Yandex Plus)
+    if exclude_source != "yandex" && ym_usable {
+        if let Ok(items) = tokio::time::timeout(
+            Duration::from_secs(5),
+            yandex::search_internal(a, &query, 10),
+        )
+        .await
+        {
+            if let Some(m) = pick_best_match(artist, title, duration, &items) {
+                let tid = m["nativeId"].as_str().unwrap_or("");
+                if !tid.is_empty() {
+                    if let Ok(resp) = yandex::stream_direct(a, tid, headers).await {
+                        return Ok(resp);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. SoundCloud (works even without any account!)
+    if exclude_source != "soundcloud" {
+        if let Ok(items) = tokio::time::timeout(
+            Duration::from_secs(4),
+            soundcloud::search_internal(a, &query, 10),
+        )
+        .await
+        {
+            if let Some(m) = pick_best_match(artist, title, duration, &items) {
+                let tid = m["nativeId"].as_str().unwrap_or("");
+                if !tid.is_empty() {
+                    if let Ok(resp) = soundcloud::stream_direct(a, tid, headers).await {
+                        return Ok(resp);
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Public Internet Audio (zero accounts, zero VPN required!)
+    if let Ok(resp) = web_audio::stream_match(a, artist, title, duration, headers).await {
+        return Ok(resp);
+    }
+
+    // 5. YouTube Music (public InnerTube, works when VPN active or outside restricted regions)
+    if exclude_source != "youtube" {
+        if let Ok(items) = tokio::time::timeout(
+            Duration::from_secs(5),
+            youtube::search_internal(a, &query, 10),
+        )
+        .await
+        {
+            if let Some(m) = pick_best_match(artist, title, duration, &items) {
+                let vid = m["nativeId"].as_str().unwrap_or("");
+                if !vid.is_empty() {
+                    if let Ok((cdn, mime)) = youtube::resolve_audio_url(a, vid).await {
+                        if let Ok(resp) =
+                            media::proxy_url_with_mime(&cdn, headers, false, Some(&mime)).await
+                        {
+                            return Ok(resp);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Err(bad("Не удалось загрузить трек"))
 }
 
-/// Download raw audio bytes via cross-source fallback.
+/// Download raw audio bytes transparently across available sources (including zero-account public internet).
 pub async fn download_bytes_via_cross_source(
     a: &App,
     artist: &str,
@@ -316,49 +395,118 @@ pub async fn download_bytes_via_cross_source(
     duration: u64,
     exclude_source: &str,
 ) -> Api<(Vec<u8>, &'static str)> {
-    let Some((via, matched)) =
-        resolve_cross_source(a, artist, title, duration, exclude_source).await
-    else {
-        return Err(bad("Не удалось подобрать источник для скачивания трека"));
-    };
-    match via.as_str() {
-        "vk" => {
-            let raw = matched["rawUrl"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .or_else(|| matched["url"].as_str())
-                .unwrap_or("");
-            let bytes = media::fetch_download_url(raw).await?;
-            Ok((bytes, "audio/mpeg"))
-        }
-        "yandex" => {
-            let tid = matched["nativeId"].as_str().unwrap_or("");
-            let bytes = yandex::fetch_download_bytes(a, tid).await?;
-            Ok((bytes, "audio/mpeg"))
-        }
-        "soundcloud" => {
-            let tid = matched["nativeId"].as_str().unwrap_or("");
-            let bytes = soundcloud::fetch_direct_bytes(a, tid).await?;
-            let ct = if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
-                "audio/mp4"
-            } else {
-                "audio/mpeg"
-            };
-            Ok((bytes, ct))
-        }
-        "youtube" => {
-            let vid = matched["nativeId"].as_str().unwrap_or("");
-            let (cdn, mime) = youtube::resolve_audio_url(a, vid).await?;
-            let bytes = media::fetch_download_url(&cdn).await?;
-            let ct = if mime.contains("mp4") {
-                "audio/mp4"
-            } else {
-                "audio/mpeg"
-            };
-            Ok((bytes, ct))
-        }
-        _ => Err(bad("Не удалось скачать трек")),
+    let query = format!("{artist} {title}").trim().to_owned();
+    if query.is_empty() {
+        return Err(bad("Не удалось скачать трек"));
     }
+    let (vk_token, ym_usable) = {
+        let s = a.state.lock().await;
+        let ym = &s["providers"]["yandex"];
+        (
+            s["vkToken"].as_str().unwrap_or("").to_owned(),
+            !ym["token"].as_str().unwrap_or("").is_empty()
+                && ym["hasPlus"].as_bool().unwrap_or(false),
+        )
+    };
+
+    if exclude_source != "vk" && !vk_token.is_empty() {
+        if let Ok(Ok(items)) = tokio::time::timeout(
+            Duration::from_secs(5),
+            vk::search_raw(a, &vk_token, &query, 10),
+        )
+        .await
+        {
+            if let Some(m) = pick_best_match(artist, title, duration, &items) {
+                let raw = m["rawUrl"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| m["url"].as_str())
+                    .unwrap_or("");
+                if !raw.is_empty() {
+                    if let Ok(bytes) = media::fetch_download_url(raw).await {
+                        return Ok((bytes, "audio/mpeg"));
+                    }
+                }
+            }
+        }
+    }
+
+    if exclude_source != "yandex" && ym_usable {
+        if let Ok(items) = tokio::time::timeout(
+            Duration::from_secs(5),
+            yandex::search_internal(a, &query, 10),
+        )
+        .await
+        {
+            if let Some(m) = pick_best_match(artist, title, duration, &items) {
+                let tid = m["nativeId"].as_str().unwrap_or("");
+                if !tid.is_empty() {
+                    if let Ok(bytes) = yandex::fetch_direct_bytes(a, tid).await {
+                        return Ok((bytes, "audio/mpeg"));
+                    }
+                }
+            }
+        }
+    }
+
+    if exclude_source != "soundcloud" {
+        if let Ok(items) = tokio::time::timeout(
+            Duration::from_secs(4),
+            soundcloud::search_internal(a, &query, 10),
+        )
+        .await
+        {
+            if let Some(m) = pick_best_match(artist, title, duration, &items) {
+                let tid = m["nativeId"].as_str().unwrap_or("");
+                if !tid.is_empty() {
+                    if let Ok(bytes) = soundcloud::fetch_direct_bytes(a, tid).await {
+                        let ct = if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
+                            "audio/mp4"
+                        } else {
+                            "audio/mpeg"
+                        };
+                        return Ok((bytes, ct));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(bytes) = web_audio::fetch_bytes_match(a, artist, title, duration).await {
+        let ct = if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
+            "audio/mp4"
+        } else {
+            "audio/mpeg"
+        };
+        return Ok((bytes, ct));
+    }
+
+    if exclude_source != "youtube" {
+        if let Ok(items) = tokio::time::timeout(
+            Duration::from_secs(5),
+            youtube::search_internal(a, &query, 10),
+        )
+        .await
+        {
+            if let Some(m) = pick_best_match(artist, title, duration, &items) {
+                let vid = m["nativeId"].as_str().unwrap_or("");
+                if !vid.is_empty() {
+                    if let Ok((cdn, mime)) = youtube::resolve_audio_url(a, vid).await {
+                        if let Ok(bytes) = media::fetch_download_url(&cdn).await {
+                            let ct = if mime.contains("mp4") {
+                                "audio/mp4"
+                            } else {
+                                "audio/mpeg"
+                            };
+                            return Ok((bytes, ct));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Err(bad("Не удалось скачать трек"))
 }
 
 #[derive(Deserialize, Default)]
@@ -782,7 +930,13 @@ pub async fn resolve_shared_tracks(a: &App, vk_token: &str, metas: &[Value]) -> 
                 "album": album,
                 "cover": cover,
                 "duration": duration,
-                "url": format!("/api/yandex/stream?id={}", library::encode(native_id)),
+                "url": format!(
+                    "/api/yandex/stream?id={}&artist={}&title={}&duration={}",
+                    library::encode(native_id),
+                    library::encode(artist),
+                    library::encode(title),
+                    duration
+                ),
                 "canDownload": true,
                 "addedBy": added_by,
             }));

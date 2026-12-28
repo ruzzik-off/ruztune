@@ -230,6 +230,9 @@ async fn remote(mut url: Url, h: &HeaderMap) -> Api<reqwest::Response> {
         if let Some(range) = h.get(header::RANGE) {
             req = req.header(header::RANGE, range)
         }
+        if let Some(ref_val) = h.get("x-ruztune-referer") {
+            req = req.header(header::REFERER, ref_val);
+        }
         let res = req.send().await?;
         if !res.status().is_redirection() {
             return Ok(res);
@@ -1304,10 +1307,21 @@ pub async fn download(
             .unwrap()
             .into_response()
     } else if let Some(ym_id) = extract_query_param(&src.url, "/api/yandex/stream?", "id") {
-        let bytes = providers::yandex::fetch_download_bytes(&a, &ym_id).await?;
+        let artist = extract_query_param(&src.url, "/api/yandex/stream?", "artist").unwrap_or_default();
+        let title = extract_query_param(&src.url, "/api/yandex/stream?", "title").unwrap_or_default();
+        let dur: u64 = extract_query_param(&src.url, "/api/yandex/stream?", "duration")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let bytes =
+            providers::yandex::fetch_download_bytes(&a, &ym_id, &artist, &title, dur).await?;
+        let ct = if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
+            "audio/mp4"
+        } else {
+            "audio/mpeg"
+        };
         Response::builder()
             .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "audio/mpeg")
+            .header(header::CONTENT_TYPE, ct)
             .header(header::CONTENT_LENGTH, bytes.len())
             .header("x-content-type-options", "nosniff")
             .body(Body::from(bytes))
@@ -1397,7 +1411,12 @@ pub async fn save(State(a): State<Shared>, Json(src): Json<Source>) -> Api {
     let bytes = if src.url.starts_with("/music/") {
         fs::read(local(&a, &src.url).await?).await?
     } else if let Some(ym_id) = extract_query_param(&src.url, "/api/yandex/stream?", "id") {
-        providers::yandex::fetch_download_bytes(&a, &ym_id).await?
+        let artist = extract_query_param(&src.url, "/api/yandex/stream?", "artist").unwrap_or_default();
+        let title = extract_query_param(&src.url, "/api/yandex/stream?", "title").unwrap_or_default();
+        let dur: u64 = extract_query_param(&src.url, "/api/yandex/stream?", "duration")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        providers::yandex::fetch_download_bytes(&a, &ym_id, &artist, &title, dur).await?
     } else if let Some(sc_id) = extract_query_param(&src.url, "/api/soundcloud/stream?", "id") {
         let artist = extract_query_param(&src.url, "/api/soundcloud/stream?", "artist").unwrap_or_default();
         let title = extract_query_param(&src.url, "/api/soundcloud/stream?", "title").unwrap_or_default();

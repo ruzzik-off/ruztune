@@ -514,7 +514,10 @@ pub async fn fetch_lyrics_internal(
     title: &str,
     duration: u64,
 ) -> Option<(bool, Vec<crate::lyrics::LyricLine>)> {
-    let (tok, _) = get_valid_access_token(a).await.ok()?;
+    let (tok, product) = get_valid_access_token(a).await.ok()?;
+    if product != "premium" {
+        return None;
+    }
     let session = super::spotify_stream::get_or_connect_session(a, &tok)
         .await
         .ok()?;
@@ -626,7 +629,7 @@ pub async fn is_connected(a: &App) -> bool {
 }
 
 pub async fn library_cached(a: &App) -> Vec<Value> {
-    let Ok((tok, _)) = get_valid_access_token(a).await else {
+    let Ok((tok, product)) = get_valid_access_token(a).await else {
         return vec![];
     };
     if let Ok(guard) = sp_lib_cache().lock() {
@@ -654,7 +657,7 @@ pub async fn library_cached(a: &App) -> Vec<Value> {
             None => break,
         }
     }
-    if tracks.is_empty() {
+    if tracks.is_empty() && product == "premium" {
         if let Ok((_, native_tracks, _, _)) = connect_via_spclient(a, &tok).await {
             tracks = native_tracks;
         }
@@ -668,9 +671,10 @@ pub async fn library_cached(a: &App) -> Vec<Value> {
 }
 
 pub async fn connect(State(a): State<Shared>) -> Api {
-    let (tok, _) = get_valid_access_token(&a).await?;
+    let (tok, saved_product) = get_valid_access_token(&a).await?;
 
-    // Try standard Web API first; if Spotify rate-limits (429), seamlessly fall back to native spclient!
+    // Try standard Web API first; only fall back to native spclient for confirmed Premium accounts
+    // (librespot-core 0.8 aborts the process on Spotify Free accounts!).
     let (user, tracks, total_count, playlists) = match sp_get(&a, &tok, "/me", &[]).await {
         Ok(me) => {
             let uid = me["id"]
@@ -688,6 +692,17 @@ pub async fn connect(State(a): State<Shared>) -> Api {
                 .and_then(|img| img["url"].as_str())
                 .map(String::from);
             let product = me["product"].as_str().unwrap_or("free").to_lowercase();
+            let _ = a
+                .update(|st| {
+                    if !st["providers"].is_object() {
+                        st["providers"] = json!({});
+                    }
+                    if !st["providers"]["spotify"].is_object() {
+                        st["providers"]["spotify"] = json!({});
+                    }
+                    st["providers"]["spotify"]["product"] = json!(product);
+                })
+                .await;
 
             let user = json!({
                 "id": uid,
@@ -763,7 +778,7 @@ pub async fn connect(State(a): State<Shared>) -> Api {
                 }
             }
 
-            if tracks.is_empty() {
+            if tracks.is_empty() && product == "premium" {
                 if let Ok((_, sp_tracks, sp_total, sp_pls)) = connect_via_spclient(&a, &tok).await {
                     if !sp_tracks.is_empty() {
                         tracks = sp_tracks;
@@ -777,10 +792,16 @@ pub async fn connect(State(a): State<Shared>) -> Api {
 
             (user, tracks, total_count, playlists)
         }
-        Err(web_err) => match connect_via_spclient(&a, &tok).await {
-            Ok(native) => native,
-            Err(_) => return Err(web_err),
-        },
+        Err(web_err) => {
+            if saved_product == "premium" {
+                match connect_via_spclient(&a, &tok).await {
+                    Ok(native) => native,
+                    Err(_) => return Err(web_err),
+                }
+            } else {
+                return Err(web_err);
+            }
+        }
     };
 
     let uid = user["id"].as_str().unwrap_or("").to_owned();
@@ -847,7 +868,7 @@ pub struct SpPlReq {
 }
 
 pub async fn playlist_tracks(State(a): State<Shared>, Json(req): Json<SpPlReq>) -> Api {
-    let (tok, _) = get_valid_access_token(&a).await?;
+    let (tok, product) = get_valid_access_token(&a).await?;
     let mut tracks: Vec<Value> = Vec::new();
     let mut next_url = format!("{SP_API}/playlists/{}/tracks?limit=100", req.playlist_id.trim());
     for page_idx in 0..5 {
@@ -869,7 +890,7 @@ pub async fn playlist_tracks(State(a): State<Shared>, Json(req): Json<SpPlReq>) 
             None => break,
         }
     }
-    if tracks.is_empty() {
+    if tracks.is_empty() && product == "premium" {
         if let Ok(session) = super::spotify_stream::get_or_connect_session(&a, &tok).await {
             if let Ok(uri) = SpotifyUri::from_uri(&format!("spotify:playlist:{}", req.playlist_id.trim())) {
                 if let Ok(pl) = SpPlaylist::get(&session, &uri).await {
@@ -1024,7 +1045,7 @@ pub async fn search_checked(a: &App, query: &str, limit: usize) -> Result<Vec<Va
     if q.is_empty() {
         return Ok(vec![]);
     }
-    let (tok, _) = get_valid_access_token(a).await.map_err(|e| e.1)?;
+    let (tok, product) = get_valid_access_token(a).await.map_err(|e| e.1)?;
     match sp_get(
         a,
         &tok,
@@ -1042,30 +1063,31 @@ pub async fn search_checked(a: &App, query: &str, limit: usize) -> Result<Vec<Va
             .map(|arr| arr.iter().filter_map(normalize_track).take(limit).collect())
             .unwrap_or_default()),
         Err(web_err) => {
-            // Native spclient search fallback if Spotify Web API is rate-limited (429)!
-            if let Ok(session) = super::spotify_stream::get_or_connect_session(a, &tok).await {
-                let encoded_q = library::encode(&q.replace(' ', "+"));
-                if let Ok(Ok(ctx)) = tokio::time::timeout(
-                    Duration::from_secs(7),
-                    session
-                        .spclient()
-                        .get_context(&format!("spotify:search:{encoded_q}")),
-                )
-                .await
-                {
-                    let mut uris = Vec::new();
-                    for page in &ctx.pages {
-                        for t in &page.tracks {
-                            let u = t.uri();
-                            if u.starts_with("spotify:track:") {
-                                uris.push(u.to_owned());
+            if product == "premium" {
+                if let Ok(session) = super::spotify_stream::get_or_connect_session(a, &tok).await {
+                    let encoded_q = library::encode(&q.replace(' ', "+"));
+                    if let Ok(Ok(ctx)) = tokio::time::timeout(
+                        Duration::from_secs(7),
+                        session
+                            .spclient()
+                            .get_context(&format!("spotify:search:{encoded_q}")),
+                    )
+                    .await
+                    {
+                        let mut uris = Vec::new();
+                        for page in &ctx.pages {
+                            for t in &page.tracks {
+                                let u = t.uri();
+                                if u.starts_with("spotify:track:") {
+                                    uris.push(u.to_owned());
+                                }
                             }
                         }
-                    }
-                    if !uris.is_empty() {
-                        let list = hydrate_spclient_uris(&session, &uris, limit.min(25)).await;
-                        if !list.is_empty() {
-                            return Ok(list);
+                        if !uris.is_empty() {
+                            let list = hydrate_spclient_uris(&session, &uris, limit.min(25)).await;
+                            if !list.is_empty() {
+                                return Ok(list);
+                            }
                         }
                     }
                 }

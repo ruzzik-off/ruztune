@@ -2914,11 +2914,12 @@ async function connectSpotify(silent = false) {
     state.spPlaylists = data.playlists || [];
     state.spConnecting = false;
     state.activeAuthProvider = null;
-    const tierNote = state.spUser?.isPremium ? "Premium" : "Free · Умный режим";
     if (!silent) {
       state.vkModalOpen = false;
       renderVkModal();
-      showToast(`Spotify подключён (${tierNote}, ${state.spTracks.length} треков)`, 4800);
+      showToast(`Spotify подключён (${state.spTracks.length} треков)`, 4200);
+    } else if (state.vkModalOpen) {
+      renderVkModal();
     }
     renderApp(false);
     pushNowPlayingToBackend(true);
@@ -2930,6 +2931,8 @@ async function connectSpotify(silent = false) {
       state.spAuth = { ...state.spAuth, error: cleanErr };
       renderVkModal();
       showToast(`Spotify: ${cleanErr}`);
+    } else if (state.vkModalOpen) {
+      renderVkModal();
     }
   }
 }
@@ -6866,7 +6869,7 @@ function renderVkModal() {
 
         <div class="vk-safe-note">
           <span style="color:var(--accent);display:inline-flex">${SVG.sparkles}</span>
-          <span>Если YouTube недоступен в вашем регионе без VPN, для входа понадобится VPN. При воспроизведении треков без VPN плеер автоматически подберёт аудио из других источников.</span>
+          <span>Вход выполняется через официальную страницу Google — после авторизации библиотека и плейлисты YouTube Music появятся автоматически.</span>
         </div>
 
         ${state.ytAuth.error ? `<div class="error-box">${escapeHtml(state.ytAuth.error)}</div>` : ""}
@@ -6925,7 +6928,7 @@ function renderVkModal() {
 
         <div class="vk-safe-note">
           <span style="color:var(--accent);display:inline-flex">${SVG.sparkles}</span>
-          <span>Если трек недоступен напрямую (регион или Go+), RuzTune автоматически найдёт и включит его полную версию из других источников.</span>
+          <span>После входа в SoundCloud ваши лайки, репосты и плейлисты синхронизируются автоматически.</span>
         </div>
 
         ${state.scAuth.error ? `<div class="error-box">${escapeHtml(state.scAuth.error)}</div>` : ""}
@@ -6990,7 +6993,7 @@ function renderVkModal() {
 
         <div class="vk-safe-note">
           <span style="color:var(--accent);display:inline-flex">${SVG.sparkles}</span>
-          <span>Ваши треки и плейлисты загрузятся из Spotify, а для Spotify Free или при ограничениях региона полная версия трека автоматически воспроизведётся из других источников.</span>
+          <span>После подтверждения входа ваши треки и плейлисты Spotify сразу появятся в коллекции.</span>
         </div>
 
         ${state.spAuth.error ? `<div class="error-box">${escapeHtml(state.spAuth.error)}</div>` : ""}

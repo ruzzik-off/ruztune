@@ -152,8 +152,15 @@ fn normalize_track(t: &Value) -> Option<Value> {
     );
     let duration_ms = t["durationMs"].as_u64().unwrap_or(0);
     let available = t["available"].as_bool().unwrap_or(true);
+    let dur_sec = duration_ms / 1000;
     let url = if available {
-        format!("/api/yandex/stream?id={}", library::encode(&id))
+        format!(
+            "/api/yandex/stream?id={}&artist={}&title={}&duration={}",
+            library::encode(&id),
+            library::encode(&artist),
+            library::encode(&full_title),
+            dur_sec
+        )
     } else {
         String::new()
     };
@@ -165,7 +172,7 @@ fn normalize_track(t: &Value) -> Option<Value> {
         "title": full_title,
         "album": album,
         "cover": cover,
-        "duration": duration_ms / 1000,
+        "duration": dur_sec,
         "url": url,
         "rawUrl": "",
         "canDownload": available,
@@ -395,6 +402,12 @@ fn ym_lib_cache() -> &'static std::sync::Mutex<Option<(String, Instant, Vec<Valu
 
 pub async fn is_connected(a: &App) -> bool {
     !get_saved_token(a).await.0.is_empty()
+}
+
+#[allow(dead_code)]
+pub async fn has_plus_account(a: &App) -> bool {
+    let (tok, _, has_plus) = get_saved_token(a).await;
+    !tok.is_empty() && has_plus
 }
 
 pub async fn library_cached(a: &App) -> Vec<Value> {
@@ -1359,19 +1372,22 @@ async fn resolve_stream_info(a: &App, track_id: &str) -> Api<CachedStreamInfo> {
     }
 
     // 2. Classic reliable fallback: /tracks/{id}/download-info -> XML -> MD5 signed MP3
+    // Reject preview=true entries so we never return a 30s snippet or promo ad.
     let infos = ym_get(a, &tok, &format!("/tracks/{clean_id}/download-info"), &[]).await?;
     let best = infos
         .as_array()
         .and_then(|arr| {
             arr.iter()
+                .filter(|v| v["preview"].as_bool() != Some(true))
                 .filter(|v| v["codec"].as_str() == Some("mp3"))
                 .max_by_key(|v| v["bitrateInKbps"].as_u64().unwrap_or(0))
                 .or_else(|| {
                     arr.iter()
+                        .filter(|v| v["preview"].as_bool() != Some(true))
                         .max_by_key(|v| v["bitrateInKbps"].as_u64().unwrap_or(0))
                 })
         })
-        .ok_or_else(|| bad("Аудиопоток Яндекс Музыки недоступен"))?;
+        .ok_or_else(|| bad("Аудиопоток недоступен"))?;
     let info_url = best["downloadInfoUrl"]
         .as_str()
         .ok_or_else(|| bad("Нет ссылки на поток Яндекс Музыки"))?;
@@ -1434,9 +1450,13 @@ fn parse_range_bounds(headers: &HeaderMap) -> Option<(u64, Option<u64>)> {
     Some((start, end))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 pub struct YandexStreamQuery {
     pub id: String,
+    pub artist: String,
+    pub title: String,
+    pub duration: u64,
 }
 
 fn parse_content_range_start(headers: &HeaderMap) -> Option<u64> {
@@ -1446,20 +1466,55 @@ fn parse_content_range_start(headers: &HeaderMap) -> Option<u64> {
     start_s.trim().parse::<u64>().ok()
 }
 
-pub async fn stream(
-    State(a): State<Shared>,
-    headers: HeaderMap,
-    Query(q): Query<YandexStreamQuery>,
-) -> Api<Response> {
-    let info = resolve_stream_info(&a, &q.id).await?;
+fn response_total_bytes(headers: &HeaderMap) -> Option<u64> {
+    if let Some(cr) = headers.get(header::CONTENT_RANGE).and_then(|v| v.to_str().ok()) {
+        if let Some((_, total_s)) = cr.rsplit_once('/') {
+            if let Ok(total) = total_s.trim().parse::<u64>() {
+                return Some(total);
+            }
+        }
+    }
+    headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+async fn resolve_track_meta(
+    a: &App,
+    tok: &str,
+    track_id: &str,
+    artist: &str,
+    title: &str,
+    duration: u64,
+) -> (String, String, u64) {
+    if !artist.trim().is_empty() && !title.trim().is_empty() {
+        return (artist.trim().to_owned(), title.trim().to_owned(), duration);
+    }
+    if !tok.is_empty() && !track_id.trim().is_empty() {
+        if let Ok(arr) = ym_get(a, tok, &format!("/tracks/{}", track_id.trim()), &[]).await {
+            if let Some(first) = arr.as_array().and_then(|v| v.first()).and_then(normalize_track) {
+                let a_name = first["artist"].as_str().unwrap_or(artist).to_owned();
+                let t_name = first["title"].as_str().unwrap_or(title).to_owned();
+                let dur = first["duration"].as_u64().unwrap_or(duration);
+                return (a_name, t_name, dur);
+            }
+        }
+    }
+    (artist.trim().to_owned(), title.trim().to_owned(), duration)
+}
+
+/// Direct Yandex Music audio stream (used only when account has Yandex Plus; non-recursive).
+pub async fn stream_direct(a: &App, track_id: &str, headers: &HeaderMap) -> Api<Response> {
+    let info = resolve_stream_info(a, track_id).await?;
     let Some(key) = info.encraw_key else {
-        return media::proxy_url_with_mime(&info.url, &headers, false, Some(&info.content_type))
+        return media::proxy_url_with_mime(&info.url, headers, false, Some(&info.content_type))
             .await;
     };
-    let res = media::fetch_remote_url(&info.url, &headers).await?;
+    let res = media::fetch_remote_url(&info.url, headers).await?;
     let status = res.status();
     let start_offset = if status == StatusCode::PARTIAL_CONTENT {
-        parse_content_range_start(res.headers()).unwrap_or_else(|| parse_range_start(&headers))
+        parse_content_range_start(res.headers()).unwrap_or_else(|| parse_range_start(headers))
     } else {
         0
     };
@@ -1472,7 +1527,7 @@ pub async fn stream(
 
     // Synthesize exact 206 Partial Content if Apple AVFoundation sent `Range: bytes=0-1` and upstream sent 200 OK
     if status == StatusCode::OK {
-        if let Some((0, Some(req_end))) = parse_range_bounds(&headers) {
+        if let Some((0, Some(req_end))) = parse_range_bounds(headers) {
             if req_end <= 65535 {
                 let need = (req_end as usize) + 1;
                 let mut probe = Vec::with_capacity(need);
@@ -1527,7 +1582,65 @@ pub async fn stream(
     Ok(out.body(Body::from_stream(decrypted_stream)).unwrap())
 }
 
-pub async fn fetch_download_bytes(a: &App, track_id: &str) -> Api<Vec<u8>> {
+pub async fn stream(
+    State(a): State<Shared>,
+    headers: HeaderMap,
+    Query(q): Query<YandexStreamQuery>,
+) -> Api<Response> {
+    let (tok, _, has_plus) = get_saved_token(&a).await;
+
+    // Accounts without Yandex Plus receive a 21-second promo ad instead of the song from Yandex's API.
+    // Bypass Yandex's ad endpoint immediately and stream the real full song transparently.
+    if !has_plus {
+        let (artist, title, dur) =
+            resolve_track_meta(&a, &tok, &q.id, &q.artist, &q.title, q.duration).await;
+        if !title.is_empty() {
+            if let Ok(resp) =
+                super::stream_via_cross_source(&a, &artist, &title, dur, "yandex", &headers).await
+            {
+                return Ok(resp);
+            }
+        }
+        return Err(bad("Не удалось загрузить трек"));
+    }
+
+    // Even when Plus is active, guard against expired-subscription 21s promo files (< 520 KB for >= 60s track)
+    match stream_direct(&a, &q.id, &headers).await {
+        Ok(resp) => {
+            let is_promo_stub = q.duration >= 60
+                && response_total_bytes(resp.headers()).is_some_and(|total| total < 520_000);
+            if !is_promo_stub {
+                return Ok(resp);
+            }
+            let (artist, title, dur) =
+                resolve_track_meta(&a, &tok, &q.id, &q.artist, &q.title, q.duration).await;
+            if !title.is_empty() {
+                if let Ok(alt) =
+                    super::stream_via_cross_source(&a, &artist, &title, dur, "yandex", &headers)
+                        .await
+                {
+                    return Ok(alt);
+                }
+            }
+            Ok(resp)
+        }
+        Err(err) => {
+            let (artist, title, dur) =
+                resolve_track_meta(&a, &tok, &q.id, &q.artist, &q.title, q.duration).await;
+            if !title.is_empty() {
+                if let Ok(alt) =
+                    super::stream_via_cross_source(&a, &artist, &title, dur, "yandex", &headers)
+                        .await
+                {
+                    return Ok(alt);
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+pub async fn fetch_direct_bytes(a: &App, track_id: &str) -> Api<Vec<u8>> {
     let info = resolve_stream_info(a, track_id).await?;
     let res = media::fetch_remote_url(&info.url, &HeaderMap::new()).await?;
     let bytes = media::read_bounded(res).await?;
@@ -1536,6 +1649,34 @@ pub async fn fetch_download_bytes(a: &App, track_id: &str) -> Api<Vec<u8>> {
     } else {
         Ok(bytes)
     }
+}
+
+pub async fn fetch_download_bytes(
+    a: &App,
+    track_id: &str,
+    artist: &str,
+    title: &str,
+    duration: u64,
+) -> Api<Vec<u8>> {
+    let (tok, _, has_plus) = get_saved_token(a).await;
+    if has_plus {
+        if let Ok(bytes) = fetch_direct_bytes(a, track_id).await {
+            if !(duration >= 60 && bytes.len() < 520_000) {
+                return Ok(bytes);
+            }
+        }
+    }
+    let (resolved_artist, resolved_title, dur) =
+        resolve_track_meta(a, &tok, track_id, artist, title, duration).await;
+    if !resolved_title.is_empty() {
+        if let Ok((bytes, _)) =
+            super::download_bytes_via_cross_source(a, &resolved_artist, &resolved_title, dur, "yandex")
+                .await
+        {
+            return Ok(bytes);
+        }
+    }
+    Err(bad("Не удалось скачать трек"))
 }
 
 #[cfg(test)]

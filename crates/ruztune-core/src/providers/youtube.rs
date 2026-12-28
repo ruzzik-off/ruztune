@@ -1391,9 +1391,7 @@ pub async fn stream(
             return Ok(resp);
         }
     }
-    Err(bad(
-        "Не удалось воспроизвести трек YouTube Music — проверьте VPN или подключите VK / Яндекс Музыку",
-    ))
+    Err(bad("Не удалось загрузить трек"))
 }
 
 pub async fn fetch_download_bytes(

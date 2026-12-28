@@ -49,6 +49,15 @@ fn wav_header_streaming(sample_rate: u32, channels: u16) -> [u8; 44] {
 }
 
 pub(crate) async fn get_or_connect_session(a: &App, access_token: &str) -> Result<Session, String> {
+    // CRITICAL: librespot-core 0.8 calls std::process::exit(1) when a Spotify Free account connects.
+    // Never create or connect a librespot Session unless Spotify Web API confirmed Premium.
+    let confirmed_premium = {
+        let s = a.state.lock().await;
+        s["providers"]["spotify"]["product"].as_str() == Some("premium")
+    };
+    if !confirmed_premium {
+        return Err("Spotify Premium required".into());
+    }
     let mut guard = a.sp_session.lock().await;
     if let Some(existing) = guard.as_ref() {
         if !existing.is_invalid() {
@@ -297,9 +306,7 @@ pub async fn stream(
         return Ok(resp);
     }
 
-    Err(bad(
-        "Не удалось подобрать аудиопоток для этого трека — подключите VK / Яндекс Музыку или проверьте VPN",
-    ))
+    Err(bad("Не удалось загрузить трек"))
 }
 
 #[cfg(test)]
