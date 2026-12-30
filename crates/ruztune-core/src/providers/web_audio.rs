@@ -183,20 +183,21 @@ pub fn parse_hitmotop_html(html: &str) -> Vec<WebCandidate> {
     out
 }
 
-fn pick_best_web_candidate(
+fn rank_web_candidates(
     artist: &str,
     title: &str,
     duration: u64,
     cands: &[WebCandidate],
-) -> Option<(i32, WebCandidate)> {
-    let mut best: Option<(i32, WebCandidate)> = None;
-    for c in cands {
-        let sc = super::score_track_match(artist, title, duration, &c.artist, &c.title, c.duration);
-        if sc >= 62 && best.as_ref().is_none_or(|(b, _)| sc > *b) {
-            best = Some((sc, c.clone()));
-        }
-    }
-    best
+) -> Vec<(i32, WebCandidate)> {
+    let mut ranked: Vec<(i32, WebCandidate)> = cands
+        .iter()
+        .filter_map(|c| {
+            let sc = super::score_track_match(artist, title, duration, &c.artist, &c.title, c.duration);
+            (sc >= 60).then(|| (sc, c.clone()))
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    ranked
 }
 
 async fn search_lightaudio(a: &App, query: &str) -> Vec<WebCandidate> {
@@ -264,66 +265,76 @@ fn clean_queries(artist: &str, title: &str) -> Vec<String> {
     queries
 }
 
-/// Resolve a direct full-track public audio URL + Referer with zero accounts and zero VPN.
-pub async fn resolve_audio(a: &App, artist: &str, title: &str, duration: u64) -> Option<(String, String)> {
+/// Resolve top matching public audio candidates (URL + Referer) with zero accounts and zero VPN.
+pub async fn resolve_audio_candidates(
+    a: &App,
+    artist: &str,
+    title: &str,
+    duration: u64,
+) -> Vec<(String, String)> {
     let key = format!(
         "{}|{}",
         super::normalize_text(artist),
         super::normalize_text(title)
     );
     if key == "|" {
-        return None;
+        return vec![];
     }
     let now = Instant::now();
     if let Ok(map) = web_cache().lock() {
         if let Some(hit) = map.get(&key) {
             if now < hit.expires_at {
-                return Some((hit.url.clone(), hit.referer.clone()));
+                return vec![(hit.url.clone(), hit.referer.clone())];
             }
         }
     }
 
     let queries = clean_queries(artist, title);
-    let mut best: Option<(i32, WebCandidate)> = None;
+    let mut ranked_all: Vec<(i32, WebCandidate)> = Vec::new();
+    let mut seen_urls = std::collections::HashSet::new();
 
     for (idx, q) in queries.iter().enumerate() {
         let la = search_lightaudio(a, q).await;
-        if let Some((sc, cand)) = pick_best_web_candidate(artist, title, duration, &la) {
-            if best.as_ref().is_none_or(|(b, _)| sc > *b) {
-                best = Some((sc, cand));
-            }
-            if sc >= 84 {
-                break;
+        for (sc, cand) in rank_web_candidates(artist, title, duration, &la) {
+            if seen_urls.insert(cand.url.clone()) {
+                ranked_all.push((sc, cand));
             }
         }
-        if idx == 0 && best.as_ref().is_none_or(|(b, _)| *b < 76) {
+        let best_so_far = ranked_all.iter().map(|(s, _)| *s).max().unwrap_or(0);
+        if best_so_far >= 84 {
+            break;
+        }
+        if idx == 0 && best_so_far < 76 {
             let hm = search_hitmotop(a, q).await;
-            if let Some((sc, cand)) = pick_best_web_candidate(artist, title, duration, &hm) {
-                if best.as_ref().is_none_or(|(b, _)| sc > *b) {
-                    best = Some((sc, cand));
+            for (sc, cand) in rank_web_candidates(artist, title, duration, &hm) {
+                if seen_urls.insert(cand.url.clone()) {
+                    ranked_all.push((sc, cand));
                 }
             }
         }
-        if best.as_ref().is_some_and(|(b, _)| *b >= 76) {
+        if ranked_all.iter().map(|(s, _)| *s).max().unwrap_or(0) >= 78 {
             break;
         }
     }
 
-    let (_, winner) = best?;
-    if let Ok(mut map) = web_cache().lock() {
-        if map.len() > 128 {
-            map.retain(|_, v| now < v.expires_at);
-        }
-        map.insert(
-            key,
-            CachedWebTrack {
-                url: winner.url.clone(),
-                referer: winner.referer.clone(),
-                expires_at: Instant::now() + Duration::from_secs(600),
-            },
-        );
-    }
-    Some((winner.url, winner.referer))
+    ranked_all.sort_by(|a, b| b.0.cmp(&a.0));
+    ranked_all
+        .into_iter()
+        .take(4)
+        .map(|(_, c)| (c.url, c.referer))
+        .collect()
+}
+
+pub async fn resolve_audio(
+    a: &App,
+    artist: &str,
+    title: &str,
+    duration: u64,
+) -> Option<(String, String)> {
+    resolve_audio_candidates(a, artist, title, duration)
+        .await
+        .into_iter()
+        .next()
 }
 
 pub async fn stream_match(
@@ -333,14 +344,39 @@ pub async fn stream_match(
     duration: u64,
     headers: &HeaderMap,
 ) -> Api<Response> {
-    let Some((url, referer)) = resolve_audio(a, artist, title, duration).await else {
-        return Err(bad("Не удалось загрузить трек"));
-    };
-    let mut hdrs = headers.clone();
-    if let Ok(v) = referer.parse() {
-        hdrs.insert("x-ruztune-referer", v);
+    let key = format!(
+        "{}|{}",
+        super::normalize_text(artist),
+        super::normalize_text(title)
+    );
+    let cands = resolve_audio_candidates(a, artist, title, duration).await;
+    for (url, referer) in cands {
+        let mut hdrs = headers.clone();
+        if let Ok(v) = referer.parse() {
+            hdrs.insert("x-ruztune-referer", v);
+        }
+        if let Ok(resp) = media::proxy_url_with_mime(&url, &hdrs, false, None).await {
+            if let Ok(mut map) = web_cache().lock() {
+                let now = Instant::now();
+                if map.len() > 128 {
+                    map.retain(|_, v| now < v.expires_at);
+                }
+                map.insert(
+                    key,
+                    CachedWebTrack {
+                        url,
+                        referer,
+                        expires_at: now + Duration::from_secs(600),
+                    },
+                );
+            }
+            return Ok(resp);
+        }
     }
-    media::proxy_url_with_mime(&url, &hdrs, false, None).await
+    if let Ok(mut map) = web_cache().lock() {
+        map.remove(&key);
+    }
+    Err(bad("Не удалось загрузить трек"))
 }
 
 pub async fn fetch_bytes_match(
@@ -349,15 +385,23 @@ pub async fn fetch_bytes_match(
     title: &str,
     duration: u64,
 ) -> Api<Vec<u8>> {
-    let Some((url, referer)) = resolve_audio(a, artist, title, duration).await else {
-        return Err(bad("Не удалось загрузить трек"));
-    };
-    let mut hdrs = HeaderMap::new();
-    if let Ok(v) = referer.parse() {
-        hdrs.insert("x-ruztune-referer", v);
+    let cands = resolve_audio_candidates(a, artist, title, duration).await;
+    for (url, referer) in cands {
+        let mut hdrs = HeaderMap::new();
+        if let Ok(v) = referer.parse() {
+            hdrs.insert("x-ruztune-referer", v);
+        }
+        if let Ok(res) = media::fetch_remote_url(&url, &hdrs).await {
+            if res.status().is_success() {
+                if let Ok(bytes) = media::read_bounded(res).await {
+                    if !bytes.is_empty() {
+                        return Ok(bytes);
+                    }
+                }
+            }
+        }
     }
-    let res = media::fetch_remote_url(&url, &hdrs).await?;
-    media::read_bounded(res).await
+    Err(bad("Не удалось загрузить трек"))
 }
 
 #[cfg(test)]

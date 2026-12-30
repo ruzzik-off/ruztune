@@ -101,7 +101,7 @@ async function loadReleaseData() {
       const rel = await res.json();
       if (Array.isArray(rel.assets) && rel.assets.length > 0) {
         return {
-          tagName: rel.tag_name || "v0.2.6",
+          tagName: rel.tag_name || "v0.2.7",
           url: rel.html_url || RELEASES_PAGE,
           assets: rel.assets.map((a) => ({
             name: a.name,
@@ -125,6 +125,10 @@ if (footerLink && releaseData.tagName) {
 const featuresHeading = $("#features h2");
 if (featuresHeading && releaseData.tagName) {
   featuresHeading.textContent = `Уже в ${releaseData.tagName}`;
+}
+const sourcesBadge = $("#sources strong");
+if (sourcesBadge && releaseData.tagName) {
+  sourcesBadge.textContent = `УЖЕ В ${String(releaseData.tagName).toUpperCase()}`;
 }
 const asset = (ext) => assets.find((a) => a.name.endsWith(ext));
 const types = [
@@ -154,7 +158,7 @@ function select(id) {
       .map((ext) => {
         const a = asset(ext);
         if (!a) {
-          return `<div class="file"><div>${types[extensions.indexOf(ext)]}<small>Собирается в релизе ${releaseData.tagName || "v0.2.6"}...</small></div><a class="primary" href="${RELEASES_PAGE}">${icon("download")}Релизы</a></div>`;
+          return `<div class="file"><div>${types[extensions.indexOf(ext)]}<small>Собирается в релизе ${releaseData.tagName || "v0.2.7"}...</small></div><a class="primary" href="${RELEASES_PAGE}">${icon("download")}Релизы</a></div>`;
         }
         const sizeLabel = a.size ? ` · ${(a.size / 1e6).toFixed(1).replace(".", ",")} МБ` : "";
         return `<div class="file"><div>${types[extensions.indexOf(ext)]}${sizeLabel}<small>${a.name}</small></div><a class="primary" aria-label="Скачать ${a.name}" href="${a.url}">${icon("download")}Скачать</a></div>`;

@@ -8,7 +8,8 @@ pub const YTM_API: &str = "https://music.youtube.com/youtubei/v1";
 pub const YTM_WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 const YTM_CLIENT_VERSION: &str = "1.20260301.01.00";
 const YT_IOS_UA: &str = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
-const YT_VR_UA: &str = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+const YT_VR_UA: &str = "com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+const YT_TV_UA: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
 
 /// Pure-Rust RFC 3174 SHA-1 hex digest (zero external crates needed) for YouTube `SAPISIDHASH`.
 pub fn sha1_hex(data: &[u8]) -> String {
@@ -105,6 +106,7 @@ fn unix_now() -> u64 {
 struct YtCachedStream {
     url: String,
     mime: String,
+    ua: String,
     expires_at: Instant,
 }
 
@@ -1213,8 +1215,8 @@ pub async fn fetch_release_tracks(a: &App, release_id: &str) -> Api<Vec<Value>> 
     Ok(browse_tracks_paginated(a, release_id.trim(), auth, 2).await)
 }
 
-/// Resolve direct audio CDN URL from YouTube InnerTube `/player` (prefers AAC m4a for universal iOS/macOS/Win/Android playback).
-pub async fn resolve_audio_url(a: &App, video_id: &str) -> Api<(String, String)> {
+/// Resolve direct audio CDN URL + MIME + matching User-Agent from YouTube InnerTube `/player`.
+pub async fn resolve_audio_url(a: &App, video_id: &str) -> Api<(String, String, String)> {
     let clean = video_id.trim();
     if clean.is_empty() {
         return Err(bad("Некорректный ID трека YouTube Music"));
@@ -1223,7 +1225,7 @@ pub async fn resolve_audio_url(a: &App, video_id: &str) -> Api<(String, String)>
     if let Ok(map) = yt_stream_cache().lock() {
         if let Some(hit) = map.get(clean) {
             if now < hit.expires_at {
-                return Ok((hit.url.clone(), hit.mime.clone()));
+                return Ok((hit.url.clone(), hit.mime.clone(), hit.ua.clone()));
             }
         }
     }
@@ -1237,7 +1239,7 @@ pub async fn resolve_audio_url(a: &App, video_id: &str) -> Api<(String, String)>
                 "context": {
                     "client": {
                         "clientName": "ANDROID_VR",
-                        "clientVersion": "1.60.19",
+                        "clientVersion": "1.62.27",
                         "deviceMake": "Oculus",
                         "deviceModel": "Quest 3",
                         "osName": "Android",
@@ -1272,14 +1274,34 @@ pub async fn resolve_audio_url(a: &App, video_id: &str) -> Api<(String, String)>
                 "racyCheckOk": true
             }),
         ),
+        (
+            "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+            YT_TV_UA,
+            json!({
+                "videoId": clean,
+                "context": {
+                    "client": {
+                        "clientName": "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+                        "clientVersion": "2.0",
+                        "hl": "ru",
+                        "gl": "US"
+                    },
+                    "thirdParty": {
+                        "embedUrl": "https://www.youtube.com/"
+                    }
+                },
+                "contentCheckOk": true,
+                "racyCheckOk": true
+            }),
+        ),
     ];
 
-    let mut chosen: Option<(String, String)> = None;
+    let mut chosen: Option<(String, String, String)> = None;
     for (url, ua, payload) in clients {
         let Ok(res) = a
             .client
             .post(url)
-            .timeout(Duration::from_secs(7))
+            .timeout(Duration::from_secs(6))
             .header(header::USER_AGENT, ua)
             .json(&payload)
             .send()
@@ -1319,11 +1341,11 @@ pub async fn resolve_audio_url(a: &App, video_id: &str) -> Api<(String, String)>
             }
         }
         if let Some((_, u)) = best_mp4 {
-            chosen = Some((u, "audio/mp4".into()));
+            chosen = Some((u, "audio/mp4".into(), ua.to_owned()));
             break;
         }
         if let Some((_, u)) = best_webm {
-            chosen = Some((u, "audio/webm".into()));
+            chosen = Some((u, "audio/webm".into(), ua.to_owned()));
             break;
         }
         if let Some(hls) = val
@@ -1331,13 +1353,16 @@ pub async fn resolve_audio_url(a: &App, video_id: &str) -> Api<(String, String)>
             .and_then(Value::as_str)
             .filter(|s| s.starts_with("https://"))
         {
-            chosen = Some((hls.to_owned(), "application/vnd.apple.mpegurl".into()));
+            chosen = Some((
+                hls.to_owned(),
+                "application/vnd.apple.mpegurl".into(),
+                ua.to_owned(),
+            ));
             break;
         }
     }
 
-    let (cdn, mime) =
-        chosen.ok_or_else(|| bad("YouTube Music не вернул прямой аудиопоток (проверьте VPN)"))?;
+    let (cdn, mime, ua) = chosen.ok_or_else(|| bad("Не удалось загрузить трек"))?;
 
     if let Ok(mut map) = yt_stream_cache().lock() {
         if map.len() > 128 {
@@ -1348,11 +1373,33 @@ pub async fn resolve_audio_url(a: &App, video_id: &str) -> Api<(String, String)>
             YtCachedStream {
                 url: cdn.clone(),
                 mime: mime.clone(),
+                ua: ua.clone(),
                 expires_at: Instant::now() + Duration::from_secs(1200),
             },
         );
     }
-    Ok((cdn, mime))
+    Ok((cdn, mime, ua))
+}
+
+fn evict_cached_stream(video_id: &str) {
+    if let Ok(mut map) = yt_stream_cache().lock() {
+        map.remove(video_id.trim());
+    }
+}
+
+fn lookup_cached_meta(video_id: &str) -> Option<(String, String, u64)> {
+    let clean = video_id.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let guard = yt_lib_cache().lock().ok()?;
+    let (_, _, list) = guard.as_ref()?;
+    let hit = list.iter().find(|t| t["nativeId"].as_str() == Some(clean))?;
+    Some((
+        hit["artist"].as_str().unwrap_or("").to_owned(),
+        hit["title"].as_str().unwrap_or("").to_owned(),
+        hit["duration"].as_u64().unwrap_or(0),
+    ))
 }
 
 #[derive(Deserialize, Default)]
@@ -1369,20 +1416,40 @@ pub async fn stream(
     headers: HeaderMap,
     Query(q): Query<YtStreamQuery>,
 ) -> Api<Response> {
-    if let Ok((cdn, mime)) = resolve_audio_url(&a, &q.id).await {
-        if let Ok(mut resp) = media::proxy_url_with_mime(&cdn, &headers, false, Some(&mime)).await {
-            resp.headers_mut()
-                .insert("x-ruztune-playback-via", "youtube".parse().unwrap());
-            return Ok(resp);
+    if let Ok((cdn, mime, ua)) = resolve_audio_url(&a, &q.id).await {
+        let mut req_hdrs = headers.clone();
+        if let Ok(v) = ua.parse() {
+            req_hdrs.insert("x-ruztune-ua", v);
+        }
+        match media::proxy_url_with_mime(&cdn, &req_hdrs, false, Some(&mime)).await {
+            Ok(mut resp) => {
+                resp.headers_mut()
+                    .insert("x-ruztune-playback-via", "youtube".parse().unwrap());
+                return Ok(resp);
+            }
+            Err(_) => {
+                evict_cached_stream(&q.id);
+            }
         }
     }
-    // Universal Smart Fallback: play exact match from VK / Yandex / SoundCloud when YouTube is blocked or unavailable!
-    if !q.title.trim().is_empty() {
+    let (mut artist, mut title, mut dur) = (q.artist.trim().to_owned(), q.title.trim().to_owned(), q.duration);
+    if title.is_empty() {
+        if let Some((ca, ct, cd)) = lookup_cached_meta(&q.id) {
+            if artist.is_empty() {
+                artist = ca;
+            }
+            title = ct;
+            if dur == 0 {
+                dur = cd;
+            }
+        }
+    }
+    if !title.is_empty() {
         if let Ok(resp) = super::stream_via_cross_source(
             &a,
-            &q.artist,
-            &q.title,
-            q.duration,
+            &artist,
+            &title,
+            dur,
             "youtube",
             &headers,
         )
@@ -1401,22 +1468,33 @@ pub async fn fetch_download_bytes(
     title: &str,
     duration: u64,
 ) -> Api<(Vec<u8>, &'static str)> {
-    if let Ok((cdn, mime)) = resolve_audio_url(a, video_id).await {
-        if let Ok(bytes) = media::fetch_download_url(&cdn).await {
-            let ct = if mime.contains("mp4") {
-                "audio/mp4"
-            } else if mime.contains("webm") {
-                "audio/webm"
-            } else {
-                "audio/mpeg"
-            };
-            return Ok((bytes, ct));
+    if let Ok((cdn, mime, ua)) = resolve_audio_url(a, video_id).await {
+        let mut hdrs = HeaderMap::new();
+        if let Ok(v) = ua.parse() {
+            hdrs.insert("x-ruztune-ua", v);
         }
+        if let Ok(res) = media::fetch_remote_url(&cdn, &hdrs).await {
+            if res.status().is_success() {
+                if let Ok(bytes) = media::read_bounded(res).await {
+                    if !bytes.is_empty() {
+                        let ct = if mime.contains("mp4") {
+                            "audio/mp4"
+                        } else if mime.contains("webm") {
+                            "audio/webm"
+                        } else {
+                            "audio/mpeg"
+                        };
+                        return Ok((bytes, ct));
+                    }
+                }
+            }
+        }
+        evict_cached_stream(video_id);
     }
     if !title.trim().is_empty() {
         return super::download_bytes_via_cross_source(a, artist, title, duration, "youtube").await;
     }
-    Err(bad("Не удалось скачать трек YouTube Music"))
+    Err(bad("Не удалось скачать трек"))
 }
 
 #[cfg(test)]

@@ -207,6 +207,25 @@
     .vk-add-btn:active { transform: scale(0.9); }
     .vk-add-btn.hidden { display: none; }
 
+    /* Dislike (Thumbs Down) Button */
+    .dislike-hud-btn {
+      width: 30px; height: 30px; border-radius: 999px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: rgba(255, 255, 255, 0.06);
+      color: inherit; cursor: pointer; opacity: 0.85;
+      display: inline-flex; align-items: center; justify-content: center;
+      transition: all 0.22s var(--ease-ios);
+    }
+    .dislike-hud-btn:hover {
+      border-color: #f87171;
+      background: rgba(248, 113, 113, 0.18);
+      color: #f87171;
+      opacity: 1;
+      transform: scale(1.1);
+    }
+    .dislike-hud-btn:active { transform: scale(0.9); }
+    .dislike-hud-btn.hidden { display: none; }
+
     .close-btn {
       width: 26px; height: 26px; border-radius: 999px; flex-shrink: 0;
       border: none; background: rgba(255, 255, 255, 0.07);
@@ -243,6 +262,7 @@
       repeat: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>',
       plus: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>',
       check: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>',
+      dislike: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 15v4a3 3 0 0 0 3 3l4-9V2H5.72a2 2 0 0 0-2 1.7l-1.38 9a2 2 0 0 0 2 2.3z"/><path d="M17 2h2.67A2.31 2.31 0 0 1 22 4v7a2.31 2.31 0 0 1-2.33 2H17"/></svg>',
       close: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>',
     };
 
@@ -333,6 +353,7 @@
               <button class="ibtn" id="btnPrev" title="Предыдущий">${SVG.prev}</button>
               <button class="pbtn" id="btnPlay" title="Пауза / Старт">${SVG.play}</button>
               <button class="ibtn" id="btnNext" title="Следующий">${SVG.next}</button>
+              <button class="dislike-hud-btn" id="btnDislike" title="Не нравится — убрать из рекомендаций">${SVG.dislike}</button>
               <button class="vk-add-btn" id="btnVkToggle" title="Добавить в мою медиатеку">${SVG.plus}</button>
               <button class="close-btn" id="btnClose" title="Закрыть HUD">${SVG.close}</button>
             </div>
@@ -349,6 +370,7 @@
                 <div class="album" id="hudAlbum">RuzTune</div>
               </div>
               <div class="top-actions">
+                <button class="dislike-hud-btn" id="btnDislike" title="Не нравится — убрать из рекомендаций">${SVG.dislike}</button>
                 <button class="vk-add-btn" id="btnVkToggle" title="Добавить в мою медиатеку">${SVG.plus}</button>
                 <button class="close-btn" id="btnClose" title="Закрыть HUD">${SVG.close}</button>
               </div>
@@ -379,6 +401,7 @@
       document.getElementById("btnShuffle")?.addEventListener("click", (e) => { e.stopPropagation(); sendCmd("shuffle"); });
       document.getElementById("btnRepeat")?.addEventListener("click", (e) => { e.stopPropagation(); sendCmd("repeat"); });
       document.getElementById("btnVkToggle")?.addEventListener("click", (e) => { e.stopPropagation(); sendCmd("toggle_vk"); });
+      document.getElementById("btnDislike")?.addEventListener("click", (e) => { e.stopPropagation(); sendCmd("dislike"); });
       document.getElementById("btnClose")?.addEventListener("click", (e) => { e.stopPropagation(); hideHud(); });
 
       // Drag HUD smoothly by any non-button area
@@ -449,16 +472,21 @@
         const repBtn = document.getElementById("btnRepeat");
         if (repBtn) repBtn.className = "ibtn " + (np.repeat && np.repeat !== "off" ? "active" : "muted");
 
-        // VK Add / Remove (+) button — visible for VK tracks (when VK is connected)
+        // Add / Remove (+) button & Dislike button
         const vkBtn = document.getElementById("btnVkToggle");
         if (vkBtn) {
-          const canVkToggle = Boolean(np.vkConnected && !np.isRadio && np.vkOwnerId && np.vkAudioId);
+          const canVkToggle = Boolean(np.vkConnected && !np.isRadio && np.id);
           vkBtn.classList.toggle("hidden", !canVkToggle);
           vkBtn.classList.toggle("in-vk", Boolean(np.inVkLibrary));
           vkBtn.innerHTML = np.inVkLibrary ? SVG.check : SVG.plus;
           vkBtn.title = np.inVkLibrary
             ? "Убрать из моей медиатеки"
             : "Добавить в мою медиатеку";
+        }
+        const disBtn = document.getElementById("btnDislike");
+        if (disBtn) {
+          const canDislike = Boolean(np.id && !np.isRadio);
+          disBtn.classList.toggle("hidden", !canDislike);
         }
       } catch (e) {}
     }

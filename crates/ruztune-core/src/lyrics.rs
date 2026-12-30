@@ -2,7 +2,7 @@
 use super::*;
 use std::collections::{HashMap, HashSet};
 
-const LRCLIB_UA: &str = "RuzTune/0.2.6 (https://github.com/ruzzik-off/ruztune)";
+const LRCLIB_UA: &str = "RuzTune/0.2.7 (https://github.com/ruzzik-off/ruztune)";
 const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

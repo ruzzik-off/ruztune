@@ -20,6 +20,12 @@ export const api = {
   saveFavorite: (trackId, liked, trackMeta = null) =>
     jsonReq("/api/state/favorites", { method: "POST", body: JSON.stringify({ trackId, liked, trackMeta }) }),
 
+  addDislike: (mode, track) =>
+    jsonReq("/api/state/dislikes/add", { method: "POST", body: JSON.stringify({ mode, track }) }),
+
+  removeDislike: (mode, key) =>
+    jsonReq("/api/state/dislikes/remove", { method: "POST", body: JSON.stringify({ mode, key }) }),
+
   saveCustomPlaylists: (customPlaylists) =>
     jsonReq("/api/state/playlists", { method: "POST", body: JSON.stringify({ customPlaylists }) }),
 
@@ -110,8 +116,11 @@ export const api = {
   soundcloudDisconnect: () => jsonReq("/api/soundcloud/disconnect", { method: "POST", body: "{}" }),
   getSoundcloudPlaylistTracks: (playlistId) =>
     jsonReq("/api/soundcloud/playlist_tracks", { method: "POST", body: JSON.stringify({ playlistId: String(playlistId) }) }),
-  addSoundcloudTrack: (trackId) =>
-    jsonReq("/api/soundcloud/audio/add", { method: "POST", body: JSON.stringify({ trackId: String(trackId) }) }),
+  addSoundcloudTrack: (trackId, trackMeta = null) =>
+    jsonReq("/api/soundcloud/audio/add", {
+      method: "POST",
+      body: JSON.stringify({ trackId: String(trackId), ...(trackMeta ? { trackMeta } : {}) }),
+    }),
   deleteSoundcloudTrack: (trackId) =>
     jsonReq("/api/soundcloud/audio/delete", { method: "POST", body: JSON.stringify({ trackId: String(trackId) }) }),
   getSoundcloudCharts: () => jsonReq("/api/soundcloud/charts"),

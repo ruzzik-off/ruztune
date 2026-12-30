@@ -5,7 +5,7 @@ pub const SC_API: &str = "https://api-v2.soundcloud.com";
 pub const SC_WEB: &str = "https://soundcloud.com";
 pub const SC_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
-static SC_CLIENT_ID: std::sync::OnceLock<std::sync::Mutex<Option<(String, Instant)>>> =
+static SC_CLIENT_ID: std::sync::OnceLock<std::sync::Mutex<Option<(String, String, Instant)>>> =
     std::sync::OnceLock::new();
 
 #[derive(Clone)]
@@ -55,14 +55,28 @@ fn extract_asset_script_urls(html: &str) -> Vec<String> {
     urls
 }
 
-pub async fn get_client_id(a: &App, force_refresh: bool) -> Api<String> {
+fn extract_app_version(html: &str) -> String {
+    if let Some((_, tail)) = html.split_once("__sc_version") {
+        if let Some((_, after_q)) = tail.split_once('"') {
+            if let Some((ver, _)) = after_q.split_once('"') {
+                let clean = ver.trim();
+                if !clean.is_empty() && clean.len() <= 24 {
+                    return clean.to_owned();
+                }
+            }
+        }
+    }
+    "1798453537".to_owned()
+}
+
+pub async fn get_client_info(a: &App, force_refresh: bool) -> Api<(String, String)> {
     let cache = SC_CLIENT_ID.get_or_init(|| std::sync::Mutex::new(None));
     let now = Instant::now();
     if !force_refresh {
         if let Ok(guard) = cache.lock() {
-            if let Some((cid, ts)) = guard.as_ref() {
+            if let Some((cid, app_ver, ts)) = guard.as_ref() {
                 if now.duration_since(*ts) < Duration::from_secs(12 * 3600) {
-                    return Ok(cid.clone());
+                    return Ok((cid.clone(), app_ver.clone()));
                 }
             }
         }
@@ -76,6 +90,7 @@ pub async fn get_client_id(a: &App, force_refresh: bool) -> Api<String> {
         .error_for_status()?
         .text()
         .await?;
+    let app_ver = extract_app_version(&html);
     let mut scripts = extract_asset_script_urls(&html);
     scripts.reverse();
     for script_url in scripts.into_iter().take(6) {
@@ -89,14 +104,18 @@ pub async fn get_client_id(a: &App, force_refresh: bool) -> Api<String> {
             if let Ok(js) = res.text().await {
                 if let Some(cid) = extract_client_id_from_js(&js) {
                     if let Ok(mut guard) = cache.lock() {
-                        *guard = Some((cid.clone(), Instant::now()));
+                        *guard = Some((cid.clone(), app_ver.clone(), Instant::now()));
                     }
-                    return Ok(cid);
+                    return Ok((cid, app_ver));
                 }
             }
         }
     }
     Err(bad("Не удалось инициализировать SoundCloud"))
+}
+
+pub async fn get_client_id(a: &App, force_refresh: bool) -> Api<String> {
+    get_client_info(a, force_refresh).await.map(|(cid, _)| cid)
 }
 
 async fn get_saved_oauth(a: &App) -> (String, i64) {
@@ -259,7 +278,7 @@ pub async fn library_cached(a: &App) -> Vec<Value> {
     }
     let path = format!("/users/{uid}/track_likes");
     let q = [("limit", "200".to_owned())];
-    let list: Vec<Value> = sc_get(a, &path, &q, Some(&tok))
+    let mut list: Vec<Value> = sc_get(a, &path, &q, Some(&tok))
         .await
         .ok()
         .and_then(|v| v["collection"].as_array().cloned())
@@ -267,6 +286,33 @@ pub async fn library_cached(a: &App) -> Vec<Value> {
         .into_iter()
         .filter_map(|item| item.get("track").and_then(normalize_track))
         .collect();
+    let (local_likes, local_unlikes) = {
+        let s = a.state.lock().await;
+        let sc = &s["providers"]["soundcloud"];
+        let likes = sc["localLikes"].as_array().cloned().unwrap_or_default();
+        let unlikes: HashSet<String> = sc["localUnlikes"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        (likes, unlikes)
+    };
+    if !local_unlikes.is_empty() {
+        list.retain(|t| {
+            let nid = t["nativeId"].as_str().unwrap_or("");
+            !local_unlikes.contains(nid)
+        });
+    }
+    let mut seen_ids: HashSet<Value> = list.iter().map(|t| t["id"].clone()).collect();
+    for lt in local_likes.into_iter().rev() {
+        let nid = lt["nativeId"].as_str().unwrap_or("");
+        if !nid.is_empty() && !local_unlikes.contains(nid) && seen_ids.insert(lt["id"].clone()) {
+            list.insert(0, lt);
+        }
+    }
     if !list.is_empty() {
         if let Ok(mut guard) = sc_lib_cache().lock() {
             *guard = Some((tok, Instant::now(), list.clone()));
@@ -310,11 +356,15 @@ pub async fn connect(State(a): State<Shared>, Json(req): Json<ScConnectReq>) -> 
             if !s["providers"].is_object() {
                 s["providers"] = json!({});
             }
+            let prev_local_likes = s["providers"]["soundcloud"]["localLikes"].clone();
+            let prev_local_unlikes = s["providers"]["soundcloud"]["localUnlikes"].clone();
             s["providers"]["soundcloud"] = json!({
                 "oauthToken": tok,
                 "userId": uid,
                 "username": username,
-                "avatar": avatar
+                "avatar": avatar,
+                "localLikes": if prev_local_likes.is_array() { prev_local_likes } else { json!([]) },
+                "localUnlikes": if prev_local_unlikes.is_array() { prev_local_unlikes } else { json!([]) }
             });
         })
         .await?;
@@ -390,6 +440,33 @@ pub async fn connect(State(a): State<Shared>, Json(req): Json<ScConnectReq>) -> 
                 .as_str()
                 .filter(|s| s.starts_with(SC_API))
                 .map(str::to_owned);
+        }
+    }
+    // Merge locally persisted SoundCloud likes/unlikes so tracks added in RuzTune stay in the library reliably
+    let (local_likes, local_unlikes) = {
+        let s = a.state.lock().await;
+        let sc = &s["providers"]["soundcloud"];
+        let likes = sc["localLikes"].as_array().cloned().unwrap_or_default();
+        let unlikes: HashSet<String> = sc["localUnlikes"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        (likes, unlikes)
+    };
+    if !local_unlikes.is_empty() {
+        tracks.retain(|t| {
+            let nid = t["nativeId"].as_str().unwrap_or("");
+            !local_unlikes.contains(nid)
+        });
+    }
+    for lt in local_likes.into_iter().rev() {
+        let nid = lt["nativeId"].as_str().unwrap_or("");
+        if !nid.is_empty() && !local_unlikes.contains(nid) && seen_t.insert(lt["id"].clone()) {
+            tracks.insert(0, lt);
         }
     }
     if !tracks.is_empty() {
@@ -925,40 +1002,115 @@ pub async fn discover_internal(
 }
 
 pub async fn charts(State(a): State<Shared>) -> Api {
-    let tracks = charts_internal(&a, "trending", "soundcloud:genres:all-music", 40).await;
+    let dislikes = a.state.lock().await["dislikes"].clone();
+    let tracks: Vec<Value> = charts_internal(&a, "trending", "soundcloud:genres:all-music", 40)
+        .await
+        .into_iter()
+        .filter(|t| !crate::library::is_track_disliked(&dislikes, t))
+        .collect();
     if !tracks.is_empty() {
         return Ok(Json(json!({ "ok": true, "tracks": tracks })));
     }
-    let fallback = search_internal(&a, "phonk electronic remix 2026", 30).await;
+    let fallback: Vec<Value> = search_internal(&a, "phonk electronic remix 2026", 30)
+        .await
+        .into_iter()
+        .filter(|t| !crate::library::is_track_disliked(&dislikes, t))
+        .collect();
     Ok(Json(json!({ "ok": true, "tracks": fallback })))
 }
 
 pub async fn like_internal(a: &App, track_id: &str, liked: bool) -> bool {
-    let (tok, uid) = get_saved_oauth(a).await;
-    if tok.is_empty() || uid <= 0 || track_id.trim().is_empty() {
+    let clean_id = track_id.trim();
+    if clean_id.is_empty() {
         return false;
     }
-    let Ok(cid) = get_client_id(a, false).await else {
+    let (tok, mut uid) = get_saved_oauth(a).await;
+    if tok.is_empty() {
         return false;
-    };
-    let url = format!("{SC_API}/users/{uid}/track_likes/{}", track_id.trim());
-    let req = if liked {
-        a.client.put(&url)
-    } else {
-        a.client.delete(&url)
-    };
-    req.header(header::USER_AGENT, SC_UA)
-        .header(header::AUTHORIZATION, format!("OAuth {tok}"))
-        .query(&[("client_id", cid.as_str())])
-        .send()
-        .await
-        .is_ok_and(|r| r.status().is_success())
+    }
+    if uid <= 0 {
+        if let Ok(me) = sc_get(a, "/me", &[], Some(&tok)).await {
+            if let Some(id) = me["id"].as_i64().filter(|&n| n > 0) {
+                uid = id;
+                let _ = a
+                    .update(|s| {
+                        if s["providers"]["soundcloud"].is_object() {
+                            s["providers"]["soundcloud"]["userId"] = json!(id);
+                        }
+                    })
+                    .await;
+            }
+        }
+    }
+    if uid <= 0 {
+        return false;
+    }
+
+    for attempt in 0..2 {
+        let Ok((cid, app_ver)) = get_client_info(a, attempt == 1).await else {
+            break;
+        };
+        let v2_url = format!("{SC_API}/users/{uid}/track_likes/{clean_id}");
+        for auth_scheme in ["OAuth", "Bearer"] {
+            let auth_hdr = format!("{auth_scheme} {tok}");
+            let req = if liked {
+                a.client.put(&v2_url).body("")
+            } else {
+                a.client.delete(&v2_url)
+            };
+            if let Ok(res) = req
+                .header(header::USER_AGENT, SC_UA)
+                .header(header::ORIGIN, SC_WEB)
+                .header(header::REFERER, format!("{SC_WEB}/"))
+                .header(header::ACCEPT, "application/json, text/javascript, */*; q=0.01")
+                .header(header::AUTHORIZATION, &auth_hdr)
+                .query(&[
+                    ("client_id", cid.as_str()),
+                    ("app_version", app_ver.as_str()),
+                    ("app_locale", "en"),
+                ])
+                .send()
+                .await
+            {
+                if res.status().is_success() {
+                    if let Ok(mut guard) = sc_lib_cache().lock() {
+                        *guard = None;
+                    }
+                    return true;
+                }
+            }
+        }
+        // Secondary official SoundCloud endpoint (`POST/DELETE api.soundcloud.com/likes/tracks/{id}`)
+        let v1_url = format!("https://api.soundcloud.com/likes/tracks/{clean_id}");
+        let req1 = if liked {
+            a.client.post(&v1_url).body("")
+        } else {
+            a.client.delete(&v1_url)
+        };
+        if let Ok(res) = req1
+            .header(header::USER_AGENT, SC_UA)
+            .header(header::ACCEPT, "application/json; charset=utf-8")
+            .header(header::AUTHORIZATION, format!("OAuth {tok}"))
+            .query(&[("client_id", cid.as_str())])
+            .send()
+            .await
+        {
+            if res.status().is_success() {
+                if let Ok(mut guard) = sc_lib_cache().lock() {
+                    *guard = None;
+                }
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ScTrackReq {
     pub track_id: String,
+    pub track_meta: Option<Value>,
 }
 
 pub async fn modify_like(
@@ -971,10 +1123,65 @@ pub async fn modify_like(
         "delete" | "remove" => false,
         _ => return Err(bad("Unknown action")),
     };
-    if !like_internal(&a, &req.track_id, liked).await {
-        return Err(bad("Не удалось обновить лайки SoundCloud"));
+    let clean_id = req.track_id.trim().to_owned();
+    if clean_id.is_empty() {
+        return Err(bad("Некорректный трек SoundCloud"));
     }
-    Ok(ok())
+    let remote_ok = like_internal(&a, &clean_id, liked).await;
+    // Persist into local SoundCloud library overlay so adding/removing tracks works reliably
+    // even if SoundCloud's upstream WAF blocks a direct write from the user's region/IP.
+    let mut track_val = req.track_meta;
+    if liked && track_val.is_none() {
+        let (tok, _) = get_saved_oauth(&a).await;
+        let auth = if tok.is_empty() { None } else { Some(tok.as_str()) };
+        if let Ok(raw) = sc_get(&a, &format!("/tracks/{clean_id}"), &[], auth).await {
+            track_val = normalize_track(&raw);
+        }
+    }
+    let _ = a
+        .update(|s| {
+            if !s["providers"].is_object() {
+                s["providers"] = json!({});
+            }
+            if !s["providers"]["soundcloud"].is_object() {
+                s["providers"]["soundcloud"] = json!({});
+            }
+            if !s["providers"]["soundcloud"]["localLikes"].is_array() {
+                s["providers"]["soundcloud"]["localLikes"] = json!([]);
+            }
+            if !s["providers"]["soundcloud"]["localUnlikes"].is_array() {
+                s["providers"]["soundcloud"]["localUnlikes"] = json!([]);
+            }
+            if liked {
+                if let Some(unlikes) = s["providers"]["soundcloud"]["localUnlikes"].as_array_mut() {
+                    unlikes.retain(|v| v.as_str() != Some(clean_id.as_str()));
+                }
+                if !remote_ok {
+                    if let Some(t) = track_val.clone() {
+                        if let Some(likes) = s["providers"]["soundcloud"]["localLikes"].as_array_mut() {
+                            likes.retain(|v| v["nativeId"].as_str() != Some(clean_id.as_str()));
+                            likes.insert(0, t);
+                        }
+                    }
+                }
+            } else {
+                if let Some(likes) = s["providers"]["soundcloud"]["localLikes"].as_array_mut() {
+                    likes.retain(|v| v["nativeId"].as_str() != Some(clean_id.as_str()));
+                }
+                if !remote_ok {
+                    if let Some(unlikes) = s["providers"]["soundcloud"]["localUnlikes"].as_array_mut() {
+                        if !unlikes.iter().any(|v| v.as_str() == Some(clean_id.as_str())) {
+                            unlikes.push(json!(clean_id));
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+    if let Ok(mut guard) = sc_lib_cache().lock() {
+        *guard = None;
+    }
+    Ok(Json(json!({ "ok": true, "syncedRemote": remote_ok })))
 }
 
 fn transcoding_priority(t: &Value) -> u8 {

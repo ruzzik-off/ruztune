@@ -63,6 +63,7 @@ pub enum PlayerCommand {
     Shuffle,
     Repeat,
     ToggleVk,
+    Dislike,
 }
 
 pub trait PlatformBridge: Send + Sync + 'static {
@@ -236,6 +237,8 @@ async fn serve(
         .route("/api/state/settings", post(library::settings))
         .route("/api/state/playlists", post(library::playlists))
         .route("/api/state/favorites", post(library::favorite))
+        .route("/api/state/dislikes/add", post(library::dislike_add))
+        .route("/api/state/dislikes/remove", post(library::dislike_remove))
         .route(
             "/api/local/upload",
             post(library::upload).layer(DefaultBodyLimit::max(library::MAX)),

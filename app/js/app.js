@@ -208,6 +208,7 @@ const state = {
   customPlaylists: [],
   likedIds: new Set(),
   likedTracksCache: {},
+  dislikes: { tracks: [], artists: [], similar: [] },
   activePlaylistId: null,
   activeMixView: null, // MixSection when user opens a mix
 
@@ -276,6 +277,9 @@ const SVG = {
   repeat: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>`,
   heart: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>`,
   heartFill: `<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>`,
+  dislike: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path d="M10 15v4a3 3 0 0 0 3 3l4-9V2H5.72a2 2 0 0 0-2 1.7l-1.38 9a2 2 0 0 0 2 2.3z"/><path d="M17 2h2.67A2.31 2.31 0 0 1 22 4v7a2.31 2.31 0 0 1-2.33 2H17"/></svg>`,
+  userBan: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="7" r="4"/><path d="M2 21v-2a4 4 0 0 1 4-4h6"/><circle cx="18" cy="17" r="4"/><line x1="15.2" y1="14.2" x2="20.8" y2="19.8"/></svg>`,
+  similarOff: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3l18 18"/><path d="M9 18V9.5"/><path d="M12.5 6.4 21 5v10"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>`,
   volume: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07" stroke-linecap="round"/></svg>`,
   volumeMute: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>`,
   pip: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="4" width="20" height="16" rx="4"/><rect x="11" y="11" width="8" height="6" rx="2" fill="currentColor"/></svg>`,
@@ -430,9 +434,28 @@ function formatHotkeyLabel(combo) {
   return mac ? parts.join(" ") : parts.join(" + ");
 }
 
-function showToast(msg, duration = 3200) {
+function showToast(msg, duration = 3200, opts = null) {
   const toast = document.getElementById("appToast");
-  document.getElementById("appToastText").textContent = msg;
+  const txt = document.getElementById("appToastText");
+  const actBtn = document.getElementById("appToastAction");
+  if (!toast || !txt) return;
+  txt.textContent = msg;
+  if (actBtn) {
+    if (opts && opts.actionLabel && typeof opts.onAction === "function") {
+      actBtn.textContent = opts.actionLabel;
+      actBtn.classList.remove("hidden");
+      actBtn.onclick = (e) => {
+        e.stopPropagation();
+        toast.classList.remove("show");
+        clearTimeout(showToast._t);
+        opts.onAction();
+      };
+    } else {
+      actBtn.textContent = "";
+      actBtn.classList.add("hidden");
+      actBtn.onclick = null;
+    }
+  }
   toast.classList.add("show");
   clearTimeout(showToast._t);
   if (duration > 0) showToast._t = setTimeout(() => toast.classList.remove("show"), duration);
@@ -1016,10 +1039,11 @@ async function toggleTrackInProvider(track) {
         showToast(`Убрано из SoundCloud: «${track.title}»`);
         syncTrackLikeAcrossServices(track, false);
       } else {
-        await api.addSoundcloudTrack(track.nativeId);
+        await api.addSoundcloudTrack(track.nativeId, track);
         if (!state.scTracks.some((t) => t.id === track.id)) state.scTracks.unshift(track);
         pushNowPlayingToBackend(true);
-        updatePlaybackUIOnly();
+        if (state.tab === "library") renderApp(false);
+        else updatePlaybackUIOnly();
         showToast(`Добавлено в SoundCloud: «${track.title}»`);
         syncTrackLikeAcrossServices(track, true);
       }
@@ -1114,6 +1138,396 @@ async function toggleTrackInProvider(track) {
 
 async function toggleTrackInVk(track) {
   return toggleTrackInProvider(track);
+}
+
+// ===== Dislike ("Не нравится") System with Hold/Long-Press Action Menu =====
+function normalizeDislikeText(s) {
+  return String(s || "")
+    .toLowerCase()
+    .replace(/ё/g, "е")
+    .replace(/ъ/g, "ь")
+    .replace(/\([^)]*\)|\[[^\]]*\]/g, " ")
+    .replace(/[^a-zа-я0-9]+/gi, " ")
+    .trim()
+    .replace(/\s+/g, " ");
+}
+
+function splitDislikeArtists(raw) {
+  const s = String(raw || "")
+    .replace(/\s+(?:feat\.?|ft\.?|x|×|&)\s+/gi, "\n")
+    .replace(/[;,]/g, "\n");
+  const out = [];
+  const seen = new Set();
+  for (const part of s.split("\n")) {
+    const clean = part.trim().replace(/^[\(\[]+|[\)\]]+$/g, "").trim();
+    if (!clean) continue;
+    const k = clean.toLowerCase();
+    if (!seen.has(k)) {
+      seen.add(k);
+      out.push(clean);
+    }
+  }
+  return out.length > 0 ? out : String(raw || "").trim() ? [String(raw).trim()] : [];
+}
+
+function getPrimaryArtistName(raw) {
+  return splitDislikeArtists(raw)[0] || String(raw || "").trim() || "Исполнитель";
+}
+
+function normalizeDislikeTrackKey(track) {
+  if (!track) return "";
+  const a = normalizeDislikeText(track.artist);
+  const t = normalizeDislikeText(track.title);
+  return a || t ? `${a}|${t}` : "";
+}
+
+function isTrackDislikedClient(track) {
+  if (!track || track.isRadio) return false;
+  const d = state.dislikes;
+  if (!d) return false;
+  const tid = String(track.id || "");
+  const tkey = normalizeDislikeTrackKey(track);
+  const artistKeys = [normalizeDislikeText(track.artist), ...splitDislikeArtists(track.artist).map(normalizeDislikeText)].filter(Boolean);
+  const albNorm = normalizeDislikeText(track.album);
+  const trackGid = Number(track.genreId || track.genre_id || 0);
+
+  if (Array.isArray(d.tracks)) {
+    for (const it of d.tracks) {
+      if ((tid && it.id === tid) || (tkey && it.key && it.key === tkey)) return true;
+    }
+  }
+  if (Array.isArray(d.artists)) {
+    for (const it of d.artists) {
+      if (it.key && artistKeys.includes(it.key)) return true;
+    }
+  }
+  if (Array.isArray(d.similar)) {
+    for (const it of d.similar) {
+      if ((tid && it.trackId === tid) || (tkey && it.trackKey && it.trackKey === tkey)) return true;
+      if (it.artistKey && artistKeys.includes(it.artistKey)) return true;
+      if (it.albumKey && albNorm && it.albumKey === albNorm) return true;
+      if (Array.isArray(it.relatedTrackKeys) && tkey && it.relatedTrackKeys.includes(tkey)) return true;
+      if (Array.isArray(it.relatedArtists) && it.relatedArtists.length > 0) {
+        if (it.relatedArtists.some((ra) => artistKeys.includes(ra))) return true;
+      } else if (it.genreId && it.genreId !== 18 && it.genreId !== 22 && trackGid === Number(it.genreId)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function purgeDislikedFromMemory() {
+  const keep = (t) => !isTrackDislikedClient(t);
+  if (state.mixes) {
+    if (Array.isArray(state.mixes.hero?.tracks)) {
+      state.mixes.hero.tracks = state.mixes.hero.tracks.filter(keep);
+      state.mixes.hero.trackCount = state.mixes.hero.tracks.length;
+    }
+    if (Array.isArray(state.mixes.sections)) {
+      for (const sec of state.mixes.sections) {
+        if (Array.isArray(sec.tracks)) {
+          sec.tracks = sec.tracks.filter(keep);
+          sec.trackCount = sec.tracks.length;
+        }
+      }
+    }
+    if (Array.isArray(state.mixes.similar)) {
+      state.mixes.similar = state.mixes.similar.filter(keep);
+    }
+  }
+  if (Array.isArray(state.ymWave)) state.ymWave = state.ymWave.filter(keep);
+  if (Array.isArray(state.scCharts)) state.scCharts = state.scCharts.filter(keep);
+  if (state.activeMixView && Array.isArray(state.activeMixView.tracks)) {
+    state.activeMixView.tracks = state.activeMixView.tracks.filter(keep);
+    state.activeMixView.trackCount = state.activeMixView.tracks.length;
+  }
+}
+
+async function removeTrackFromLibraryQuietly(track) {
+  if (!track || track.isRadio) return false;
+  let removed = false;
+  const tasks = [];
+
+  // Remove from Favorites if liked
+  const likedIds = getLikedMatchIds(track);
+  if (likedIds.length > 0) {
+    removed = true;
+    for (const id of likedIds) {
+      state.likedIds.delete(id);
+      delete state.likedTracksCache[id];
+      tasks.push(api.saveFavorite(id, false, null).catch(() => {}));
+    }
+    _likedRevision++;
+  }
+
+  // Remove from any connected service library where this song exists
+  const vkHit = findMyVkTrack(track);
+  if (vkHit && state.vkToken && vkHit.vkOwnerId && vkHit.vkAudioId) {
+    removed = true;
+    state.vkTracks = state.vkTracks.filter((t) => t.id !== vkHit.id);
+    state.vkTotalCount = Math.max(0, state.vkTotalCount - 1);
+    tasks.push(api.deleteVkTrack(state.vkToken, vkHit.vkOwnerId, vkHit.vkAudioId).catch(() => {}));
+  }
+  const nk = trackNormKey(track);
+  const ymHit = state.ymTracks.find((t) => t.id === track.id || (nk && trackNormKey(t) === nk));
+  if (ymHit && state.ymUser) {
+    removed = true;
+    state.ymTracks = state.ymTracks.filter((t) => t.id !== ymHit.id);
+    tasks.push(api.deleteYandexTrack(ymHit.nativeId || track.nativeId).catch(() => {}));
+  }
+  const ytHit = state.ytTracks.find((t) => t.id === track.id || (nk && trackNormKey(t) === nk));
+  if (ytHit && state.ytUser) {
+    removed = true;
+    state.ytTracks = state.ytTracks.filter((t) => t.id !== ytHit.id);
+    tasks.push(api.deleteYoutubeTrack(ytHit.nativeId || track.nativeId).catch(() => {}));
+  }
+  const scHit = state.scTracks.find((t) => t.id === track.id || (nk && trackNormKey(t) === nk));
+  if (scHit && state.scUser) {
+    removed = true;
+    state.scTracks = state.scTracks.filter((t) => t.id !== scHit.id);
+    tasks.push(api.deleteSoundcloudTrack(scHit.nativeId || track.nativeId).catch(() => {}));
+  }
+  const spHit = state.spTracks.find((t) => t.id === track.id || (nk && trackNormKey(t) === nk));
+  if (spHit && state.spUser) {
+    removed = true;
+    state.spTracks = state.spTracks.filter((t) => t.id !== spHit.id);
+    tasks.push(api.deleteSpotifyTrack(spHit.nativeId || track.nativeId).catch(() => {}));
+  }
+
+  if (tasks.length > 0) await Promise.allSettled(tasks);
+  return removed;
+}
+
+function closeDislikeMenu() {
+  document.getElementById("dislikeMenuBackdrop")?.remove();
+  document.getElementById("dislikeMenuPopover")?.remove();
+}
+
+function openDislikeMenu(anchorEl, track) {
+  closeDislikeMenu();
+  if (!track || track.isRadio) return;
+
+  const primaryArtist = getPrimaryArtistName(track.artist);
+  const backdrop = document.createElement("div");
+  backdrop.id = "dislikeMenuBackdrop";
+  backdrop.className = "dislike-menu-backdrop";
+  backdrop.addEventListener("click", (e) => {
+    e.stopPropagation();
+    closeDislikeMenu();
+  });
+
+  const pop = document.createElement("div");
+  pop.id = "dislikeMenuPopover";
+  pop.className = "dislike-menu-popover";
+  pop.setAttribute("role", "menu");
+  pop.innerHTML = `
+    <div class="dislike-menu-head">
+      <span class="dislike-menu-title">${escapeHtml(track.title || "Трек")}</span>
+      <span class="dislike-menu-sub">${escapeHtml(track.artist || "")}</span>
+    </div>
+    <button class="dislike-menu-item is-default" type="button" data-dislike-mode="track">
+      <span class="dislike-menu-ic">${SVG.dislike}</span>
+      <span class="dislike-menu-copy">
+        <span class="dislike-menu-lbl">Убрать эту песню из рекомендаций</span>
+        <span class="dislike-menu-hint">По умолчанию · уберёт и из «Моей музыки»</span>
+      </span>
+    </button>
+    <button class="dislike-menu-item" type="button" data-dislike-mode="artist">
+      <span class="dislike-menu-ic">${SVG.userBan}</span>
+      <span class="dislike-menu-copy">
+        <span class="dislike-menu-lbl">Убрать этого автора</span>
+        <span class="dislike-menu-hint">${escapeHtml(primaryArtist)}</span>
+      </span>
+    </button>
+    <button class="dislike-menu-item" type="button" data-dislike-mode="similar">
+      <span class="dislike-menu-ic">${SVG.similarOff}</span>
+      <span class="dislike-menu-copy">
+        <span class="dislike-menu-lbl">Убрать похожие песни</span>
+        <span class="dislike-menu-hint">Скрыть похожие треки и исполнителей</span>
+      </span>
+    </button>
+  `;
+
+  pop.addEventListener("click", (e) => e.stopPropagation());
+  pop.querySelectorAll("[data-dislike-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const mode = btn.getAttribute("data-dislike-mode") || "track";
+      closeDislikeMenu();
+      applyDislike(track, mode);
+    });
+  });
+
+  document.body.appendChild(backdrop);
+  document.body.appendChild(pop);
+
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const popRect = pop.getBoundingClientRect();
+  const rect = anchorEl?.getBoundingClientRect() || { left: vw / 2, top: vh / 2, right: vw / 2, bottom: vh / 2, width: 0, height: 0 };
+
+  let left = rect.left + rect.width / 2 - popRect.width / 2;
+  left = Math.max(12, Math.min(vw - popRect.width - 12, left));
+  let top = rect.top - popRect.height - 10;
+  if (top < 14) top = Math.min(vh - popRect.height - 14, rect.bottom + 10);
+
+  pop.style.left = `${Math.round(left)}px`;
+  pop.style.top = `${Math.round(top)}px`;
+  requestAnimationFrame(() => pop.classList.add("open"));
+}
+
+function attachDislikeInteractions(btn, getTrack) {
+  if (!btn || btn.dataset.dislikeBound === "1") return;
+  btn.dataset.dislikeBound = "1";
+  let holdTimer = null;
+  let longPressed = false;
+  let suppressNextClick = false;
+  let startX = 0;
+  let startY = 0;
+
+  const clearHold = () => {
+    clearTimeout(holdTimer);
+    holdTimer = null;
+    btn.classList.remove("holding");
+  };
+
+  btn.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 && e.pointerType === "mouse") return;
+    const tr = getTrack();
+    if (!tr || tr.isRadio) return;
+    longPressed = false;
+    startX = e.clientX;
+    startY = e.clientY;
+    btn.classList.add("holding");
+    clearTimeout(holdTimer);
+    holdTimer = setTimeout(() => {
+      holdTimer = null;
+      longPressed = true;
+      suppressNextClick = true;
+      btn.classList.remove("holding");
+      try { navigator.vibrate?.(15); } catch {}
+      openDislikeMenu(btn, tr);
+    }, 420);
+  });
+
+  btn.addEventListener("pointermove", (e) => {
+    if (!holdTimer) return;
+    if (Math.hypot(e.clientX - startX, e.clientY - startY) > 10) clearHold();
+  });
+
+  btn.addEventListener("pointerup", () => clearHold());
+  btn.addEventListener("pointercancel", () => clearHold());
+  btn.addEventListener("pointerleave", () => clearHold());
+
+  btn.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    clearHold();
+    const tr = getTrack();
+    if (tr && !tr.isRadio) openDislikeMenu(btn, tr);
+  });
+
+  btn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (suppressNextClick || longPressed) {
+      suppressNextClick = false;
+      longPressed = false;
+      return;
+    }
+    const tr = getTrack();
+    if (tr && !tr.isRadio) applyDislike(tr, "track");
+  });
+}
+
+async function removeDislikeEntry(mode, key, silent = false) {
+  try {
+    const res = await api.removeDislike(mode, key);
+    if (res?.dislikes) state.dislikes = res.dislikes;
+    if (!silent) {
+      showToast("Возвращено в рекомендации", 2400);
+      loadDailyMixes(false);
+    }
+    if (state.tab === "settings") renderApp(false);
+  } catch (err) {
+    if (!silent) showToast(`Не удалось вернуть: ${err.message}`);
+  }
+}
+
+async function applyDislike(track, mode = "track") {
+  if (!track || track.isRadio) return;
+  closeDislikeMenu();
+
+  const safeMode = mode === "artist" || mode === "similar" ? mode : "track";
+  const primaryArtist = getPrimaryArtistName(track.artist);
+  const tkey = normalizeDislikeTrackKey(track);
+  const wasCurrent = Boolean(
+    state.currentItem &&
+      !state.currentItem.isRadio &&
+      (state.currentItem.id === track.id || (tkey && normalizeDislikeTrackKey(state.currentItem) === tkey))
+  );
+
+  // Determine next track before pruning queue
+  let nextTrack = null;
+  const prevQueue = Array.isArray(state.activeQueue) ? [...state.activeQueue] : [];
+  const curIdx = prevQueue.findIndex((t) => t.id === track.id);
+
+  let savedKey = "";
+  try {
+    const res = await api.addDislike(safeMode, track);
+    if (res?.dislikes) state.dislikes = res.dislikes;
+    savedKey = res?.key || "";
+  } catch (err) {
+    showToast(`Не удалось скрыть трек: ${err.message}`);
+    return;
+  }
+
+  const removedFromLib = await removeTrackFromLibraryQuietly(track);
+  purgeDislikedFromMemory();
+
+  const nextQueue = prevQueue.filter((t) => !isTrackDislikedClient(t));
+  state.activeQueue = nextQueue;
+
+  if (wasCurrent) {
+    if (nextQueue.length > 0) {
+      if (state.settings.shuffle) {
+        nextTrack = nextQueue[Math.floor(Math.random() * nextQueue.length)];
+      } else {
+        const targetIdx = curIdx >= 0 ? Math.min(curIdx, nextQueue.length - 1) : 0;
+        nextTrack = nextQueue[targetIdx];
+      }
+      playTrack(nextTrack, nextQueue, Boolean(track._fromMix));
+    } else {
+      stopAudioCompletely();
+      state.currentItem = null;
+      state.isPlaying = false;
+      pushNowPlayingToBackend(true);
+    }
+  } else {
+    pushNowPlayingToBackend(true);
+  }
+
+  renderApp(false);
+  if (state.fullPlayerOpen) renderMobileFullPlayer();
+
+  let msg = removedFromLib
+    ? `Убрано из вашей музыки и рекомендаций: «${track.title}»`
+    : `Убрано из рекомендаций: «${track.title}»`;
+  if (safeMode === "artist") {
+    msg = `Автор «${primaryArtist}» скрыт из рекомендаций`;
+  } else if (safeMode === "similar") {
+    msg = `Похожие на «${track.title}» скрыты из рекомендаций`;
+  }
+
+  showToast(
+    msg,
+    4500,
+    savedKey
+      ? {
+          actionLabel: "Отменить",
+          onAction: () => removeDislikeEntry(safeMode, savedKey, false),
+        }
+      : null
+  );
 }
 
 let settingsSaveTimer = null;
@@ -2518,6 +2932,7 @@ async function connectVkWithToken(token, silent = false) {
   } catch (err) {
     state.vkConnecting = false;
     if (!silent) { state.vkError = err.message || "Ошибка подключения к VK"; renderVkModal(); }
+    else if (state.vkModalOpen) renderVkModal();
   }
 }
 
@@ -2978,6 +3393,7 @@ async function loadDailyMixes(forceRefresh = false) {
     const prefs = state.settings.mixPrefs || DEFAULT_SETTINGS.mixPrefs;
     const res = await api.getDailyMixes(state.vkToken, forceRefresh, prefs);
     state.mixes = res.mixes;
+    purgeDislikedFromMemory();
     if (forceRefresh) showToast("Подборки и Волна дня обновлены!");
   } catch {}
   finally {
@@ -5513,6 +5929,44 @@ function renderSettingsView(animate = true) {
             </div>
           </div>
 
+          <div class="cc-tile">
+            <div>
+              <div class="cc-title">Скрытые из рекомендаций</div>
+              <div class="cc-sub">Треки, исполнители и похожие подборки, отмеченные кнопкой «Не нравится»</div>
+            </div>
+            ${(() => {
+              const d = state.dislikes || { tracks: [], artists: [], similar: [] };
+              const dTracks = Array.isArray(d.tracks) ? d.tracks : [];
+              const dArtists = Array.isArray(d.artists) ? d.artists : [];
+              const dSimilar = Array.isArray(d.similar) ? d.similar : [];
+              const totalHidden = dTracks.length + dArtists.length + dSimilar.length;
+              if (totalHidden === 0) {
+                return `<div style="font-size:12px;color:var(--text-muted)">Список пуст — нажмите или удерживайте кнопку дизлайка в плеере, чтобы настроить рекомендации.</div>`;
+              }
+              const pills = [
+                ...dArtists.map((it) => ({ mode: "artist", key: it.key, tag: "Автор", label: it.name || it.key })),
+                ...dSimilar.map((it) => ({ mode: "similar", key: it.key, tag: "Похожие", label: it.label || it.key })),
+                ...dTracks.map((it) => ({ mode: "track", key: it.key || it.id, tag: "Трек", label: it.artist && it.title ? `${it.artist} — ${it.title}` : it.title || it.key })),
+              ];
+              return `
+                <div class="disliked-chips-list">
+                  ${pills
+                    .slice(0, 30)
+                    .map(
+                      (p) => `
+                        <span class="disliked-chip">
+                          <span class="disliked-chip-tag">${p.tag}</span>
+                          <span class="disliked-chip-lbl">${escapeHtml(p.label)}</span>
+                          <button class="disliked-chip-del" type="button" data-remove-dislike="${p.mode}" data-dislike-key="${escapeHtml(p.key)}" title="Вернуть в рекомендации">${SVG.close}</button>
+                        </span>
+                      `
+                    )
+                    .join("")}
+                </div>
+              `;
+            })()}
+          </div>
+
           <div class="cc-tile desktop-only">
             <div>
               <div class="cc-title">Мини-плеер поверх всех окон (HUD)</div>
@@ -5601,6 +6055,7 @@ function renderPlayerDock() {
               ? `
                 <div class="pi-left-actions">
                   <button class="row-act-btn ${isLiked ? "liked" : ""}" data-like-track="${cur.id}" title="${isLiked ? "Убрать из избранного" : "В избранное"}">${isLiked ? SVG.heartFill : SVG.heart}</button>
+                  <button class="row-act-btn dislike-btn" id="dockDislikeBtn" type="button" title="Не нравится (удерживайте или ПКМ для выбора)">${SVG.dislike}</button>
                   ${
                     isVkTrack
                       ? `<button class="dock-vk-btn ${isInMyVk ? "in-vk" : ""}" id="dockVkToggleBtn" title="${isInMyVk ? `Убрать из ${getSourceLabel(cur.source)}` : `Добавить в ${getSourceLabel(cur.source)}`}">${isInMyVk ? SVG.checkCurrent : SVG.plus}</button>`
@@ -5742,6 +6197,7 @@ function openMobileFullPlayer() {
 }
 
 function closeMobileFullPlayer() {
+  closeDislikeMenu();
   const el = document.getElementById("mobileFullPlayer");
   state.fullPlayerOpen = false;
   state.fullPlayerQueueOpen = false;
@@ -5870,6 +6326,7 @@ function renderMobileFullPlayer() {
                 <button class="mfp-pill-btn ${state.settings.shuffle ? "active" : ""}" id="mfpShuffleBtn">${SVG.shuffle}<span>Перемешать</span></button>
                 <button class="mfp-pill-btn ${state.settings.repeat !== "off" ? "active" : ""}" id="mfpRepeatBtn">${SVG.repeat}<span>${repeatLabel}</span></button>
                 ${cur ? `<button class="mfp-pill-btn" id="mfpDownloadBtn">${SVG.download}<span>Скачать</span></button>` : ""}
+                ${cur ? `<button class="mfp-pill-btn mfp-dislike-pill" id="mfpDislikeBtn" type="button" title="Не нравится (удерживайте для вариантов)" aria-label="Не нравится">${SVG.dislike}</button>` : ""}
                 ${cur ? `<button class="mfp-pill-btn" id="mfpAddPlBtn">${SVG.folder}<span>В плейлист</span></button>` : ""}
               </div>
             `
@@ -6068,6 +6525,7 @@ function bindMobileFullPlayerEvents(sheetEl, hasMultiple, isRadio) {
   sheetEl.querySelector("#mfpDownloadBtn")?.addEventListener("click", () => {
     if (state.currentItem && !state.currentItem.isRadio) downloadTrackToPC(state.currentItem);
   });
+  attachDislikeInteractions(sheetEl.querySelector("#mfpDislikeBtn"), () => state.currentItem);
   sheetEl.querySelector("#mfpAddPlBtn")?.addEventListener("click", () => {
     if (state.currentItem && !state.currentItem.isRadio) {
       state.addToPlTrackId = state.currentItem.id;
@@ -6432,6 +6890,7 @@ function renderWebFloatingHud() {
           <button class="pi-icon-btn primary" data-hud-act="prev">${SVG.prev}</button>
           <button class="pi-play-btn" style="width:32px;height:32px" data-hud-act="play">${state.isPlaying ? SVG.pause : SVG.play}</button>
           <button class="pi-icon-btn primary" data-hud-act="next">${SVG.next}</button>
+          ${cur && !isRadio ? `<button class="pi-icon-btn dislike-btn" data-hud-act="dislike" title="Не нравится">${SVG.dislike}</button>` : ""}
           <button class="modal-close-btn" style="position:static;width:26px;height:26px" data-hud-act="close" title="Закрыть HUD">${SVG.close}</button>
         </div>
       `
@@ -6444,6 +6903,7 @@ function renderWebFloatingHud() {
               <span class="tr-title" data-marquee-text="${escapeHtml(cur ? cur.title : "Ничего не играет")}">${cur ? escapeHtml(cur.title) : "Ничего не играет"}</span>
               <span class="tr-artist">${cur ? escapeHtml(cur.artist) : "Выберите трек"}</span>
             </div>
+            ${cur && !isRadio ? `<button class="pi-icon-btn dislike-btn" data-hud-act="dislike" title="Не нравится">${SVG.dislike}</button>` : ""}
             <button class="modal-close-btn" style="position:static" data-hud-act="close" title="Закрыть HUD">${SVG.close}</button>
           </div>
           <div style="height:4px;border-radius:999px;background:var(--bg-hover);overflow:hidden">
@@ -6464,6 +6924,9 @@ function renderWebFloatingHud() {
       if (act === "play") togglePlayPause();
       else if (act === "prev") playPrev();
       else if (act === "next") playNext(false);
+      else if (act === "dislike") {
+        if (state.currentItem && !state.currentItem.isRadio) applyDislike(state.currentItem, "track");
+      }
       else if (act === "close") {
         state.settings.overlayEnabled = false;
         persistSettings(true);
@@ -8316,6 +8779,7 @@ function bindDockEvents(dockSlot) {
     e.stopPropagation();
     if (state.currentItem) toggleTrackInVk(state.currentItem);
   });
+  attachDislikeInteractions(dockSlot.querySelector("#dockDislikeBtn"), () => state.currentItem);
   dockSlot.querySelector("#mobVkToggleBtn")?.addEventListener("click", (e) => {
     e.stopPropagation();
     if (state.currentItem) toggleTrackInVk(state.currentItem);
@@ -9182,6 +9646,14 @@ function bindViewEvents(viewSlot) {
     persistSettings(true);
     renderApp(false);
   });
+  viewSlot.querySelectorAll("[data-remove-dislike]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const mode = btn.getAttribute("data-remove-dislike") || "track";
+      const key = btn.getAttribute("data-dislike-key") || "";
+      if (key) removeDislikeEntry(mode, key, false);
+    });
+  });
   viewSlot.querySelectorAll("[data-toggle-setting]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const k = btn.getAttribute("data-toggle-setting");
@@ -9384,6 +9856,8 @@ function handlePlayerCommand(e) {
     updatePlaybackUIOnly();
   } else if (cmd === "toggle_vk") {
     if (state.currentItem) toggleTrackInVk(state.currentItem);
+  } else if (cmd === "dislike") {
+    if (state.currentItem && !state.currentItem.isRadio) applyDislike(state.currentItem, "track");
   }
 }
 window.addEventListener("ruztune-player-cmd", handlePlayerCommand);
@@ -9458,6 +9932,7 @@ window.addEventListener("keydown", (e) => {
   }
 
   if (e.key === "Escape") {
+    if (document.getElementById("dislikeMenuPopover")) { closeDislikeMenu(); return; }
     if (state.fullPlayerOpen) { closeMobileFullPlayer(); return; }
     if (state.mixPrefsModalOpen) { state.mixPrefsModalOpen = false; renderMixPrefsModal(); return; }
     if (state.colorWheelOpen) { state.colorWheelOpen = false; renderApp(false); }
@@ -9653,6 +10128,11 @@ async function init() {
     state.customPlaylists = saved.customPlaylists || [];
     state.likedIds = new Set(saved.likedIds || []);
     state.likedTracksCache = saved.likedTracksCache || {};
+    state.dislikes = {
+      tracks: Array.isArray(saved.dislikes?.tracks) ? saved.dislikes.tracks : [],
+      artists: Array.isArray(saved.dislikes?.artists) ? saved.dislikes.artists : [],
+      similar: Array.isArray(saved.dislikes?.similar) ? saved.dislikes.similar : [],
+    };
     _likedRevision++;
   } catch (err) {
     console.error("Init error:", err);

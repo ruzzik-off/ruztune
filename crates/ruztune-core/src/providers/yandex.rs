@@ -1275,7 +1275,12 @@ pub async fn wave(State(a): State<Shared>) -> Api {
     if tok.is_empty() {
         return Ok(Json(json!({ "ok": true, "tracks": [] })));
     }
-    let tracks = rotor_tracks_internal(&a, "user:onyourwave", 3, 0).await;
+    let dislikes = a.state.lock().await["dislikes"].clone();
+    let tracks: Vec<Value> = rotor_tracks_internal(&a, "user:onyourwave", 3, 0)
+        .await
+        .into_iter()
+        .filter(|t| !crate::library::is_track_disliked(&dislikes, t))
+        .collect();
     Ok(Json(json!({
         "ok": true,
         "tracks": tracks

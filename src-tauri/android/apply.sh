@@ -11,6 +11,10 @@ cp player.pro "$app/"
 if [ -f "$main/res/values/ic_launcher_background.xml" ]; then
   sed -i 's/#[0-9A-Fa-f]\{6,8\}/#000000/g' "$main/res/values/ic_launcher_background.xml"
 fi
+# Install properly proportioned circular adaptive foreground & legacy round icons across all densities
+if [ -d "icons" ]; then
+  cp -rf icons/mipmap-* "$main/res/"
+fi
 if ! grep -q 'android:networkSecurityConfig' "$main/AndroidManifest.xml"; then
   sed -i '
     /android.permission.INTERNET/a\

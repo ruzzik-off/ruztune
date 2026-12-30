@@ -202,9 +202,9 @@ impl Desktop {
         let settings = self.settings.lock().unwrap().clone();
         let compact = settings["overlaySize"] == "compact";
         let size = if compact {
-            tauri::LogicalSize::new(386., 64.)
+            tauri::LogicalSize::new(424., 64.)
         } else {
-            tauri::LogicalSize::new(376., 184.)
+            tauri::LogicalSize::new(388., 184.)
         };
         window.set_size(size)?;
         // Wayland compositors own top-level placement.

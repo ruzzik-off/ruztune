@@ -1711,6 +1711,12 @@ pub async fn discover(State(a): State<Shared>, Json(r): Json<DiscoverReq>) -> Ap
     shuffle_list(&mut tier3_played_fresh, "disc_t3");
     shuffle_list(&mut tier4_recs_any, "disc_t4");
 
+    let dislikes = a.state.lock().await["dislikes"].clone();
+    tier1_fresh.retain(|t| !library::is_track_disliked(&dislikes, t));
+    tier2_fresh.retain(|t| !library::is_track_disliked(&dislikes, t));
+    tier3_played_fresh.retain(|t| !library::is_track_disliked(&dislikes, t));
+    tier4_recs_any.retain(|t| !library::is_track_disliked(&dislikes, t));
+
     let tier1_fresh = diversify_artists(interleave_by_source(tier1_fresh), 3);
     let tier2_fresh = diversify_artists(interleave_by_source(tier2_fresh), 3);
     let tier3_played_fresh = diversify_artists(interleave_by_source(tier3_played_fresh), 3);
@@ -1999,14 +2005,58 @@ pub async fn mixes(State(a): State<Shared>, Json(r): Json<Mix>) -> Api {
         mood_pool.extend(ym_m);
     }
 
-    let s = a.state.lock().await;
-    user_lib.extend(s["localTracks"].as_array().unwrap().iter().cloned());
-    user_lib.extend(s["likedTracksCache"].as_object().unwrap().values().cloned());
-    drop(s);
+    let (local_tracks, liked_cache, dislikes) = {
+        let s = a.state.lock().await;
+        (
+            s["localTracks"].as_array().cloned().unwrap_or_default(),
+            s["likedTracksCache"]
+                .as_object()
+                .map(|m| m.values().cloned().collect::<Vec<_>>())
+                .unwrap_or_default(),
+            s["dislikes"].clone(),
+        )
+    };
+    user_lib.extend(local_tracks);
+    user_lib.extend(liked_cache);
+    recs.retain(|t| !library::is_track_disliked(&dislikes, t));
+    user_lib.retain(|t| !library::is_track_disliked(&dislikes, t));
+    popular.retain(|t| !library::is_track_disliked(&dislikes, t));
+    similar.retain(|t| !library::is_track_disliked(&dislikes, t));
+    mood_pool.retain(|t| !library::is_track_disliked(&dislikes, t));
 
     Ok(Json(json!({
         "mixes": build_rich(recs, user_lib, popular, similar, mood_pool, &hist, &r.prefs, &active_sources)
     })))
+}
+
+pub async fn similar_tracks_for_dislike(a: &App, track: &Value) -> Vec<Value> {
+    let raw_tok = {
+        let s = a.state.lock().await;
+        s["vkToken"].as_str().unwrap_or("").to_owned()
+    };
+    let key = token(&raw_tok);
+    if key.is_empty() {
+        return vec![];
+    }
+    if track["vkOwnerId"].as_i64().is_some() && track["vkAudioId"].as_i64().is_some() {
+        return fetch_target_recs(a, key, track, 30).await;
+    }
+    let q = format!(
+        "{} {}",
+        track["artist"].as_str().unwrap_or(""),
+        track["title"].as_str().unwrap_or("")
+    )
+    .trim()
+    .to_owned();
+    if q.is_empty() {
+        return vec![];
+    }
+    if let Ok(list) = search_raw(a, key, &q, 3).await {
+        if let Some(first) = list.first() {
+            return fetch_target_recs(a, key, first, 30).await;
+        }
+    }
+    vec![]
 }
 
 fn build_rich(

@@ -226,7 +226,12 @@ async fn remote(mut url: Url, h: &HeaderMap) -> Api<reqwest::Response> {
         let port = url.port_or_known_default().unwrap();
         let addr = resolve_public(host, port).await?;
         let client = pinned_client(host, addr)?;
-        let mut req = client.get(url.clone()).header(header::USER_AGENT, vk::UA);
+        let ua_val = h
+            .get("x-ruztune-ua")
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(vk::UA);
+        let mut req = client.get(url.clone()).header(header::USER_AGENT, ua_val);
         if let Some(range) = h.get(header::RANGE) {
             req = req.header(header::RANGE, range)
         }
@@ -517,12 +522,28 @@ async fn relay(
 ) -> Api<Response> {
     let final_url = res.url().clone();
     let status = res.status();
+    if !status.is_success() {
+        return Err(Error(
+            if status.is_client_error() {
+                status
+            } else {
+                StatusCode::BAD_GATEWAY
+            },
+            format!("Upstream stream error ({})", status.as_u16()),
+        ));
+    }
     let upstream_mime = res
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_lowercase();
+    if !image
+        && !upstream_mime.contains("mpegurl")
+        && (upstream_mime.starts_with("text/html") || upstream_mime.starts_with("application/json"))
+    {
+        return Err(bad("Upstream returned non-audio content"));
+    }
     if image && (!upstream_mime.starts_with("image/") || upstream_mime.contains("svg")) {
         let bytes = bounded_limit(res, PREFETCH_MAX_ENTRY).await?;
         if let Some(detected) = detect_image_mime(&bytes) {
@@ -554,6 +575,16 @@ async fn relay(
         Some(Err(e)) => return Err(e.into()),
         None => axum::body::Bytes::new(),
     };
+    if !image && first_chunk.is_empty() {
+        return Err(bad("Empty audio stream"));
+    }
+    if !image
+        && (first_chunk.starts_with(b"<!DOCTYPE")
+            || first_chunk.starts_with(b"<html")
+            || first_chunk.starts_with(b"<HTML"))
+    {
+        return Err(bad("Upstream returned HTML instead of audio"));
+    }
 
     // If first chunk reveals an HLS playlist served without .m3u8 extension (e.g. SoundCloud), rewrite it!
     if !image && first_chunk.starts_with(b"#EXTM3U") {

@@ -31,6 +31,8 @@ pub fn normalize_text(raw: &str) -> String {
                         "original", "official", "explicit", "clean", "radio edit",
                         "remaster", "remastered", "audio", "video", "lyric", "prod",
                         "feat", "ft.", "bonus", "single", "version",
+                        "полная версия", "полная", "full", "mp3", ".kz", ".ru", ".net",
+                        ".com", ".org", ".fm", ".me", "lmusic", "rmuz", "hitmo", "muz", "zaycev",
                     ]
                     .iter()
                     .any(|kw| b.contains(kw));
@@ -54,6 +56,8 @@ pub fn normalize_text(raw: &str) -> String {
                     let drop_tag = [
                         "explicit", "clean", "official", "remaster", "audio",
                         "video", "prod", "feat", "ft.",
+                        "полная версия", "mp3", ".kz", ".ru", ".net", ".com",
+                        "lmusic", "rmuz", "hitmo", "muz", "zaycev",
                     ]
                     .iter()
                     .any(|kw| b.contains(kw));
@@ -79,7 +83,8 @@ pub fn normalize_text(raw: &str) -> String {
         .replace(" feat ", " ")
         .replace(" & ", " ")
         .replace(" x ", " ")
-        .replace('ё', "е");
+        .replace('ё', "е")
+        .replace('ъ', "ь");
     let mut out = String::with_capacity(cleaned.len());
     let mut prev_space = true;
     for ch in cleaned.chars() {
@@ -105,7 +110,7 @@ fn token_overlap(a: &str, b: &str) -> f64 {
     inter / denom
 }
 
-/// Score how closely two tracks match across music services (0..=100; >= 68 is a strong match).
+/// Score how closely two tracks match across music services (0..=100; >= 64 is a strong match).
 pub fn score_track_match(
     artist_a: &str,
     title_a: &str,
@@ -114,50 +119,69 @@ pub fn score_track_match(
     title_b: &str,
     dur_b: u64,
 ) -> i32 {
-    let na = normalize_text(artist_a);
-    let nb = normalize_text(artist_b);
-    let ta = normalize_text(title_a);
-    let tb = normalize_text(title_b);
-    if ta.is_empty() || tb.is_empty() {
-        return 0;
-    }
-    let title_score = if ta == tb {
-        60
-    } else if ta.contains(&tb) || tb.contains(&ta) {
-        48
-    } else {
-        (token_overlap(&ta, &tb) * 52.0) as i32
-    };
-    if title_score < 32 {
-        return 0;
-    }
-    let artist_score = if na.is_empty() || nb.is_empty() {
-        12
-    } else if na == nb {
-        32
-    } else if na.contains(&nb) || nb.contains(&na) {
-        26
-    } else {
-        (token_overlap(&na, &nb) * 30.0) as i32
-    };
-    if artist_score < 10 {
-        return 0;
-    }
-    let dur_bonus = if dur_a == 0 || dur_b == 0 {
-        6
-    } else {
-        let diff = dur_a.abs_diff(dur_b);
-        if diff <= 3 {
-            10
-        } else if diff <= 8 {
-            6
-        } else if diff <= 18 {
-            0
-        } else {
-            -25
+    let score_pair = |a1: &str, t1: &str, a2: &str, t2: &str| -> i32 {
+        let na = normalize_text(a1);
+        let nb = normalize_text(a2);
+        let ta = normalize_text(t1);
+        let tb = normalize_text(t2);
+        if ta.is_empty() || tb.is_empty() {
+            return 0;
         }
+        let title_score = if ta == tb {
+            60
+        } else if ta.contains(&tb) || tb.contains(&ta) {
+            48
+        } else {
+            (token_overlap(&ta, &tb) * 52.0) as i32
+        };
+        if title_score < 32 {
+            return 0;
+        }
+        let primary_a = normalize_text(a1.split([',', '&', '×', ';']).next().unwrap_or(a1));
+        let primary_b = normalize_text(a2.split([',', '&', '×', ';']).next().unwrap_or(a2));
+        let artist_score = if na.is_empty() || nb.is_empty() {
+            12
+        } else if na == nb || (!primary_a.is_empty() && primary_a == primary_b) {
+            32
+        } else if na.contains(&nb)
+            || nb.contains(&na)
+            || (!primary_a.is_empty() && nb.contains(&primary_a))
+            || (!primary_b.is_empty() && na.contains(&primary_b))
+        {
+            26
+        } else {
+            (token_overlap(&na, &nb) * 30.0) as i32
+        };
+        if artist_score < 10 {
+            return 0;
+        }
+        let dur_bonus = if dur_a == 0 || dur_b == 0 {
+            6
+        } else {
+            let diff = dur_a.abs_diff(dur_b);
+            if diff <= 3 {
+                10
+            } else if diff <= 8 {
+                6
+            } else if diff <= 18 {
+                0
+            } else {
+                -25
+            }
+        };
+        (title_score + artist_score + dur_bonus).clamp(0, 100)
     };
-    (title_score + artist_score + dur_bonus).clamp(0, 100)
+
+    let mut best = score_pair(artist_a, title_a, artist_b, title_b);
+    // SoundCloud & web uploaders frequently embed "Artist - Title" inside title_b
+    for sep in [" - ", " — ", " – "] {
+        if let Some((emb_a, emb_t)) = title_b.split_once(sep) {
+            let s1 = score_pair(artist_a, title_a, emb_a, emb_t);
+            let s2 = score_pair(artist_a, title_a, emb_t, emb_a);
+            best = best.max(s1).max(s2);
+        }
+    }
+    best
 }
 
 pub fn pick_best_match(
@@ -372,9 +396,13 @@ pub async fn stream_via_cross_source(
             if let Some(m) = pick_best_match(artist, title, duration, &items) {
                 let vid = m["nativeId"].as_str().unwrap_or("");
                 if !vid.is_empty() {
-                    if let Ok((cdn, mime)) = youtube::resolve_audio_url(a, vid).await {
+                    if let Ok((cdn, mime, ua)) = youtube::resolve_audio_url(a, vid).await {
+                        let mut hdrs = headers.clone();
+                        if let Ok(v) = ua.parse() {
+                            hdrs.insert("x-ruztune-ua", v);
+                        }
                         if let Ok(resp) =
-                            media::proxy_url_with_mime(&cdn, headers, false, Some(&mime)).await
+                            media::proxy_url_with_mime(&cdn, &hdrs, false, Some(&mime)).await
                         {
                             return Ok(resp);
                         }
@@ -491,14 +519,22 @@ pub async fn download_bytes_via_cross_source(
             if let Some(m) = pick_best_match(artist, title, duration, &items) {
                 let vid = m["nativeId"].as_str().unwrap_or("");
                 if !vid.is_empty() {
-                    if let Ok((cdn, mime)) = youtube::resolve_audio_url(a, vid).await {
-                        if let Ok(bytes) = media::fetch_download_url(&cdn).await {
-                            let ct = if mime.contains("mp4") {
-                                "audio/mp4"
-                            } else {
-                                "audio/mpeg"
-                            };
-                            return Ok((bytes, ct));
+                    if let Ok((cdn, mime, ua)) = youtube::resolve_audio_url(a, vid).await {
+                        let mut hdrs = HeaderMap::new();
+                        if let Ok(v) = ua.parse() {
+                            hdrs.insert("x-ruztune-ua", v);
+                        }
+                        if let Ok(res) = media::fetch_remote_url(&cdn, &hdrs).await {
+                            if res.status().is_success() {
+                                if let Ok(bytes) = media::read_bounded(res).await {
+                                    let ct = if mime.contains("mp4") {
+                                        "audio/mp4"
+                                    } else {
+                                        "audio/mpeg"
+                                    };
+                                    return Ok((bytes, ct));
+                                }
+                            }
                         }
                     }
                 }
